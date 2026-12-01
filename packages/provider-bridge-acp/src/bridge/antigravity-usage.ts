@@ -421,7 +421,6 @@ export function parseQuotaSummary(payload: unknown): { buckets: Bucket[]; noUsag
   if (!Array.isArray(groups)) return null;
   if (groups.length === 0) return { buckets: [], noUsageYet: true };
   const buckets: Bucket[] = [];
-  let sawRawBucket = false;
   let malformed = false;
   for (const group of groups) {
     const parsedGroup = groupSchema.safeParse(group);
@@ -431,7 +430,6 @@ export function parseQuotaSummary(payload: unknown): { buckets: Bucket[]; noUsag
     }
     if (parsedGroup.data.buckets.length === 0) continue;
     for (const raw of parsedGroup.data.buckets) {
-      sawRawBucket = true;
       const parsedBucket = bucketSchema.safeParse(raw);
       if (!parsedBucket.success) {
         malformed = true;
@@ -461,7 +459,7 @@ export function parseQuotaSummary(payload: unknown): { buckets: Bucket[]; noUsag
       });
     }
   }
-  if (buckets.length === 0 && sawRawBucket && malformed) return null;
+  if (malformed) return null;
   buckets.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
   return { buckets, noUsageYet: buckets.length === 0 };
 }

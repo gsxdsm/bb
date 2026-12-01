@@ -99,6 +99,18 @@ describe("antigravity quota parsing", () => {
         groups: [{ buckets: [{ bucketId: "gemini-weekly", remainingFraction: "invalid" }] }],
       }),
     ).toBeNull();
+    expect(
+      parseQuotaSummary({
+        groups: [
+          {
+            buckets: [
+              { bucketId: "gemini-5h", remainingFraction: 0.5, resetTime: "2026-09-02T12:00:00Z" },
+              { bucketId: "gemini-weekly", remainingFraction: "invalid" },
+            ],
+          },
+        ],
+      }),
+    ).toBeNull();
   });
 
   it("reads a loopback listen address from /proc/net/tcp and ignores other hosts", () => {
