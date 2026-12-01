@@ -15,6 +15,7 @@ import {
   resolveExecutablePath,
 } from "@bb/provider-bridge-protocol/bridge-kit";
 import { z } from "zod";
+import { readAntigravityProviderUsage } from "./antigravity-usage.js";
 import { readOpenCodeGoUsage } from "./opencode-usage.js";
 
 const GROK_CLI_TIMEOUT_MS = 15_000;
@@ -227,10 +228,16 @@ export async function getAcpProviderUsage(args: {
   const maintenance = args.maintenance;
   const readUsage =
     args.dialectId === "opencode"
-      ? () => readOpenCodeGoUsage(args.env)
-      : maintenance === undefined
-        ? undefined
-        : (context: AcpMaintenanceContext) => maintenance.readUsage(context);
+      ? (_context: AcpMaintenanceContext) => readOpenCodeGoUsage(args.env)
+      : args.dialectId === "antigravity"
+        ? (_context: AcpMaintenanceContext) =>
+            readAntigravityProviderUsage({
+              command: args.command,
+              env: args.env,
+            })
+        : maintenance === undefined
+          ? undefined
+          : (context: AcpMaintenanceContext) => maintenance.readUsage(context);
   if (readUsage === undefined) return { supported: false };
   if (
     args.command === null ||

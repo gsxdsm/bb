@@ -198,6 +198,13 @@ environment. A custom OpenCode wrapper must declare
 Missing credentials, rejected keys, and collection errors remain unavailable
 states rather than zero usage. Never print API keys when diagnosing setup.
 
+Antigravity usage is read from a BB-owned `agy acp` process on loopback while
+that thread is running. It is not read by launching `agy`. With no such
+process, `bb settings usage` and `bb weekly-usage show --all` report
+`acp-antigravity` as an error and do not show a percentage. Sign in with
+`agy acp --login` on that machine. A refused or unreadable quota response stays
+an error rather than zero usage.
+
 ## Custom ACP agents
 
 Register another ACP agent in the ACP providers plugin's `customAgents`
@@ -216,8 +223,10 @@ restart is needed.
   launch-time reasoning flags, `nativeReasoning` for ACP
   `session/set_config_option` reasoning, and `permissionCli` for
   permission-mode launch flags.
-- `dialect` (`grok`, `opencode`, `omp`, or `fx`) selects the vendor side
-  channels bb reads.
+- `dialect` (`grok`, `opencode`, `omp`, `fx`, or `antigravity`) selects the vendor side
+  channels bb reads. `antigravity` appends bb's instructions when the agent
+  advertises that capability, and it selects the built-in usage reader. It does
+  not add tool, model, or permission hooks.
 - `nativeSkillRoots` adds native skills to the composer: a `user` list resolved
   from the target host's home directory and a `project` list resolved from the
   workspace, each a relative path without dot segments.
