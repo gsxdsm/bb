@@ -14,6 +14,13 @@ the plugin settings. With the `dismissReadNotifications` experiment on
 thread is read on any client the plugin sends registered devices a silent push
 and tells open web and desktop clients to close the thread's notifications.
 
+On mobile, expanding a thread notification and choosing **Reply** sends a text
+message to that thread. Sending keeps bb in the background and posts through
+the same thread-send API as the chat composer (`sdk.threads.send` or
+`bb thread send`). If the thread is busy, the reply queues for its next turn.
+Notifications without a thread have no reply action. The mobile app must
+support the reply category; older builds open notifications normally.
+
 ```sh
 bb push-notifications status [--json]
 bb push-notifications list [--json]
