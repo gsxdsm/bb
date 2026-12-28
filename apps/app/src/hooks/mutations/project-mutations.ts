@@ -2,7 +2,6 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type {
   CreateProjectRequest,
   CreateProjectSourceRequest,
-  ReorderProjectRequest,
   UpdateProjectRequest,
   UploadedPromptAttachment,
 } from "@bb/server-contract";
@@ -26,22 +25,7 @@ interface AddLocalProjectSourceRequest {
   path: string;
 }
 
-interface UpdateLocalProjectSourceRequest {
-  projectId: string;
-  sourceId: string;
-  path: string;
-}
-
-interface DeleteLocalProjectSourceRequest {
-  projectId: string;
-  sourceId: string;
-}
-
 interface UpdateProjectMutationRequest extends UpdateProjectRequest {
-  id: string;
-}
-
-interface ReorderProjectMutationRequest extends ReorderProjectRequest {
   id: string;
 }
 
@@ -78,21 +62,6 @@ export function useUpdateProject(options?: { showErrorToast?: boolean }) {
     onSuccess: (project, variables) => {
       applyProjectUpdateResult({ project, queryClient });
       invalidateProjectUpdateQueries({ projectId: variables.id, queryClient });
-    },
-  });
-}
-
-export function useReorderProject() {
-  const queryClient = useQueryClient();
-
-  return useMutation({
-    meta: {
-      errorMessage: "Failed to reorder project.",
-    },
-    mutationFn: ({ id, ...request }: ReorderProjectMutationRequest) =>
-      sdk.projects.reorder({ projectId: id, ...request }),
-    onSuccess: () => {
-      invalidateProjectListQueries({ queryClient });
     },
   });
 }
@@ -150,55 +119,6 @@ export function useAddProjectSource() {
     },
     mutationFn: ({ projectId, request }: AddProjectSourceMutationRequest) =>
       sdk.projects.sources.add({ projectId, ...request }),
-    onSuccess: (_data, variables) => {
-      invalidateProjectSourceQueries({
-        projectId: variables.projectId,
-        queryClient,
-      });
-    },
-  });
-}
-
-export function useUpdateLocalProjectSource() {
-  const queryClient = useQueryClient();
-
-  return useMutation({
-    meta: {
-      errorMessage: "Failed to update local source.",
-    },
-    mutationFn: ({
-      projectId,
-      sourceId,
-      path,
-    }: UpdateLocalProjectSourceRequest) =>
-      sdk.projects.sources.update({
-        projectId,
-        sourceId,
-        type: "local_path",
-        path,
-      }),
-    onSuccess: (_data, variables) => {
-      invalidateProjectSourceQueries({
-        projectId: variables.projectId,
-        queryClient,
-      });
-    },
-  });
-}
-
-export function useDeleteLocalProjectSource() {
-  const queryClient = useQueryClient();
-
-  return useMutation({
-    meta: {
-      errorMessage: "Failed to remove source.",
-    },
-    mutationFn: async ({
-      projectId,
-      sourceId,
-    }: DeleteLocalProjectSourceRequest): Promise<void> => {
-      await sdk.projects.sources.delete({ projectId, sourceId });
-    },
     onSuccess: (_data, variables) => {
       invalidateProjectSourceQueries({
         projectId: variables.projectId,

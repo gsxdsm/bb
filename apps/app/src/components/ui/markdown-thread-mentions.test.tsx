@@ -132,9 +132,15 @@ const UPDATED_THREAD_MENTION: PromptTextMention = {
   },
 };
 
-const MESSAGE_DIRECTIVE_REGISTRY: MessageDirectiveRegistry = new Map([
-  ["inline-vis", { status: "collision", pluginIds: ["plugin-a", "plugin-b"] }],
-]);
+const MESSAGE_DIRECTIVE_REGISTRY: MessageDirectiveRegistry = {
+  directives: new Map([
+    [
+      "inline-vis",
+      { status: "collision", pluginIds: ["plugin-a", "plugin-b"] },
+    ],
+  ]),
+  unclaimed: "literal",
+};
 
 const ACTIVE_MESSAGE_DIRECTIVES: MarkdownMessageDirectives = {
   registry: MESSAGE_DIRECTIVE_REGISTRY,
@@ -967,17 +973,6 @@ describe("MarkdownPreview thread mentions", () => {
     });
     expect(link.getAttribute("href")).toBe("https://example.com");
     expect(screen.getAllByRole("link")).toHaveLength(1);
-  });
-
-  it("leaves assistant content (no mentions prop) untouched — token stays literal", () => {
-    renderMarkdown(
-      <MarkdownPreview content="See @thread:thr_child for the report." />,
-    );
-
-    expect(screen.queryByText("Rebuild comments")).toBeNull();
-    expect(
-      screen.getByText(/@thread:thr_child/u, { exact: false }),
-    ).toBeTruthy();
   });
 
   it.each([

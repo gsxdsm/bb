@@ -2,6 +2,7 @@ import type { ProviderHealth } from "@bb/host-daemon-contract";
 import { updateHost } from "@bb/db";
 import { describe, expect, it, vi } from "vitest";
 import { listSystemProviderInfos } from "../../src/services/system/execution-options.js";
+import { getProviderInstallations } from "../../src/services/system/provider-installations.js";
 import { getProviderStates } from "../../src/services/system/provider-states.js";
 import { setPluginAgentContributions } from "../../src/services/plugins/plugin-agent-contributions.js";
 import { registerHostRpcResponder } from "../helpers/host-rpc.js";
@@ -31,8 +32,9 @@ function readyHealth(providerId: string): ProviderHealth {
 const INSTALLED_ONLY_PROVIDER_IDS = new Set([
   "acp-opencode",
   "acp-omp",
-  "acp-grok",
   "acp-hermes-agent",
+  "acp-antigravity",
+  "acp-fx",
 ]);
 
 function healthForInstalledOnlyProvider(
@@ -65,7 +67,7 @@ describe("getProviderStates", () => {
         "codex",
         "claude-code",
         "pi",
-        "acp-cursor",
+        "acp-grok",
       ]);
       expect(result.providers).toEqual(
         expect.arrayContaining([
@@ -147,44 +149,106 @@ describe("getProviderStates", () => {
     });
   });
 
-  it("asks each provider bridge and preserves model-picker order", async () => {
+  it("probes health and installation with the host's contributed provider env", async () => {
     await withTestHarness(async (harness) => {
-      const { host, session } = seedHostSession(harness.deps);
-      registerHostRpcResponder(harness, {
-        hostId: host.id,
-        sessionId: session.id,
-        handle: (request) => {
-          if (request.command.type === "provider.health") {
-            return {
-              ok: true,
-              result: {
-                supported: true,
-                health: healthForInstalledOnlyProvider(
-                  request.command.providerId,
-                  new Set(["acp-opencode"]),
-                ),
-              },
-            };
-          }
-          throw new Error(`Unexpected command ${request.command.type}`);
+      const contexts: unknown[] = [];
+      setPluginAgentContributions({
+        listSkillRootContributions: () => [],
+        listAgentTools: () => [],
+        listInstructionContributions: () => [],
+        findAgentTool: () => undefined,
+        invokeAgentTool: async () => ({
+          success: false,
+          contentItems: [{ type: "inputText", text: "unused" }],
+        }),
+        resolveMention: async () => ({ ok: false, error: "unused" }),
+        resolveProviderEnv: async ({ providerId, context }) => {
+          contexts.push(context);
+          return {
+            entries:
+              providerId === "claude-code"
+                ? [
+                    {
+                      name: "BB_CLAUDE_CODE_EXECUTABLE",
+                      value: "/opt/plugin/claude",
+                      source: { plugin: "claude-bundle" },
+                      reason: "plugin ships Claude Code",
+                      recordValue: false,
+                    },
+                  ]
+                : [],
+          };
         },
       });
+      try {
+        const { host, session } = seedHostSession(harness.deps);
+        const probes: Array<{ type: string; env: string[] }> = [];
+        registerHostRpcResponder(harness, {
+          hostId: host.id,
+          sessionId: session.id,
+          handle: (request) => {
+            const { command } = request;
+            if (
+              command.type !== "provider.health" &&
+              command.type !== "provider.installation.status"
+            ) {
+              throw new Error(`Unexpected command ${command.type}`);
+            }
+            if (command.providerId === "claude-code") {
+              probes.push({
+                type: command.type,
+                env: command.contributedEnv.map((entry) => entry.name),
+              });
+            }
+            return command.type === "provider.health"
+              ? {
+                  ok: true,
+                  result: {
+                    supported: true,
+                    health: readyHealth(command.providerId),
+                  },
+                }
+              : {
+                  ok: true,
+                  result: {
+                    executableName: command.providerId,
+                    executablePath: null,
+                    installed: true,
+                    installSource: "external",
+                    currentVersion: "1.0.0",
+                    latestVersion: null,
+                    minimumSupportedVersion: null,
+                    npmPackageName: null,
+                    npmGlobalPackageVersion: null,
+                    installAction: null,
+                    needsUpdate: false,
+                    versionUnsupported: false,
+                  },
+                };
+          },
+        });
 
-      const result = await getProviderStates(harness.deps, {
-        hostId: host.id,
-      });
+        await getProviderStates(harness.deps, { hostId: host.id });
+        await getProviderInstallations(harness.deps, {
+          hostId: host.id,
+          mode: "refresh",
+        });
 
-      expect(result.providers.map((provider) => provider.providerId)).toEqual([
-        "codex",
-        "claude-code",
-        "pi",
-        "acp-cursor",
-        "acp-opencode",
-      ]);
-      expect(result.providers[0]).toMatchObject({
-        providerId: "codex",
-        status: "ready",
-      });
+        expect(probes).toEqual([
+          { type: "provider.health", env: ["BB_CLAUDE_CODE_EXECUTABLE"] },
+          {
+            type: "provider.installation.status",
+            env: ["BB_CLAUDE_CODE_EXECUTABLE"],
+          },
+        ]);
+        expect(contexts).toContainEqual({
+          threadId: null,
+          projectId: null,
+          hostId: host.id,
+        });
+      } finally {
+        setPluginAgentContributions(undefined);
+      }
     });
   });
 
@@ -223,7 +287,8 @@ describe("getProviderStates", () => {
       expect(checked.slice(0, 3)).toEqual(["codex", "claude-code", "pi"]);
       expect([...checked].sort()).toEqual(
         [
-          "acp-cursor",
+          "acp-antigravity",
+          "acp-fx",
           "acp-grok",
           "acp-hermes-agent",
           "acp-omp",
@@ -237,8 +302,8 @@ describe("getProviderStates", () => {
         "codex",
         "claude-code",
         "pi",
-        "acp-cursor",
         "acp-opencode",
+        "acp-grok",
       ]);
     });
   });
@@ -253,7 +318,11 @@ describe("getProviderStates", () => {
           sessionId: session.id,
           handle: async (request) => {
             if (request.command.type === "provider.health") {
-              await new Promise((resolve) => setTimeout(resolve, 5));
+              // Hermes answers slowest, so whichever caller asks second
+              // still finds the first caller's check in flight.
+              const delayMs =
+                request.command.providerId === "acp-hermes-agent" ? 50 : 5;
+              await new Promise((resolve) => setTimeout(resolve, delayMs));
               return {
                 ok: true,
                 result: {
@@ -286,7 +355,7 @@ describe("getProviderStates", () => {
             request.command.providerId === "acp-hermes-agent",
         );
         expect(hermesChecks).toHaveLength(1);
-        expect(responder.requests).toHaveLength(8);
+        expect(responder.requests).toHaveLength(9);
         expect(states.providers.map((provider) => provider.providerId)).toEqual(
           listed.map((provider) => provider.id),
         );
@@ -387,56 +456,12 @@ describe("getProviderStates", () => {
             .filter((provider) => provider.internal_DO_NOT_USE_guidedSignIn)
             .map((provider) => provider.providerId)
             .sort(),
-        ).toStrictEqual(["acp-cursor", "claude-code", "codex"]);
+        ).toStrictEqual(["claude-code", "codex"]);
         expect(
           result.providers.find((provider) => provider.providerId === "pi")
             ?.internal_DO_NOT_USE_guidedSignIn,
         ).toBe(false);
       }
-    });
-  });
-
-  it("keeps the setup-guide plan out of planLabel and fills null when a bridge doesn't send it", async () => {
-    await withTestHarness(async (harness) => {
-      const { host, session } = seedHostSession(harness.deps);
-      registerHostRpcResponder(harness, {
-        hostId: host.id,
-        sessionId: session.id,
-        handle: (request) => {
-          if (request.command.type === "provider.health") {
-            return {
-              ok: true,
-              result: {
-                supported: true,
-                health:
-                  request.command.providerId === "codex"
-                    ? {
-                        ...readyHealth("codex"),
-                        internal_DO_NOT_USE_setupGuidePlanLabel: "Plus",
-                      }
-                    : readyHealth(request.command.providerId),
-              },
-            };
-          }
-          throw new Error(`Unexpected command ${request.command.type}`);
-        },
-      });
-
-      const result = await getProviderStates(harness.deps, {
-        hostId: host.id,
-      });
-      const byId = new Map(
-        result.providers.map((provider) => [provider.providerId, provider]),
-      );
-
-      expect(byId.get("codex")).toMatchObject({
-        planLabel: null,
-        internal_DO_NOT_USE_setupGuidePlanLabel: "Plus",
-      });
-      expect(byId.get("claude-code")).toMatchObject({
-        planLabel: null,
-        internal_DO_NOT_USE_setupGuidePlanLabel: null,
-      });
     });
   });
 
@@ -570,7 +595,7 @@ describe("getProviderStates", () => {
 
       expect(result.providers[0]?.providerId).toBe("codex");
       expect(primaryCalls).toBe(0);
-      expect(healthCwds).toEqual(Array(8).fill(environment.path));
+      expect(healthCwds).toEqual(Array(9).fill(environment.path));
     });
   });
 });

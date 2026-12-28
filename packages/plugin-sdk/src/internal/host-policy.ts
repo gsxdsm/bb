@@ -1,7 +1,34 @@
+import { decisionEvents } from "../decision-events.js";
+export { dispatchSerial } from "../local-events.js";
+import {
+  background,
+  cli,
+  legacy,
+  logger,
+  settings,
+  storage,
+  threads,
+  hosts,
+  environments,
+  agents,
+  providers,
+  workspace,
+  files,
+  terminals,
+  system,
+  preferences,
+  projects,
+} from "../injection.js";
+export { createContextRuntime } from "./context-runtime.js";
+export { readTags } from "./read-tags.js";
+export { bindBackground } from "../background.js";
+export { createWatch } from "./stream-owner.js";
+export { createProducts } from "./thread-service.js";
 import type { ContractTagDeclarations } from "./rpc-tags.js";
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { z } from "zod";
+import { publishedSchema } from "./published-schema.js";
 import {
   isNamespacedGlyph,
   isPluginOwnedIconPath,
@@ -15,6 +42,10 @@ import {
 } from "@bb/domain/plugin-interaction-limits";
 import { PROVIDER_FORK_VALUES } from "@bb/domain/provider-fork";
 import {
+  ACTIVE_TURN_DISPLAY_VALUES,
+  DEFAULT_ACTIVE_TURN_DISPLAY,
+} from "@bb/domain/active-turn-display";
+import {
   COMPLETED_TURN_DISPLAY_VALUES,
   DEFAULT_COMPLETED_TURN_DISPLAY,
 } from "@bb/domain/completed-turn-display";
@@ -27,6 +58,8 @@ import {
 } from "@bb/domain";
 import { PLUGIN_CLI_OUTPUT_MAX_BYTES } from "../backend-contract.js";
 import type {
+  PluginBackground,
+  PluginAgentConfigurationContext,
   PluginAgentToolContext,
   PluginRowPresentation,
   PluginAgentToolResult,
@@ -36,16 +69,20 @@ import type {
   PluginCliOutputLimitError,
   PluginCliRegistration,
   PluginEnvironmentProviderDeclaration,
+  PluginHooks,
   PluginHookHandler,
   PluginHookName,
   PluginHttpAuthMode,
+  PluginHttpRouteOptions,
   PluginInteractionRequest,
   PluginMentionProviderRegistration,
   PluginMentionTrigger,
   PluginMachineProviderDeclaration,
   ServerAccessProviderDeclaration,
+  ServerAccessRouteKind,
   PluginProviderCapabilities,
   PluginProviderComposerAction,
+  PluginProviderActiveTurnDisplay,
   PluginProviderCompletedTurnDisplay,
   PluginProviderDeclaration,
   ExperimentalPluginProviderEnvEntry,
@@ -61,15 +98,15 @@ import type {
   PluginSettingValue,
 } from "../backend-contract.js";
 import type { JsonValue } from "../json-value.js";
+import type { PluginProviderPlacement } from "../server-bridge-contract.js";
 import type {
   ExperimentalPluginRpcHandlerContext,
   PluginRpcError,
   PluginRpcMethodContract,
-  PluginRpcValidationIssue,
   StandardSchemaV1,
   StandardSchemaV1Issue,
-  StandardSchemaV1Result,
 } from "../rpc-contract.js";
+import { sliceUtf16Head } from "@bb/text-utils";
 
 /**
  * Shared registration policy for the real plugin host and the in-process fake.
@@ -97,6 +134,10 @@ export function pluginCliCollisionWarning(
  */
 export const RESERVED_AGENT_TOOL_NAMES: readonly string[] = [
   "update_environment_directory",
+  // The search and call tools an ACP bridge lists in place of deferred tools
+  // (packages/provider-bridge-acp/src/bridge/deferred-tools.ts).
+  "bb_search_tools",
+  "bb_call_tool",
 ];
 
 /** JSON values ≤256KB; larger writes are rejected with a clear error. */
@@ -134,6 +175,7 @@ const pluginProviderEnvEntrySchema = z
       z.object({ serverPath: z.string().startsWith("/") }).strict(),
     ]),
     reason: z.string(),
+    recordValue: z.boolean().optional(),
   })
   .strict();
 
@@ -168,6 +210,18 @@ export function validatePluginProviderEnvEntries(
   }
   return parsed.data;
 }
+
+export const PLUGIN_MCP_SERVER_NAME_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/u;
+export const PLUGIN_MCP_SERVERS_MAX = 16;
+const PLUGIN_MCP_SERVER_HEADERS_MAX = 32;
+const PLUGIN_MCP_SERVER_HEADER_VALUE_MAX_CHARS = 8192;
+const HTTP_HEADER_NAME_PATTERN = /^[A-Za-z0-9!#$%&'*+.^_`|~-]+$/u;
+const HTTP_HEADER_VALUE_PATTERN = /^[\t\x20-\x7e\x80-\xff]*$/u;
+// The machine's daemon proxy sets these on every request to a plugin route.
+const PLUGIN_MCP_ROUTE_RESERVED_HEADERS: ReadonlySet<string> = new Set([
+  "authorization",
+  "host",
+]);
 
 const PLUGIN_AGENT_STATIC_INSTRUCTIONS_MAX_CHARS = 4096;
 /** Status labels ride on every tool-call event and share one timeline row. */
@@ -425,6 +479,31 @@ export function validateSettingsUpdate(
     }
   }
   return errors;
+}
+
+/**
+ * Replace stored values that a setting's schema no longer accepts with its
+ * default, except for the settings named in `kept`.
+ */
+export function acceptedSettings<
+  T extends Readonly<Record<string, PluginSettingValue | undefined>>,
+>(
+  descriptors: PluginSettingDescriptors,
+  values: T,
+  kept: readonly string[],
+  onRejected: (error: string) => void = () => {},
+): T {
+  const accepted: Record<string, PluginSettingValue | undefined> = {
+    ...values,
+  };
+  for (const [key, value] of Object.entries(values)) {
+    if (value === undefined || kept.includes(key)) continue;
+    const [error] = validateSettingsUpdate(descriptors, { [key]: value });
+    if (error === undefined) continue;
+    accepted[key] = descriptors[key]?.default;
+    onRejected(error);
+  }
+  return accepted as T;
 }
 
 export function coerceStoredPluginSettingValue(
@@ -1004,6 +1083,27 @@ function validateProviderModelCatalogScope(
   return value as PluginProviderModelCatalogScope;
 }
 
+const PROVIDER_ACTIVE_TURN_DISPLAYS =
+  ACTIVE_TURN_DISPLAY_VALUES satisfies readonly PluginProviderActiveTurnDisplay[];
+
+function validateProviderActiveTurnDisplay(
+  providerId: string,
+  value: unknown,
+): PluginProviderActiveTurnDisplay {
+  if (value === undefined) {
+    return DEFAULT_ACTIVE_TURN_DISPLAY;
+  }
+  if (
+    typeof value !== "string" ||
+    !(PROVIDER_ACTIVE_TURN_DISPLAYS as readonly string[]).includes(value)
+  ) {
+    throw new Error(
+      `provider "${providerId}" experimental_activeTurnDisplay must be one of ${PROVIDER_ACTIVE_TURN_DISPLAYS.join(", ")}`,
+    );
+  }
+  return value as PluginProviderActiveTurnDisplay;
+}
+
 const PROVIDER_COMPLETED_TURN_DISPLAYS =
   COMPLETED_TURN_DISPLAY_VALUES satisfies readonly PluginProviderCompletedTurnDisplay[];
 
@@ -1278,12 +1378,15 @@ export type NormalizedPluginProviderDeclaration = Omit<
   | "experimental_nativeCommandRoots"
   | "experimental_resolvesNativeRoots"
   | "internal_DO_NOT_USE_guidedSignIn"
+  | "experimental_placement"
 > & {
+  readonly experimental_placement: PluginProviderPlacement;
   readonly experimental_nativeSkillRoots?: ProviderNativeRoots;
   readonly experimental_nativeCommandRoots?: ProviderNativeRoots;
   readonly experimental_resolvesNativeRoots: boolean;
   readonly internal_DO_NOT_USE_guidedSignIn: boolean;
   readonly completedTurnDisplay: PluginProviderCompletedTurnDisplay;
+  readonly experimental_activeTurnDisplay: PluginProviderActiveTurnDisplay;
   readonly maintenance: {
     readonly health: boolean;
     readonly usage: boolean;
@@ -1330,6 +1433,9 @@ const READ_EXPERIMENTAL_PROVIDER_DECLARATION_FIELDS: ReadonlySet<string> =
   new Set([
     "experimental_bridgeOptions",
     "experimental_visibility",
+    "experimental_placement",
+    "experimental_activeTurnDisplay",
+    "experimental_serverBridge",
     "experimental_nativeSkillRoots",
     "experimental_nativeCommandRoots",
     "experimental_resolvesNativeRoots",
@@ -1528,6 +1634,10 @@ export function validatePluginProviderDeclaration(
     id,
     declaration.completedTurnDisplay,
   );
+  const activeTurnDisplay = validateProviderActiveTurnDisplay(
+    id,
+    declaration.experimental_activeTurnDisplay,
+  );
   const bridgeOptions =
     declaration.experimental_bridgeOptions === undefined
       ? undefined
@@ -1535,6 +1645,23 @@ export function validatePluginProviderDeclaration(
           id,
           declaration.experimental_bridgeOptions,
         );
+  const placement = declaration.experimental_placement ?? "host";
+  if (placement !== "host" && placement !== "server") {
+    throw new Error(
+      `provider "${id}" experimental_placement must be "host" or "server"`,
+    );
+  }
+  const serverBridge = declaration.experimental_serverBridge;
+  if (placement === "server" && typeof serverBridge !== "function") {
+    throw new Error(
+      `provider "${id}" experimental_placement "server" requires experimental_serverBridge, a function (host) => bridge`,
+    );
+  }
+  if (placement === "host" && serverBridge !== undefined) {
+    throw new Error(
+      `provider "${id}" experimental_serverBridge requires experimental_placement "server"`,
+    );
+  }
   const visibility = declaration.experimental_visibility ?? "always";
   if (visibility !== "always" && visibility !== "installed") {
     throw new Error(
@@ -1635,10 +1762,15 @@ export function validatePluginProviderDeclaration(
       ? {}
       : { experimental_bridgeOptions: bridgeOptions }),
     experimental_visibility: visibility,
+    experimental_placement: placement,
+    ...(serverBridge === undefined
+      ? {}
+      : { experimental_serverBridge: serverBridge }),
     maintenance: normalizedMaintenance,
     capabilities: normalizedCapabilities,
     composerActions,
     completedTurnDisplay,
+    experimental_activeTurnDisplay: activeTurnDisplay,
     ...(strings === undefined ? {} : { strings: strings }),
     ...(serviceTiers === undefined ? {} : { serviceTiers: serviceTiers }),
     ...(reasoningLevels === undefined
@@ -1760,49 +1892,6 @@ export function readRpcPublicationOptions(value: unknown) {
   return rpcPublicationOptionsSchema.parse(value ?? {});
 }
 
-function publishedRpcSchema(
-  schema: StandardSchemaV1,
-  direction: "input" | "output",
-) {
-  const converter = schema["~standard"].jsonSchema;
-  if (converter === undefined || typeof converter[direction] !== "function") {
-    throw new Error(
-      "discoverable RPC requires Standard JSON Schema export support",
-    );
-  }
-  const serialized = JSON.stringify(
-    converter[direction]({ target: "draft-2020-12" }),
-  );
-  if (
-    serialized === undefined ||
-    new TextEncoder().encode(serialized).byteLength > 128 * 1024
-  ) {
-    throw new Error("published RPC schema must be JSON and at most 128 KiB");
-  }
-  const result = z
-    .record(z.string(), jsonValueSchema)
-    .parse(JSON.parse(serialized));
-  const inspect = (value: JsonValue): void => {
-    if (value === null || typeof value !== "object") return;
-    if (Array.isArray(value)) {
-      for (const item of value) inspect(item);
-      return;
-    }
-    for (const [key, item] of Object.entries(value)) {
-      if (
-        (key === "$ref" || key === "$dynamicRef") &&
-        typeof item === "string" &&
-        !item.startsWith("#")
-      ) {
-        throw new Error("published RPC schemas must use local references");
-      }
-      inspect(item);
-    }
-  };
-  inspect(result);
-  return result;
-}
-
 export function publishRpcMethod(
   method: string,
   contract: PluginRpcMethodContract,
@@ -1814,8 +1903,8 @@ export function publishRpcMethod(
       method,
       registrationDescription: options.experimental_description,
       methodDescription: contract.experimental_description ?? null,
-      inputSchema: publishedRpcSchema(contract.input, "input"),
-      outputSchema: publishedRpcSchema(contract.output, "output"),
+      inputSchema: publishedSchema(contract.input, "input"),
+      outputSchema: publishedSchema(contract.output, "output"),
     };
   } catch (error) {
     throw new Error(
@@ -2044,6 +2133,10 @@ const RENAMED_AGENT_TOOL_FIELDS: ReadonlyMap<string, string> = new Map([
   ],
 ]);
 
+const KNOWN_AGENT_TOOL_FIELDS: ReadonlySet<string> = new Set([
+  "experimental_alwaysListed",
+]);
+
 /**
  * Reject the fields a registration never reads. Renamed fields get the
  * message above; any other `experimental_` field is unknown (the same
@@ -2059,7 +2152,7 @@ function rejectStaleAgentToolFields(toolName: string, tool: object): void {
     if (renamed !== undefined) {
       throw new Error(`registerTool: ${renamed} (tool "${toolName}")`);
     }
-    if (key.startsWith("experimental_")) {
+    if (key.startsWith("experimental_") && !KNOWN_AGENT_TOOL_FIELDS.has(key)) {
       unknownKeys.push(key);
     }
   }
@@ -2219,11 +2312,33 @@ export function enforcePluginCliOutputLimit(
   return jsonOutput
     ? {
         exitCode: 1,
-        stdout: JSON.stringify({ error }),
+        stdout: JSON.stringify({ ok: false, error }),
         stderr: "",
         error,
       }
     : { exitCode: 1, stdout: "", stderr: error.message, error };
+}
+
+/**
+ * The result for a plugin CLI invocation the host could not complete: the
+ * plugin is unknown, not running, registers no CLI, or its command threw.
+ * Carries the same `{ ok: false, error: { code, message } }` envelope on
+ * stdout under `--json` as core commands and `defineCli` usage errors.
+ */
+export function pluginCliFailureResult(
+  failure: { code: string; message: string },
+  jsonOutput: boolean,
+): PluginCliExecutionResult {
+  return enforcePluginCliOutputLimit(
+    {
+      exitCode: 1,
+      stdout: jsonOutput
+        ? `${JSON.stringify({ ok: false, error: failure }, null, 2)}\n`
+        : "",
+      stderr: failure.message,
+    },
+    jsonOutput,
+  );
 }
 
 /**
@@ -2422,6 +2537,29 @@ export function pluginHookAlreadyRegisteredMessage(
   return `a "${hook}" hook handler is already registered by this plugin`;
 }
 
+export function createPluginHooks(
+  assertLive: () => void,
+  requestRecheck: (hook: PluginHookName) => void,
+) {
+  const records: { [K in PluginHookName]: PluginHookHandler<K> | null } = {
+    "message.dispatch": null,
+    "thread.delete_finalize": null,
+  };
+  const api: PluginHooks = {
+    on(hook, handler) {
+      assertLive();
+      if (records[hook] !== null)
+        throw Error(pluginHookAlreadyRegisteredMessage(hook));
+      storePluginHook(records, hook, handler);
+    },
+    async recheck(hook) {
+      assertLive();
+      requestRecheck(hook);
+    },
+  };
+  return { records, api };
+}
+
 export const ENVIRONMENT_PROVIDER_ID_PATTERN = /^[a-z0-9][a-z0-9-]{1,63}$/;
 export const ENVIRONMENT_PROVIDER_DISPLAY_NAME_MAX_CHARS = 80;
 export const ENVIRONMENT_PROVIDER_DESCRIPTION_MAX_CHARS = 200;
@@ -2471,7 +2609,7 @@ export type NormalizedPluginEnvironmentComposition = z.infer<
   typeof environmentCompositionSchema
 >;
 
-export interface NormalizedPluginEnvironmentProvider {
+interface NormalizedPluginEnvironmentProviderCommon {
   id: string;
   displayName: string;
   description: string | null;
@@ -2482,17 +2620,103 @@ export interface NormalizedPluginEnvironmentProvider {
   availability: NonNullable<
     PluginEnvironmentProviderDeclaration["availability"]
   > | null;
-  validate: NonNullable<
-    PluginEnvironmentProviderDeclaration["validate"]
-  > | null;
-  experimental_existingPath: NonNullable<
-    PluginEnvironmentProviderDeclaration["experimental_existingPath"]
-  > | null;
-  create: PluginEnvironmentProviderDeclaration["create"];
-  restore: NonNullable<PluginEnvironmentProviderDeclaration["restore"]> | null;
+  /** Version 2's own, or version 1's `experimental_existingPath` as a reusing location. */
+  locate: NonNullable<PluginEnvironmentProviderDeclaration["locate"]> | null;
   remove: PluginEnvironmentProviderDeclaration["remove"];
+}
+
+type ProviderModule =
+  import("../environment-provider.js").PluginEnvironmentProviderDefinition;
+type V2ValidateContext =
+  import("../environment-provider.js").PluginEnvironmentProviderValidateContext;
+type V2CreateContext =
+  import("../environment-provider.js").PluginEnvironmentProviderCreateContext;
+type V2RestoreContext =
+  import("../environment-provider.js").PluginEnvironmentProviderRestoreContext;
+type CreateResult =
+  import("../environment-provider.js").PluginEnvironmentProviderCreateResult;
+
+/**
+ * The contexts of a provider declared without `apiVersion` (version 1). The
+ * public types offer only version 2; core still runs version-1 providers
+ * built against earlier SDKs through this adapter.
+ */
+export type PluginEnvironmentProviderV1ValidateContext = Omit<
+  V2ValidateContext,
+  "projectCheckout"
+> & {
+  projectCheckout: { path: string; experimental_ownsPath: boolean } | null;
+};
+
+type V1OperationContext = PluginEnvironmentProviderV1ValidateContext &
+  Pick<V2CreateContext, "attempt" | "pathKey" | "report" | "signal"> & {
+    thread: import("@bb/server-contract").ThreadResponse;
+    experimental_claimPath(path: string): Promise<boolean>;
+  };
+
+export type PluginEnvironmentProviderV1CreateContext = V1OperationContext & {
+  suggestedBranchName: string;
+};
+
+export type PluginEnvironmentProviderV1RestoreContext = V1OperationContext &
+  Pick<V2RestoreContext, "previous">;
+
+export interface PluginEnvironmentProviderV1Policy {
+  retireGraceMs: number | null;
+  pathKeys: "per-thread" | "per-attempt";
+}
+
+export interface PluginEnvironmentProviderV1Declaration extends Omit<
+  ProviderModule,
+  "apiVersion" | "policy" | "validate" | "create" | "restore"
+> {
+  apiVersion?: 1;
+  policy?: Partial<PluginEnvironmentProviderV1Policy>;
+  validate?(
+    context: PluginEnvironmentProviderV1ValidateContext,
+  ):
+    | import("../backend-contract.js").PluginEnvironmentValidateDecision
+    | Promise<
+        import("../backend-contract.js").PluginEnvironmentValidateDecision
+      >;
+  experimental_existingPath?(
+    inputs: V2ValidateContext["inputs"],
+  ): string | null;
+  create(
+    context: PluginEnvironmentProviderV1CreateContext,
+  ): Promise<CreateResult>;
+  restore?(
+    context: PluginEnvironmentProviderV1RestoreContext,
+  ): Promise<CreateResult>;
+}
+
+interface NormalizedPluginEnvironmentProviderV1 {
+  apiVersion: 1;
+  validate: NonNullable<
+    PluginEnvironmentProviderV1Declaration["validate"]
+  > | null;
+  create: PluginEnvironmentProviderV1Declaration["create"];
+  restore: NonNullable<
+    PluginEnvironmentProviderV1Declaration["restore"]
+  > | null;
+  policy: PluginEnvironmentProviderV1Policy;
+}
+
+interface NormalizedPluginEnvironmentProviderV2 {
+  apiVersion: 2;
+  validate: NonNullable<ProviderModule["validate"]> | null;
+  create: ProviderModule["create"];
+  restore: NonNullable<ProviderModule["restore"]> | null;
   policy: import("../environment-provider.js").PluginEnvironmentProviderPolicy;
 }
+
+/** Normalized once at registration; `apiVersion` selects the context shape core builds for create and restore. */
+export type NormalizedPluginEnvironmentProvider =
+  NormalizedPluginEnvironmentProviderCommon &
+    (
+      | NormalizedPluginEnvironmentProviderV1
+      | NormalizedPluginEnvironmentProviderV2
+    );
 
 type ProviderNoun = "environment provider" | "machine provider";
 
@@ -2583,8 +2807,13 @@ function normalizeProviderInputs(
   return { schema: inputs, jsonSchema: jsonSchema.data };
 }
 
+/** Either context version; `apiVersion` tells them apart at runtime. */
+export type AnyPluginEnvironmentProviderDeclaration =
+  | PluginEnvironmentProviderDeclaration
+  | PluginEnvironmentProviderV1Declaration;
+
 export function validatePluginEnvironmentProviderDeclaration(
-  declaration: PluginEnvironmentProviderDeclaration,
+  declaration: AnyPluginEnvironmentProviderDeclaration,
 ): NormalizedPluginEnvironmentProvider {
   const { id, displayName } = requireProviderIdAndDisplayName(
     "environment provider",
@@ -2634,19 +2863,25 @@ export function validatePluginEnvironmentProviderDeclaration(
     declaration.availability,
     "availability",
   );
+  const existingPath =
+    declaration.apiVersion === 2
+      ? undefined
+      : declaration.experimental_existingPath;
+  const locate = declaration.locate;
   assertOptionalFunction(
     "environment provider",
     id,
-    declaration.experimental_existingPath,
+    existingPath,
     "experimental_existingPath",
   );
+  assertOptionalFunction("environment provider", id, locate, "a locate");
   assertOptionalFunction(
     "environment provider",
     id,
     declaration.restore,
     "a restore",
   );
-  return {
+  const common: NormalizedPluginEnvironmentProviderCommon = {
     id,
     displayName,
     description,
@@ -2655,18 +2890,44 @@ export function validatePluginEnvironmentProviderDeclaration(
     inputs: inputs === null ? null : inputs.schema,
     inputsJsonSchema: inputs === null ? null : inputs.jsonSchema,
     availability: declaration.availability ?? null,
+    locate:
+      locate ??
+      (existingPath === undefined
+        ? null
+        : ({ inputs }) => {
+            const path = existingPath(inputs);
+            return path === null ? null : { path, reuse: true };
+          }),
+    remove: declaration.remove,
+  };
+  if (declaration.apiVersion === 2) {
+    return {
+      ...common,
+      apiVersion: 2,
+      validate: declaration.validate ?? null,
+      create: declaration.create,
+      restore: declaration.restore ?? null,
+      policy: environmentProviderV2PolicySchema.parse(declaration.policy ?? {}),
+    };
+  }
+  if (declaration.apiVersion !== undefined && declaration.apiVersion !== 1) {
+    throw new Error(
+      `environment provider "${id}" declares apiVersion ${JSON.stringify(declaration.apiVersion)}; this bb supports 1 and 2`,
+    );
+  }
+  return {
+    ...common,
+    apiVersion: 1,
     validate: declaration.validate ?? null,
-    experimental_existingPath: declaration.experimental_existingPath ?? null,
     create: declaration.create,
     restore: declaration.restore ?? null,
-    remove: declaration.remove,
     policy: environmentProviderPolicySchema.parse(declaration.policy ?? {}),
   };
 }
 
 function normalizeEnvironmentProviderRequirements(
   id: string,
-  declaration: PluginEnvironmentProviderDeclaration,
+  declaration: Pick<PluginEnvironmentProviderDeclaration, "requires">,
 ): NormalizedPluginEnvironmentProviderRequirements {
   const requires = declaration.requires ?? {};
   if (
@@ -2709,6 +2970,15 @@ const environmentProviderPolicySchema = z
   })
   .strict();
 
+const environmentProviderV2PolicySchema = z
+  .object({
+    retireGraceMs: z.number().int().nonnegative().nullable().default(300_000),
+    pathKeys: z
+      .enum(["per-environment", "per-attempt"])
+      .default("per-environment"),
+  })
+  .strict();
+
 export const MACHINE_PROVIDER_DESCRIPTION_MAX_CHARS = 200;
 
 export interface NormalizedPluginMachineProvider {
@@ -2717,6 +2987,8 @@ export interface NormalizedPluginMachineProvider {
   description: string;
   icon: string;
   ephemeral: boolean;
+  /** `null` when the provider's machines can reach every server route kind. */
+  reachableServerRouteKinds: ServerAccessRouteKind[] | null;
   inputs: StandardSchemaV1 | null;
   inputsJsonSchema: JsonValue | null;
   availability: NonNullable<
@@ -2746,6 +3018,15 @@ export function validatePluginMachineProviderDeclaration(
   const icon = z.string().trim().min(1).parse(declaration.icon);
   assertProviderIconShape("machine provider", id, icon);
   const ephemeral = z.boolean().default(false).parse(declaration.ephemeral);
+  const reachableServerRouteKinds =
+    declaration.reachableServerRouteKinds === undefined
+      ? null
+      : z
+          .array(
+            z.enum(["local-network", "private-overlay", "relay", "custom"]),
+          )
+          .min(1)
+          .parse([...declaration.reachableServerRouteKinds]);
   const inputs = normalizeProviderInputs(
     "machine provider",
     id,
@@ -2786,6 +3067,7 @@ export function validatePluginMachineProviderDeclaration(
     description,
     icon,
     ephemeral,
+    reachableServerRouteKinds,
     inputs: inputs === null ? null : inputs.schema,
     inputsJsonSchema: inputs === null ? null : inputs.jsonSchema,
     availability: declaration.availability ?? null,
@@ -2798,8 +3080,13 @@ export function validatePluginMachineProviderDeclaration(
   };
 }
 
+type RegisteredServerAccessProviderDeclaration = Omit<
+  ServerAccessProviderDeclaration,
+  "routeKind"
+> & { routeKind?: ServerAccessProviderDeclaration["routeKind"] };
+
 export function validateServerAccessProviderDeclaration(
-  declaration: ServerAccessProviderDeclaration,
+  declaration: RegisteredServerAccessProviderDeclaration,
 ): ServerAccessProviderDeclaration {
   if (typeof declaration !== "object" || declaration === null)
     throw new Error("Invalid server access provider declaration");
@@ -2810,6 +3097,13 @@ export function validateServerAccessProviderDeclaration(
   )
     throw new Error("Invalid or reserved server access provider id");
   if (
+    declaration.routeKind !== undefined &&
+    !["local-network", "private-overlay", "relay", "custom"].includes(
+      declaration.routeKind,
+    )
+  )
+    throw new Error("Invalid server access route kind");
+  if (
     typeof declaration.displayName !== "string" ||
     !declaration.displayName.trim() ||
     typeof declaration.description !== "string" ||
@@ -2819,7 +3113,15 @@ export function validateServerAccessProviderDeclaration(
     typeof declaration.release !== "function"
   )
     throw new Error("Invalid server access provider declaration");
-  return declaration;
+  return {
+    id: declaration.id,
+    displayName: declaration.displayName,
+    description: declaration.description,
+    routeKind: declaration.routeKind ?? "custom",
+    availability: () => declaration.availability(),
+    acquire: (context) => declaration.acquire(context),
+    release: (context) => declaration.release(context),
+  };
 }
 
 const LEGACY_UNKNOWN_MIGRATION_HASH = "legacy-unknown";
@@ -2842,10 +3144,9 @@ export function runPluginStorageMigrations(
     database.exec("ALTER TABLE _bb_migrations ADD COLUMN statement_hash TEXT");
   }
   const rows = database
-    .prepare<
-      [],
-      { id: number; statement_hash: string | null }
-    >("SELECT id, statement_hash FROM _bb_migrations ORDER BY id")
+    .prepare<[], { id: number; statement_hash: string | null }>(
+      "SELECT id, statement_hash FROM _bb_migrations ORDER BY id",
+    )
     .all();
   const applied = new Map<number, string | null>();
   for (const row of rows) applied.set(row.id, row.statement_hash);
@@ -2884,13 +3185,20 @@ export function runPluginStorageMigrations(
   })();
 }
 
+const OAUTH_SCOPE_TOKEN = /^[\x21\x23-\x5b\x5d-\x7e]+$/u;
+
 export function normalizeHttpRouteRegistration(
   method: string,
   path: string,
   handler: unknown,
-  opts: { auth?: PluginHttpAuthMode } | undefined,
+  opts: PluginHttpRouteOptions | undefined,
   existingRoutes: readonly { method: string; path: string }[],
-): { method: string; path: string; auth: PluginHttpAuthMode } {
+): {
+  method: string;
+  path: string;
+  auth: PluginHttpAuthMode;
+  oauthScope: string | null;
+} {
   const normalizedMethod = String(method).toUpperCase();
   if (!PLUGIN_HTTP_METHODS.has(normalizedMethod)) {
     throw new Error(
@@ -2913,6 +3221,19 @@ export function normalizeHttpRouteRegistration(
       `invalid auth mode "${String(auth)}" for ${normalizedMethod} ${path} — use "local", "token", or "none"`,
     );
   }
+  const oauthScope = opts?.experimental_oauthScope ?? null;
+  if (oauthScope !== null) {
+    if (typeof oauthScope !== "string" || !OAUTH_SCOPE_TOKEN.test(oauthScope)) {
+      throw new Error(
+        `experimental_oauthScope for ${normalizedMethod} ${path} must be one OAuth scope token, got ${JSON.stringify(oauthScope)}`,
+      );
+    }
+    if (auth !== "local") {
+      throw new Error(
+        `experimental_oauthScope for ${normalizedMethod} ${path} needs auth "local", got "${auth}"`,
+      );
+    }
+  }
   if (
     existingRoutes.some(
       (route) => route.method === normalizedMethod && route.path === path,
@@ -2922,7 +3243,7 @@ export function normalizeHttpRouteRegistration(
       `http route ${normalizedMethod} ${path} is already registered`,
     );
   }
-  return { method: normalizedMethod, path, auth };
+  return { method: normalizedMethod, path, auth, oauthScope };
 }
 
 export function normalizeWebSocketRouteRegistration(
@@ -3041,6 +3362,28 @@ export function normalizeRealtimePayload(
     );
   }
   return JSON.parse(json);
+}
+
+export function createBackgroundRegistrar(
+  assertLive: () => void,
+  services: ReturnType<typeof validateBackgroundServiceRegistration>[],
+  schedules: ReturnType<typeof validateScheduleRegistration>[],
+  parseCron: (expression: string) => void,
+): PluginBackground {
+  return {
+    service(name, service) {
+      assertLive();
+      services.push(
+        validateBackgroundServiceRegistration(name, service, services),
+      );
+    },
+    schedule(name, cron, fn) {
+      assertLive();
+      schedules.push(
+        validateScheduleRegistration(name, cron, fn, schedules, parseCron),
+      );
+    },
+  };
 }
 
 export function validateBackgroundServiceRegistration(
@@ -3171,6 +3514,7 @@ export function normalizeAgentToolRegistration(args: {
     description: string;
     instructions?: string;
     presentation?: PluginRowPresentation;
+    experimental_alwaysListed?: boolean;
     parameters: unknown;
     execute(
       params: never,
@@ -3182,6 +3526,7 @@ export function normalizeAgentToolRegistration(args: {
   description: string;
   presentation: PluginRowPresentation | null;
   instructions: string | null;
+  alwaysListed: boolean;
   inputSchema: unknown;
   parse: AgentToolParse;
   execute: AgentToolExecute;
@@ -3238,6 +3583,14 @@ export function normalizeAgentToolRegistration(args: {
       `tool "${name}" must provide an execute(params, ctx) function`,
     );
   }
+  if (
+    tool.experimental_alwaysListed !== undefined &&
+    typeof tool.experimental_alwaysListed !== "boolean"
+  ) {
+    throw new Error(
+      `tool "${name}" experimental_alwaysListed must be a boolean`,
+    );
+  }
   const parameters: unknown = tool.parameters;
   let inputSchema: unknown;
   let parse: AgentToolParse;
@@ -3286,6 +3639,7 @@ export function normalizeAgentToolRegistration(args: {
       tool.instructions !== undefined && tool.instructions.trim().length > 0
         ? tool.instructions
         : null,
+    alwaysListed: tool.experimental_alwaysListed === true,
     inputSchema,
     parse,
     execute: (tool.execute as AgentToolExecute).bind(tool),
@@ -3374,22 +3728,19 @@ export function normalizeInteractionRequest(
       `ui.requestInput title must be 1-${PLUGIN_INTERACTION_MAX_TITLE_LENGTH} characters`,
     );
   }
-  let payload: JsonValue;
+  let json: string | undefined;
   try {
-    const json = JSON.stringify(request.payload);
-    if (json === undefined) throw new Error();
-    if (
-      Buffer.byteLength(json, "utf8") > PLUGIN_INTERACTION_MAX_PAYLOAD_BYTES
-    ) {
-      throw new Error("ui.requestInput payload exceeds 64 KiB");
-    }
-    payload = JSON.parse(json) as JsonValue;
-  } catch (error) {
-    if (error instanceof Error && error.message.includes("64 KiB")) {
-      throw error;
-    }
+    json = JSON.stringify(request.payload);
+  } catch {
     throw new Error("ui.requestInput payload must be JSON-serializable");
   }
+  if (json === undefined) {
+    throw new Error("ui.requestInput payload must be JSON-serializable");
+  }
+  if (Buffer.byteLength(json, "utf8") > PLUGIN_INTERACTION_MAX_PAYLOAD_BYTES) {
+    throw new Error("ui.requestInput payload exceeds 64 KiB");
+  }
+  const payload = JSON.parse(json) as JsonValue;
   const timeoutMs = request.timeoutMs ?? 10 * 60 * 1000;
   if (
     !Number.isInteger(timeoutMs) ||
@@ -3420,6 +3771,83 @@ export function normalizeInteractionRequest(
   };
 }
 
+type AgentRegistrations = import("@get-bb/plugin-sdk").PluginAgents;
+type EnvRegistrations = import("@get-bb/plugin-sdk").PluginProviders;
+
+export function createContributionRegistry(assertLive: () => void) {
+  const records: import("../decision-events.js").Contributions = {
+    agentConfigurationProvider: null,
+    instructionProvider: null,
+    mcpServersProvider: null,
+    providerEnvResolvers: new Map(),
+    providerEnvHealthResolvers: new Map(),
+  };
+  const agents: Pick<
+    AgentRegistrations,
+    "configure" | "contributeInstructions" | "experimental_contributeMcpServers"
+  > = {
+    configure(provider) {
+      assertLive();
+      if (records.agentConfigurationProvider !== null) {
+        throw new Error("agent configuration is already registered");
+      }
+      if (typeof provider !== "function") {
+        throw new Error(
+          "configure requires a provider function (context) => ({ tools, skills, instructions? })",
+        );
+      }
+      records.agentConfigurationProvider = provider;
+    },
+    contributeInstructions(provider) {
+      assertLive();
+      if (records.instructionProvider !== null) {
+        throw new Error("agent instructions are already registered");
+      }
+      if (typeof provider !== "function") {
+        throw new Error(
+          "contributeInstructions requires a provider function (ctx) => string | null",
+        );
+      }
+      records.instructionProvider = provider;
+    },
+    experimental_contributeMcpServers(provider) {
+      assertLive();
+      if (records.mcpServersProvider !== null) {
+        throw new Error("agent MCP servers are already registered");
+      }
+      if (typeof provider !== "function") {
+        throw new Error(
+          "experimental_contributeMcpServers requires a provider function (context) => servers | null",
+        );
+      }
+      records.mcpServersProvider = provider;
+    },
+  };
+  const providers: Omit<EnvRegistrations, "register"> = {
+    experimental_contributeEnv(providerId, resolve) {
+      assertLive();
+      validateProviderEnvContribution(
+        "provider environment contribution",
+        providerId,
+        resolve,
+        records.providerEnvResolvers,
+      );
+      records.providerEnvResolvers.set(providerId, resolve);
+    },
+    experimental_contributeEnvHealth(providerId, resolve) {
+      assertLive();
+      validateProviderEnvContribution(
+        "provider environment health contribution",
+        providerId,
+        resolve,
+        records.providerEnvHealthResolvers,
+      );
+      records.providerEnvHealthResolvers.set(providerId, resolve);
+    },
+  };
+  return { records, agents, providers };
+}
+
 export function validateProviderEnvContribution(
   label:
     | "provider environment contribution"
@@ -3443,43 +3871,41 @@ function normalizePluginAgentToolParameters(args: {
   index: number;
   value: unknown;
 }): Record<string, unknown> {
-  const { index, value } = args;
+  return normalizeToolParametersSchema(
+    `configure() output.tools[${args.index}].parameters`,
+    args.value,
+  );
+}
+
+function normalizeToolParametersSchema(
+  label: string,
+  value: unknown,
+): Record<string, unknown> {
   if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw new Error(
-      `configure() output.tools[${index}].parameters must be a JSON-schema object`,
-    );
+    throw new Error(`${label} must be a JSON-schema object`);
   }
   let serialized: string;
   try {
     serialized = JSON.stringify(value);
   } catch {
-    throw new Error(
-      `configure() output.tools[${index}].parameters is not JSON-serializable`,
-    );
+    throw new Error(`${label} is not JSON-serializable`);
   }
   if (serialized === undefined) {
-    throw new Error(
-      `configure() output.tools[${index}].parameters is not JSON-serializable`,
-    );
+    throw new Error(`${label} is not JSON-serializable`);
   }
   if (
     Buffer.byteLength(serialized, "utf8") >
     PLUGIN_AGENT_TOOL_PARAMETERS_MAX_BYTES
   ) {
     throw new Error(
-      `configure() output.tools[${index}].parameters exceeds the ${PLUGIN_AGENT_TOOL_PARAMETERS_MAX_BYTES}-byte limit`,
+      `${label} exceeds the ${PLUGIN_AGENT_TOOL_PARAMETERS_MAX_BYTES}-byte limit`,
     );
   }
   const parameters = JSON.parse(serialized) as Record<string, unknown>;
   if (parameters.type !== "object") {
-    throw new Error(
-      `configure() output.tools[${index}].parameters must have root type "object"`,
-    );
+    throw new Error(`${label} must have root type "object"`);
   }
-  assertNoRecursiveJsonSchemaReferences(
-    parameters,
-    `configure() output.tools[${index}].parameters`,
-  );
+  assertNoRecursiveJsonSchemaReferences(parameters, label);
   return parameters;
 }
 
@@ -3630,7 +4056,10 @@ export function normalizePluginAgentConfiguration(args: {
   const instructions =
     typeof output.instructions === "string" &&
     output.instructions.trim().length > 0
-      ? output.instructions.slice(0, PLUGIN_DYNAMIC_INSTRUCTIONS_MAX_CHARS)
+      ? sliceUtf16Head(
+          output.instructions,
+          PLUGIN_DYNAMIC_INSTRUCTIONS_MAX_CHARS,
+        )
       : null;
   const toolSelections = normalizePluginAgentToolSelections({
     knownIds: args.knownToolIds,
@@ -3649,31 +4078,428 @@ export function normalizePluginAgentConfiguration(args: {
   };
 }
 
-function normalizeRpcIssuePath(
-  path: StandardSchemaV1Issue["path"],
-): Array<string | number> | undefined {
-  if (path === undefined) return undefined;
-  const segments = Array.isArray(path) ? path : [path];
-  const normalized = segments.map((segment) => {
-    const key =
-      typeof segment === "object" && segment !== null
-        ? Reflect.get(segment, "key")
-        : segment;
-    return typeof key === "number" ? key : String(key);
-  });
-  return normalized.length > 0 ? normalized : undefined;
+/** A contributed MCP server after validation: `url` is an absolute address, or
+ * the server path of the contributing plugin's route. */
+export interface NormalizedPluginMcpServer {
+  name: string;
+  url: string | { serverPath: string };
+  headers: Record<string, string>;
 }
 
-function normalizeRpcIssues(
-  issues: readonly StandardSchemaV1Issue[],
-): PluginRpcValidationIssue[] {
-  return issues.map((issue) => {
-    const path = normalizeRpcIssuePath(issue.path);
-    return {
-      message: issue.message,
-      ...(path !== undefined ? { path } : {}),
-    };
-  });
+/** Server path of a plugin's `bb.http.route` route. */
+export function pluginHttpRouteServerPath(
+  pluginId: string,
+  route: string,
+): string {
+  return `/api/v1/plugins/${pluginId}/http${route}`;
+}
+
+function normalizePluginMcpServerHeaders(
+  label: string,
+  value: unknown,
+  reserved: ReadonlySet<string>,
+): Record<string, string> {
+  if (value === undefined) return {};
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw new Error(`${label}.headers must be an object of strings`);
+  }
+  const entries = Object.entries(value);
+  if (entries.length > PLUGIN_MCP_SERVER_HEADERS_MAX) {
+    throw new Error(
+      `${label}.headers exceeds the ${PLUGIN_MCP_SERVER_HEADERS_MAX}-header limit`,
+    );
+  }
+  const headers: Record<string, string> = {};
+  const seen = new Set<string>();
+  for (const [name, headerValue] of entries) {
+    const lower = name.toLowerCase();
+    if (!HTTP_HEADER_NAME_PATTERN.test(name)) {
+      throw new Error(
+        `${label}.headers has an invalid header name ${JSON.stringify(name)}`,
+      );
+    }
+    if (seen.has(lower)) {
+      throw new Error(`${label}.headers names ${JSON.stringify(name)} twice`);
+    }
+    if (reserved.has(lower)) {
+      throw new Error(
+        `${label}.headers may not set ${JSON.stringify(name)}: bb sets it on requests to a plugin route`,
+      );
+    }
+    if (
+      typeof headerValue !== "string" ||
+      headerValue.length > PLUGIN_MCP_SERVER_HEADER_VALUE_MAX_CHARS ||
+      !HTTP_HEADER_VALUE_PATTERN.test(headerValue)
+    ) {
+      throw new Error(
+        `${label}.headers[${JSON.stringify(name)}] must be a header value of at most ${PLUGIN_MCP_SERVER_HEADER_VALUE_MAX_CHARS} characters`,
+      );
+    }
+    seen.add(lower);
+    headers[name] = headerValue;
+  }
+  return headers;
+}
+
+/**
+ * Validate what a plugin's `experimental_contributeMcpServers` callback
+ * returned. `routePaths` are the paths the plugin registered with
+ * `bb.http.route`. Throws on the first problem, so a malformed result
+ * contributes nothing.
+ */
+export function normalizePluginMcpServers(args: {
+  pluginId: string;
+  routePaths: ReadonlySet<string>;
+  value: unknown;
+}): NormalizedPluginMcpServer[] {
+  if (args.value === null) return [];
+  if (!Array.isArray(args.value)) {
+    throw new Error(
+      "contributeMcpServers() must return an array of { name, route | url, headers? } or null",
+    );
+  }
+  if (args.value.length > PLUGIN_MCP_SERVERS_MAX) {
+    throw new Error(
+      `contributeMcpServers() output exceeds the ${PLUGIN_MCP_SERVERS_MAX}-server limit`,
+    );
+  }
+  const servers: NormalizedPluginMcpServer[] = [];
+  const names = new Set<string>();
+  for (let index = 0; index < args.value.length; index += 1) {
+    const label = `contributeMcpServers() output[${index}]`;
+    const entry: unknown = args.value[index];
+    if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+      throw new Error(`${label} must be an object`);
+    }
+    const unknownKeys = Object.keys(entry)
+      .filter((key) => !["name", "route", "url", "headers"].includes(key))
+      .sort();
+    if (unknownKeys.length > 0) {
+      throw new Error(
+        `${label} contains unknown field${unknownKeys.length === 1 ? "" : "s"}: ${unknownKeys.join(", ")}`,
+      );
+    }
+    const name: unknown = Reflect.get(entry, "name");
+    const route: unknown = Reflect.get(entry, "route");
+    const url: unknown = Reflect.get(entry, "url");
+    if (
+      typeof name !== "string" ||
+      !PLUGIN_MCP_SERVER_NAME_PATTERN.test(name)
+    ) {
+      throw new Error(
+        `${label}.name must be 1 to 64 characters of [a-zA-Z0-9_-]`,
+      );
+    }
+    if (names.has(name)) {
+      throw new Error(
+        `contributeMcpServers() output names ${JSON.stringify(name)} twice`,
+      );
+    }
+    if ((route === undefined) === (url === undefined)) {
+      throw new Error(`${label} must have exactly one of route or url`);
+    }
+    if (route !== undefined) {
+      if (
+        typeof route !== "string" ||
+        !route.startsWith("/") ||
+        route.includes("#")
+      ) {
+        throw new Error(
+          `${label}.route must be the path of one of this plugin's HTTP routes, such as "/mcp"`,
+        );
+      }
+      const routePath = route.split("?", 1)[0] ?? route;
+      if (!args.routePaths.has(routePath)) {
+        throw new Error(
+          `${label}.route ${JSON.stringify(routePath)} is not a route plugin ${JSON.stringify(args.pluginId)} registered with bb.http.route`,
+        );
+      }
+      servers.push({
+        name,
+        url: { serverPath: pluginHttpRouteServerPath(args.pluginId, route) },
+        headers: normalizePluginMcpServerHeaders(
+          label,
+          Reflect.get(entry, "headers"),
+          PLUGIN_MCP_ROUTE_RESERVED_HEADERS,
+        ),
+      });
+    } else {
+      let parsed: URL | null = null;
+      try {
+        parsed = typeof url === "string" ? new URL(url) : null;
+      } catch {
+        parsed = null;
+      }
+      if (
+        parsed === null ||
+        (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+        parsed.username !== "" ||
+        parsed.password !== ""
+      ) {
+        throw new Error(
+          `${label}.url must be an absolute http or https address without credentials`,
+        );
+      }
+      servers.push({
+        name,
+        url: parsed.href,
+        headers: normalizePluginMcpServerHeaders(
+          label,
+          Reflect.get(entry, "headers"),
+          new Set(),
+        ),
+      });
+    }
+    names.add(name);
+  }
+  return servers;
+}
+
+export const PLUGIN_AGENT_TOOL_SOURCE_MAX_TOOLS = 128;
+const PLUGIN_AGENT_SOURCE_TOOL_NAME_PATTERN = /^[a-zA-Z0-9_-]{1,64}$/u;
+const PLUGIN_AGENT_SOURCE_TOOL_DESCRIPTION_MAX_CHARS = 4096;
+export const PLUGIN_AGENT_TOOL_SOURCE_MAX_NAMESPACES = 128;
+export const PLUGIN_AGENT_SOURCE_NAMESPACE_DESCRIPTION_MAX_CHARS = 120;
+
+/** A plugin's tool source after registration checks. */
+export interface NormalizedPluginToolSource {
+  list(context: PluginAgentConfigurationContext): unknown;
+  execute: (
+    name: string,
+    params: unknown,
+    ctx: PluginAgentToolContext,
+  ) => PluginAgentToolResult | Promise<PluginAgentToolResult>;
+  presentation: PluginRowPresentation | null;
+}
+
+/** Validate `bb.agents.experimental_registerToolSource`'s argument. */
+export function normalizePluginToolSourceRegistration(args: {
+  pluginId: string;
+  declaredIconNames: ReadonlySet<string>;
+  source: unknown;
+}): NormalizedPluginToolSource {
+  const { source } = args;
+  if (typeof source !== "object" || source === null) {
+    throw new Error(
+      "experimental_registerToolSource requires { list(context), execute(name, params, ctx) }",
+    );
+  }
+  const list: unknown = Reflect.get(source, "list");
+  const execute: unknown = Reflect.get(source, "execute");
+  if (typeof list !== "function" || typeof execute !== "function") {
+    throw new Error(
+      "experimental_registerToolSource requires { list(context), execute(name, params, ctx) }",
+    );
+  }
+  const presentation = parsePluginRowPresentation(
+    "tool source",
+    Reflect.get(source, "presentation"),
+  );
+  if (presentation?.icon !== undefined) {
+    const problem = undeclaredIconProblem(
+      args.pluginId,
+      args.declaredIconNames,
+      presentation.icon.glyph,
+    );
+    if (problem !== null) {
+      throw new Error(`tool source presentation.icon ${problem}`);
+    }
+  }
+  return {
+    list: (context) => Reflect.apply(list, source, [context]),
+    execute: (name, params, ctx) =>
+      Reflect.apply(execute, source, [name, params, ctx]),
+    presentation,
+  };
+}
+
+/** One tool a source listed, after validation. */
+export interface NormalizedPluginSourceTool {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  namespace: string | null;
+}
+
+/** One namespace a source listed, after validation. */
+export interface NormalizedPluginSourceToolNamespace {
+  name: string;
+  description: string;
+}
+
+export const PLUGIN_AGENT_SOURCE_RESERVED_NAMESPACES: readonly string[] = [
+  "plugins",
+];
+
+function normalizePluginSourceToolNamespace(
+  label: string,
+  entry: unknown,
+): NormalizedPluginSourceToolNamespace {
+  if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+    throw new Error(`${label} must be an object`);
+  }
+  const name: unknown = Reflect.get(entry, "name");
+  const description: unknown = Reflect.get(entry, "description");
+  if (
+    typeof name !== "string" ||
+    !PLUGIN_AGENT_SOURCE_TOOL_NAME_PATTERN.test(name)
+  ) {
+    throw new Error(
+      `${label}.name must be 1 to 64 characters of [a-zA-Z0-9_-]`,
+    );
+  }
+  if (PLUGIN_AGENT_SOURCE_RESERVED_NAMESPACES.includes(name)) {
+    throw new Error(`${label}.name "${name}" is bb's own namespace`);
+  }
+  if (typeof description !== "string") {
+    throw new Error(`${label}.description must be a string`);
+  }
+  const line = description.replace(/\s+/gu, " ").trim();
+  return {
+    name,
+    description:
+      line.length <= PLUGIN_AGENT_SOURCE_NAMESPACE_DESCRIPTION_MAX_CHARS
+        ? line
+        : `${line.slice(0, PLUGIN_AGENT_SOURCE_NAMESPACE_DESCRIPTION_MAX_CHARS - 1).trimEnd()}…`,
+  };
+}
+
+function normalizePluginSourceTool(
+  label: string,
+  entry: unknown,
+  namespaces: ReadonlySet<string>,
+): NormalizedPluginSourceTool {
+  if (typeof entry !== "object" || entry === null || Array.isArray(entry)) {
+    throw new Error(`${label} must be an object`);
+  }
+  const name: unknown = Reflect.get(entry, "name");
+  const description: unknown = Reflect.get(entry, "description");
+  const namespace: unknown = Reflect.get(entry, "namespace");
+  if (
+    typeof name !== "string" ||
+    !PLUGIN_AGENT_SOURCE_TOOL_NAME_PATTERN.test(name)
+  ) {
+    throw new Error(
+      `${label}.name must be 1 to 64 characters of [a-zA-Z0-9_-]`,
+    );
+  }
+  if (RESERVED_AGENT_TOOL_NAMES.includes(name)) {
+    throw new Error(`${label}.name "${name}" is a built-in bb tool`);
+  }
+  if (
+    typeof description !== "string" ||
+    description.trim().length === 0 ||
+    description.length > PLUGIN_AGENT_SOURCE_TOOL_DESCRIPTION_MAX_CHARS
+  ) {
+    throw new Error(
+      `${label}.description must be 1 to ${PLUGIN_AGENT_SOURCE_TOOL_DESCRIPTION_MAX_CHARS} characters`,
+    );
+  }
+  if (
+    namespace !== undefined &&
+    (typeof namespace !== "string" || !namespaces.has(namespace))
+  ) {
+    throw new Error(
+      `${label}.namespace must be the name of one of the listed namespaces`,
+    );
+  }
+  const inputSchema = normalizeToolParametersSchema(
+    `${label}.inputSchema`,
+    Reflect.get(entry, "inputSchema"),
+  );
+  return {
+    name,
+    description,
+    inputSchema,
+    namespace: namespace ?? null,
+  };
+}
+
+function compareSourceKeys(left: string, right: string): number {
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+
+/**
+ * Validate what a tool source's `list` returned. A result that is not
+ * `{ tools, namespaces? }` (or null) or has too many entries throws, so it
+ * contributes nothing; an entry that breaks a rule or repeats a name is left
+ * out and reported in `problems`. Namespaces come sorted by name and tools
+ * by namespace, then name.
+ */
+export function normalizePluginSourceTools(value: unknown): {
+  tools: NormalizedPluginSourceTool[];
+  namespaces: NormalizedPluginSourceToolNamespace[];
+  problems: string[];
+} {
+  if (value === null) return { tools: [], namespaces: [], problems: [] };
+  const listedTools: unknown =
+    typeof value === "object" && !Array.isArray(value)
+      ? Reflect.get(value, "tools")
+      : undefined;
+  const listedNamespaces: unknown =
+    typeof value === "object" && !Array.isArray(value)
+      ? (Reflect.get(value, "namespaces") ?? [])
+      : undefined;
+  if (!Array.isArray(listedTools) || !Array.isArray(listedNamespaces)) {
+    throw new Error(
+      "tool source list() must return { tools: [{ name, description, inputSchema, namespace? }], namespaces?: [{ name, description }] } or null",
+    );
+  }
+  if (listedTools.length > PLUGIN_AGENT_TOOL_SOURCE_MAX_TOOLS) {
+    throw new Error(
+      `tool source list() output exceeds the ${PLUGIN_AGENT_TOOL_SOURCE_MAX_TOOLS}-tool limit`,
+    );
+  }
+  if (listedNamespaces.length > PLUGIN_AGENT_TOOL_SOURCE_MAX_NAMESPACES) {
+    throw new Error(
+      `tool source list() output exceeds the ${PLUGIN_AGENT_TOOL_SOURCE_MAX_NAMESPACES}-namespace limit`,
+    );
+  }
+  const problems: string[] = [];
+  const namespaces: NormalizedPluginSourceToolNamespace[] = [];
+  const namespaceNames = new Set<string>();
+  for (let index = 0; index < listedNamespaces.length; index += 1) {
+    const label = `tool source list() output.namespaces[${index}]`;
+    try {
+      const namespace = normalizePluginSourceToolNamespace(
+        label,
+        listedNamespaces[index],
+      );
+      if (namespaceNames.has(namespace.name)) {
+        throw new Error(`${label}.name "${namespace.name}" is listed twice`);
+      }
+      namespaceNames.add(namespace.name);
+      namespaces.push(namespace);
+    } catch (error) {
+      problems.push(error instanceof Error ? error.message : String(error));
+    }
+  }
+  const tools: NormalizedPluginSourceTool[] = [];
+  const names = new Set<string>();
+  for (let index = 0; index < listedTools.length; index += 1) {
+    const label = `tool source list() output.tools[${index}]`;
+    try {
+      const tool = normalizePluginSourceTool(
+        label,
+        listedTools[index],
+        namespaceNames,
+      );
+      if (names.has(tool.name)) {
+        throw new Error(`${label}.name "${tool.name}" is listed twice`);
+      }
+      names.add(tool.name);
+      tools.push(tool);
+    } catch (error) {
+      problems.push(error instanceof Error ? error.message : String(error));
+    }
+  }
+  namespaces.sort((left, right) => compareSourceKeys(left.name, right.name));
+  tools.sort(
+    (left, right) =>
+      compareSourceKeys(left.namespace ?? "", right.namespace ?? "") ||
+      compareSourceKeys(left.name, right.name),
+  );
+  return { tools, namespaces, problems };
 }
 
 const rpcRefusalSchema = z.object({
@@ -3700,32 +4526,7 @@ export function readPluginRpcRefusal(error: unknown): PluginRpcError | null {
   return parsed.success ? parsed.data : null;
 }
 
-export async function validateRpcValue(
-  schema: StandardSchemaV1,
-  value: unknown,
-  phase: "input" | "output",
-  fail: (error: PluginRpcError) => never,
-): Promise<unknown> {
-  let result: StandardSchemaV1Result<unknown>;
-  try {
-    result = await schema["~standard"].validate(value);
-  } catch (error) {
-    const detail = error instanceof Error ? error.message : String(error);
-    return fail({
-      code: phase === "input" ? "invalid_input" : "invalid_output",
-      message: `rpc ${phase} validator failed: ${detail}`,
-      issues: [{ message: detail }],
-    });
-  }
-  if (result.issues !== undefined) {
-    return fail({
-      code: phase === "input" ? "invalid_input" : "invalid_output",
-      message: `rpc ${phase} validation failed`,
-      issues: normalizeRpcIssues(result.issues),
-    });
-  }
-  return result.value;
-}
+export { describeRpcError, validateRpcValue } from "./rpc-validation.js";
 
 export function normalizeRpcJsonResult(
   value: unknown,
@@ -3794,4 +4595,41 @@ export function normalizeRpcJsonResult(
   }
 
   return visit(value);
+}
+
+const serverCapabilities = new Set<string>([
+  "@bb/realtime",
+  "@bb/environmentProviders",
+  "@bb/machineProviders",
+  "@bb/http",
+  "@bb/server",
+  "@bb/machineEnvironment",
+  "@bb/aiServices",
+  "@bb/platform",
+  "@bb/systemSettings",
+  preferences,
+  system,
+  terminals,
+  files,
+  "@bb/mentions",
+  "@bb/interactions",
+  "@bb/sidebar",
+  "@bb/dialogs",
+  workspace,
+  providers,
+  agents,
+  projects,
+  environments,
+  hosts,
+  threads,
+  ...Object.keys(decisionEvents).map((name) => "@bb/" + name),
+  background,
+  cli,
+  legacy,
+  logger,
+  storage,
+  settings,
+]);
+export function isServerCapability(key: string) {
+  return serverCapabilities.has(key);
 }

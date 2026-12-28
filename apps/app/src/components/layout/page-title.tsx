@@ -3,6 +3,7 @@ import {
   useContext,
   useLayoutEffect,
   useMemo,
+  useState,
   type ReactNode,
 } from "react";
 import { atom, useSetAtom } from "jotai";
@@ -75,21 +76,56 @@ type UsePageTitle = NonNullable<
   PluginNavPanelRegistration["experimental_usePageTitle"]
 >;
 
+interface PageTitleHookHostProps {
+  subPath: string;
+  search?: string;
+  focused: boolean;
+  children: ReactNode;
+}
+
+function createPageTitleHookHost(usePageTitle: UsePageTitle) {
+  return function PageTitleHookComponent({
+    subPath,
+    search,
+    focused,
+    children,
+  }: PageTitleHookHostProps) {
+    const value = usePageTitle({ subPath, experimental_search: search });
+    return (
+      <PageTitleProvider value={value} focused={focused}>
+        {children}
+      </PageTitleProvider>
+    );
+  };
+}
+
 export function PageTitleHookHost({
   usePageTitle,
   subPath,
+  search,
   focused = true,
   children,
 }: {
   usePageTitle: UsePageTitle;
   subPath: string;
+  search?: string;
   focused?: boolean;
   children: ReactNode;
 }) {
-  const value = usePageTitle({ subPath });
+  const [host, setHost] = useState(() => ({
+    usePageTitle,
+    Component: createPageTitleHookHost(usePageTitle),
+  }));
+  if (host.usePageTitle !== usePageTitle) {
+    setHost({
+      usePageTitle,
+      Component: createPageTitleHookHost(usePageTitle),
+    });
+  }
+  const { Component } = host;
   return (
-    <PageTitleProvider value={value} focused={focused}>
+    <Component subPath={subPath} search={search} focused={focused}>
       {children}
-    </PageTitleProvider>
+    </Component>
   );
 }

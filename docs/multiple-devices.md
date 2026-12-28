@@ -24,29 +24,140 @@ account from Settings → bb connect (or `bb account login`, or
 `bb connect --code ...` with a dashboard code), then open its getbb.app URL.
 The server owns the tunnel and reconnects after restart.
 
-For a private tailnet route, keep bb on its loopback default and publish it
-through Tailscale Serve:
+For a private tailnet route, keep bb on its loopback default and install the
+official Tailscale plugin on the server's machine (Plugins → Browse →
+Tailscale), then choose Settings → Tailscale → **Set up**. From the CLI:
 
 ```bash
-tailscale serve --bg --https=443 http://127.0.0.1:38886
-npx bb-app config set BB_APP_URL https://<machine>.<tailnet>.ts.net
+bb plugin install tailscale
+bb tailscale setup
 ```
 
-Start bb with `npx bb-app` and open the HTTPS URL. Tailscale ACLs are the access
-boundary for this route; do not expose the server through Funnel or the public
-internet. bb connect URLs require the paired account owner's session.
+Setup publishes bb through Tailscale Serve at
+`https://<machine>.<tailnet>.ts.net` (on bb's own port, such as `:38886`, when
+another service already uses 443), and bb accepts that address without
+`BB_APP_URL`. A Serve mapping to bb that you made by hand is adopted unchanged. Tailscale must be installed
+and signed in on the server's machine, with MagicDNS and HTTPS certificates on
+in the tailnet; `bb tailscale status` says what is missing. **Remove** (or
+`bb tailscale teardown`) turns off only the mapping bb created. Tailscale ACLs
+are the access boundary for this route; do not expose the server through
+Funnel or the public internet. bb connect URLs require the paired account
+owner's session.
 
 Existing remote host daemons that target a direct tailnet IP or
 `http://<machine>.<tailnet>.ts.net:38886` must migrate before restarting an
 upgraded server. Prefer pairing bb connect and re-adding the machine from
 Settings → Machines so its installer records the account-gated route. The
-private alternative is to open bb through the Tailscale Serve URL and re-run
-the Add machine installer from there.
+private alternative is to set up the Tailscale plugin, drag it to the top of
+Settings → Machines → How devices reach this server (or run
+`bb server access order tailscale`), and re-run the Add machine installer.
 
-For compatibility only, `npx bb-app --server-bind-host 0.0.0.0` restores direct
-IPv4 network access. The public API is unauthenticated and permits command
-execution and file reads, so use wildcard binding only behind a trusted network
-boundary and never through Funnel or the public internet.
+### Local network
+
+With the **Multiple server routes and device sign-in** experiment
+(`serverRoutes`, on for early adopters), add **Local network** from
+**Add a route** in Settings → Machines → How devices reach this server (or run
+`bb server access add local-network`) and bb also listens on this
+computer's private LAN addresses, without a restart. Devices and machines on
+that network then reach bb at `http://<LAN address>:38886`; the address is
+shown in Settings and `bb server access list`. Connected machines learn the
+route the next time their session opens and Settings → Machines shows "via
+Local network" for those using it.
+
+The route opens only while **Require sign-in** is on (see
+[Sign in](#sign-in)); until then its status says to turn it on, and bb does not
+listen on the network. The bundled **Local network** plugin finds the
+addresses; turning it off closes the route too. Devices on that network sign in, but the traffic is
+plain HTTP that anyone on the network can read. Add it only for a network you
+trust, and never on public Wi-Fi.
+
+Every route is optional and each keeps its own trust boundary: the local
+network trusts the network, the Tailscale route trusts the tailnet's ACLs, a
+Manual address trusts whatever fronts it, and bb connect trusts the account
+gate.
+`bb server access order` sets which one devices try first. Each time a machine
+connects it checks every route at once and uses the first that answers,
+favoring routes higher in the order. It stays on that route until the
+connection drops, then picks again, so a machine whose route stops answering
+moves to the next one within seconds, keeping its session if it reconnects
+within 30 seconds. Attachments and daemon updates stay on an
+encrypted (HTTPS) route while a machine uses the local network, unless the
+local network is the only route.
+
+`npx bb-app --server-bind-host 0.0.0.0` serves bb on every IPv4 interface, so
+other devices on a trusted network can open `http://<lan-ip>:38886`. Turn on
+**Require sign-in** first unless everyone on that network should have full
+access.
+
+### Sign in
+
+Device sign-in is part of the **Multiple server routes and device sign-in**
+experiment (`serverRoutes`), which is on for early adopters. Turn it on in
+Settings → Experiments (or `bb settings experiment serverRoutes true`) to add
+Settings → Devices. There, **Require sign-in** (or
+`bb access require-sign-in on|off`) decides whether other devices must sign in.
+Sign-in is enforced only while both are on. Require sign-in is off by default,
+and then bb works as it always has: anyone who can reach the server can use it,
+and a stale or foreign sign-in is ignored rather than refused. Turning the
+experiment off, or on again, also turns Require sign-in off, including when
+leaving early adopter changes it, so the experiment alone never starts
+enforcing sign-in.
+
+Turn it on before you open bb to a network. While it is on, every request needs
+a credential, including requests from the server machine itself. bb never
+trusts a request for its address: Tailscale Serve, nginx, socat or an SSH
+forward all reach the server from loopback, and some of them hide the real
+client. Turning it on never locks you out: the server refuses a caller that
+isn't signed in with 409 `sign_in_this_device_first`, so Settings → Devices
+signs its browser in with a pairing code before turning it on, the server
+machine's CLI uses the local token, and `bb access require-sign-in on` from a
+CLI on another computer signs that CLI in first. What stops working while it is on:
+
+- bb mobile app versions without device sign-in cannot add this server, and on
+  iPhone their notifications stop re-registering until the app is updated;
+  updated apps sign themselves in from their signed-in web view.
+- Marketplace plugins that call bb's API directly instead of through the plugin
+  SDK are refused until they are updated.
+
+Devices can sign in while it is off; revoking one takes effect once it is on.
+What each client uses:
+
+| Client                                                                      | Credential                                                                      | Setup                                                                                                              |
+| --------------------------------------------------------------------------- | ------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `bb` CLI, agents and scripts on the server machine                          | the local token in `<data dir>/local-access-token` (readable only by your user) | none: the CLI reads it for a loopback `BB_SERVER_URL`; set `BB_DATA_DIR` if the server uses another data directory |
+| bb desktop app on the server machine                                        | a browser session it creates from the local token                               | none                                                                                                               |
+| A browser on the server machine                                             | an HttpOnly session cookie                                                      | open the sign-in link `npx bb-app` prints at startup, or run `bb access pair --open`                               |
+| A browser elsewhere (LAN, Tailscale, reverse proxy)                         | an HttpOnly session cookie                                                      | enter a pairing code                                                                                               |
+| bb mobile app, desktop app on a remote server, `bb` CLI on another computer | a token bound to a key that never leaves the device (DPoP)                      | enter a pairing code; `bb access login --code <code>` for the CLI                                                  |
+| Execution machines                                                          | their machine key                                                               | none: the daemon's loopback proxy signs agents' `bb` commands in                                                   |
+| A browser bb connect signed in                                              | the bb connect gate's verdict                                                   | bb account sign-in                                                                                                 |
+
+To sign a device in:
+
+1. Make a one-time code on something already trusted: run `bb access pair`
+   on the server machine, or open Settings → Devices → **Sign in another
+   device** on a signed-in device (QR code, the code, and a countdown). Codes
+   last 10 minutes and work once.
+2. On the new device, open bb and enter the code, or scan the QR code.
+3. Settings → Devices and `bb access list` show every signed-in device;
+   **Revoke** or `bb access revoke <id>` signs one out at once and closes its
+   open connections.
+
+Browser sessions end after 30 days without use. Device-bound sessions renew
+while the device uses them and end after 30 days without use; their access
+tokens last an hour, and a token copied off the network is useless without the
+device's key. The bb mobile app's and desktop app's web views get a cookie that
+lasts at most an hour and is renewed by the app with its key.
+
+A sign-in made over HTTPS (Tailscale Serve, a TLS reverse proxy) is never
+accepted over plain HTTP: the browser cookie is `Secure`, the server refuses it
+on an HTTP request, and the CLI sends a token only to the exact origin it signed
+in at. After ten wrong codes within five minutes, bb answers further wrong
+codes with "too many wrong codes" for a few minutes; a correct code still
+works.
+
+A local MCP client uses the local address `bb mcp status` prints with the
+header `Authorization: Bearer bbl_<contents of local-access-token>`.
 
 Inside a container, `0.0.0.0` listens on the container's IPv4 interfaces; the
 container runtime must still publish that port to the host (for example,
@@ -113,8 +224,8 @@ getbb.app dashboard; its session stops working within about 20 seconds.
 Every phone
 takes one of the account's machine slots, so a machine-limit error means an
 unused device should be removed first. On a trusted network the app can also
-use a direct server URL (Tailscale Serve or `--server-bind-host 0.0.0.0`) with
-the same caveats as a browser. What the phone cannot do is listed in
+use a direct server URL (Tailscale Serve or `--server-bind-host 0.0.0.0`); it
+asks for a pairing code the first time, like a browser. What the phone cannot do is listed in
 [platform-support.md](platform-support.md#mobile-app).
 
 The dashboard folds devices that have not been used for 14 days under "Show N
@@ -145,6 +256,11 @@ the getbb.app dashboard under Devices, named after the computer, where
 you can remove it. After a removal, the app drops the
 credential and asks the local server again.
 
+To point the desktop app at a direct server (a custom URL such as a LAN or
+Tailscale address), enter a pairing code in its window the first time. The app
+keeps a device key for that server, encrypted with the OS keychain, and renews
+its sign-in while you use it.
+
 A remote server has no realtime link for keybindings and theme. The app re-reads
 them when it starts, when it becomes active, and every five minutes.
 
@@ -156,9 +272,10 @@ execute work. Choose Windows in the dialog for a PowerShell command; a Windows
 machine needs Node.js 22.19 or newer and Git for Windows, and its daemon starts
 when you sign in to Windows. It installs and enrolls a host daemon; when bb connect is paired,
 the installer also configures the machine credential used to reach the server
-through the account gate. Without bb connect, open the server through a
-Tailscale Serve URL before generating the installer; the loopback listener is
-not directly reachable from another machine. When bb connect is not paired and
+through the account gate. Without bb connect, set up the Tailscale plugin; the
+installer targets the first working route in the Settings → Machines order, so
+with Tailscale first it targets `https://<machine>.<tailnet>.ts.net`; the loopback listener
+is not directly reachable from another machine. When bb connect is not paired and
 the server URL is a loopback or unspecified address, the dialog does not show an
 installer. It asks you to set up machine access first by choosing the address
 machines should use. Once access is ready, the dialog also names the server
@@ -213,7 +330,7 @@ After it connects:
    machine, and browse to its folder. To map an existing project there instead,
    add its path or clone source in project settings.
 2. Select the machine when creating a thread, or use `bb thread spawn --machine
-<id-or-name> ...`.
+   <id-or-name> ...`.
 3. Inspect enrolled machines with `bb machine list`.
 
 Machine names are conveniences and may be duplicated; CLI targeting by name

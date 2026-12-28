@@ -8,12 +8,12 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
-import type { RuntimePermissionPolicy } from "@get-bb/plugin-sdk/provider-bridge";
-import { experimental_createDeltaAssembler as createDeltaAssembler } from "@get-bb/plugin-sdk/provider-bridge/testing";
+import type { RuntimePermissionPolicy } from "@get-bb/plugin/provider-bridge";
+import { createDeltaAssembler } from "@get-bb/plugin/provider-bridge/testing";
 import type {
   DeltaAssembler,
   ThreadEvent,
-} from "@get-bb/plugin-sdk/provider-bridge/testing";
+} from "@get-bb/plugin/provider-bridge/testing";
 import type { ServerNotification as CodexServerNotification } from "./generated/codex-app-server/schema/ServerNotification.js";
 import type { Turn } from "./generated/codex-app-server/schema/v2/Turn.js";
 import {
@@ -160,6 +160,7 @@ describe("codex workspace-write git-root staging", () => {
     const translator = createTranslator();
     try {
       const prepared = translator.prepareWorkspaceWriteGitRoots({
+        supportsAgentsEnabled: true,
         command: {
           threadId: "bb-thread-1",
           cwd: fixture.workspacePath,
@@ -197,6 +198,7 @@ describe("codex workspace-write git-root staging", () => {
     });
     try {
       const prepared = translator.prepareWorkspaceWriteGitRoots({
+        supportsAgentsEnabled: true,
         command: {
           threadId: "bb-thread-1",
           cwd: fixture.workspacePath,
@@ -233,6 +235,7 @@ describe("codex workspace-write git-root staging", () => {
         ["bb-thread-2", secondFixture],
       ] as const) {
         translator.prepareWorkspaceWriteGitRoots({
+          supportsAgentsEnabled: true,
           command: {
             threadId,
             cwd: fixture.workspacePath,

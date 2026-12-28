@@ -27,7 +27,8 @@ from the target, such as a private Tailscale Serve URL. A configured URL alone
 does not prove reachability.
 
   bb machine list                         List persistent machines with role, ID, type,
-                                          connection status, and relative last-seen time
+                                          kind, OS, connection status, and relative
+                                          last-seen time
     --all                                 Include disposable provider sandboxes
     --json                                Print the raw host list
   bb machine providers                    List installed machine providers
@@ -36,16 +37,23 @@ does not prove reachability.
     --key <idempotency-key>               Reuse this creation on retries
     --inputs <JSON>                       Non-secret provider inputs
     --no-wait                             Return the creating host ID immediately
-    --json                                Print the created machine as JSON
+    --json                                Print the created machine as JSON; with
+                                          --no-wait, a manual machine also carries
+                                          its enrollment command
   bb machine enroll --bootstrap-file <path>
     --bootstrap-env <NAME>                Alternative private bundle source
   bb machine show <id-or-name>            Show machine details
   bb machine rename <id-or-name> <name>   Rename a machine
+  bb machine set <id-or-name>             Set a machine's type or offline warning
+    --kind <kind>                         laptop, desktop, server or cloud; detected
+                                          goes back to the detected type
+    --warn-when-offline <on|off|default>  Whether the sidebar warns while it is offline
+    --json                                Print the updated machine as JSON
   bb machine retry-update <id-or-name>    Retry a pending daemon update now
   bb machine reconcile <id-or-name>       Reconcile compute with core’s recorded state
   bb machine suspend <id-or-name>         Suspend a provider-managed machine
   bb machine resume <id-or-name>          Resume a machine (already active is a no-op)
-  bb machine retry-cleanup <id-or-name>   Retry failed teardown now
+  bb machine retry-cleanup <id-or-name>   Retry failed teardown now with a fresh retry budget
   bb machine remove <id-or-name> [--yes]  Revoke and remove a machine
     --force                               Finish removing a disconnected machine whose
                                           environment cleanup failed; the provider's
@@ -53,6 +61,22 @@ does not prove reachability.
   bb machine provider-cli status <machine>
   bb machine provider-cli install <machine> <provider-id>
     --action <install|update>
+
+Each machine reports what it is when its daemon connects: `kind` is `laptop`,
+`desktop`, `server` or `cloud` (any machine a provider created, and any VM or
+container), `os` names the operating system and Linux distribution
+(`family`, os-release `id` and `idLike`, `name`, `version`), and `model` is
+the hardware model, such as `MacBook Air`. They stay set while the machine is
+offline, and are null for a machine that has not connected since bb learned to
+read them.
+
+`bb machine set --kind` overrides the detected type: `kind` is the type in effect,
+`detectedKind` what bb detected, and `kindOverride` your choice (null follows
+detection). The sidebar warns while a machine is offline unless
+`warnWhenOffline` is false: by default it is off for laptops, which are often
+closed, and on for every other type. `--warn-when-offline on|off` sets
+`notifyWhenOffline` for that machine; `default` clears it. Settings → Machines →
+a machine has the same controls. A failed cleanup always warns.
 
 `bb machine show` includes `threadStorageRootPath` from the latest daemon
 session without waking the machine (null before the first session).
@@ -68,7 +92,7 @@ it for any machine, so a sandbox machine can stay at Full Access while your
 laptop stays lower. `bb machine list --json` and `bb machine show` report the
 current limit.
 
-Standalone create does not create a thread or workspace. Omit inputs to use the
+Standalone create does not create a thread or environment. Omit inputs to use the
 provider defaults; supply JSON when its schema requires additional values. Omit
 `--key` to let the server generate one, or supply a stable key for retries.
 Creation is durable: `--no-wait` returns the creating host ID immediately;
@@ -91,8 +115,22 @@ environment setup. `bb machine reconcile` / `hosts.experimental_reconcile` is an
 explicit request, not a timer: for a machine core records as suspended, it runs
 the provider's save-and-stop operation, and the CLI polls until completion.
 Active machines and lifecycle operations already in progress are left alone.
-Retry cleanup is accepted only for a retiring machine whose provider teardown
-failed. `bb machine remove --force` / `hosts.delete({ hostId, force: true })`
+Failed provider teardown retries after 1, 2, 4, and 8 minutes. After five
+failed attempts the machine needs recovery: its lifecycle message starts with
+"Needs recovery", `lifecycle.teardown.needsRecovery` is true, `bb machine list`
+prints a retry-cleanup hint, and teardown keeps retrying once an hour so an
+orphaned cloud machine is still deleted. A machine waiting on an environment
+whose cleanup needs recovery also needs recovery: it shows that environment's
+message, `lifecycle.teardown.blockedByEnvironmentId` names the environment, and
+`bb machine list` tells you to run `bb environment cleanup <id> --recover`. Retry cleanup is
+accepted only for a retiring machine whose provider teardown failed; it resets
+the five-attempt budget and retries now. `bb machine remove` and
+`bb machine retry-cleanup` (`hosts.delete`, `hosts.experimental_retryCleanup`)
+answer `progress: "complete"` once the machine is gone and `"in-progress"` while
+teardown is still running; both exit 0. When the provider teardown or
+environment cleanup fails they fail with `machine_teardown_failed` (HTTP 502)
+and exit non-zero; the machine stays removing and bb keeps retrying the
+teardown on that schedule. `bb machine remove --force` / `hosts.delete({ hostId, force: true })`
 finishes removing a persistent machine that is disconnected and whose
 environment cleanup failed, for example because the computer no longer exists:
 it marks the machine's environments destroyed without running their teardown on
@@ -113,7 +151,23 @@ Application logs rotate in `logs/server.N.log` and `logs/host-daemon.N.log`
 under the selected data directory. Startup errors, crashes, and other output
 that bypasses the logger are appended to `logs/server-stdio.log` and
 `logs/host-daemon-stdio.log`; a file over 10 MB is renamed to `-stdio.1.log`
-when its service starts. Follow them with `tail -F`.
+when its service starts, and that file keeps only its last 10 MB. Follow them with `tail -F`.
+
+Server sweeps
+
+The server retries background sweep items that fail (for example an
+environment cleanup step or a retention pass) after 1, 2, 4, 8, 16, 32, and 60
+minutes. After eight failed attempts an item needs recovery: it keeps retrying
+once an hour, and the first success clears it. `bb server sweeps retry` gives it
+a fresh budget and runs it on the next sweep. Other items keep running.
+
+  bb server sweeps                        List failing sweep items and their state
+    --json                                Print machine-readable JSON output
+  bb server sweeps retry                  Run every item that needs recovery again
+    --json                                Print machine-readable JSON output
+
+SDK: `experimental_server.sweepFailures()` and
+`experimental_server.retrySweepFailures()`.
 
 Updates commands
 
@@ -145,9 +199,13 @@ CLI counterpart of Settings → Updates.
                                           for 15 minutes
   bb updates app dismiss                  Mark the last update result as seen
 
-`--when-idle`, `cancel`, and `auto on|off` need the `updateWhenIdle` experiment (on for early
-adopters; `bb settings experiment updateWhenIdle true`); while it is off they
-fail with a message naming it. `bb updates app apply --when-idle` updates at
+The sidebar update button counts provider CLI updates alongside bb and plugin
+updates. To leave them out, for example when an organization manages agent
+CLIs, turn off "Show provider CLI updates in the sidebar" on Settings → Updates
+or run `bb settings ui set sidebar.updates.providerCli false`. Settings →
+Updates and `bb updates` still list them.
+
+`bb updates app apply --when-idle` updates at
 once when no thread is running.
 Otherwise the server schedules the update and the command returns, so an agent
 can run it from its own thread; the server starts the update after every thread
@@ -164,10 +222,10 @@ until a newer one appears; you can still update to it by hand. Without
 `--when-idle` or `--yes`,
 apply asks before interrupting running threads and fails without a terminal.
 Updating restarts bb, which interrupts running threads; with the
-`resumeThreadsAfterRestart` experiment on they resume after the update, and
+`resumeThreadsAfterRestart` general setting on they resume after the update, and
 the prompt and the `threads_running` error say so.
 
-With `updateWhenIdle` on, once bb decides to restart into an update, new sends
+Once bb decides to restart into an update, new sends
 wait in the thread's queue (`sending after bb restarts to update` in
 `bb thread queue`) and go out after the restart, behind any resume; if the
 update is deferred, cancelled, or fails they go out at once.
@@ -176,7 +234,10 @@ update is deferred, cancelled, or fails they go out at once.
 that hosting app through its native updater. It never updates the desktop you
 are viewing from unless that desktop hosts this server.
 
-`bb updates apply` covers provider CLIs only. `bb updates app apply` updates
+`bb updates apply` covers provider CLIs only. It exits non-zero, with or
+without `--json`, when an install fails or a connected machine's provider
+status cannot be read; `bb machine provider-cli install` exits non-zero when
+its install fails. `bb updates app apply` updates
 bb itself when it was started from `npx bb-app` (or a global `bb-app`) without
 `--no-in-app-updates`: it installs the new version next to the running one and
 restarts into it. It does not roll back if the new version fails to start.
@@ -199,12 +260,12 @@ name. `--host` is an alias for `--machine`.
   bb project create --name "..." --root <path> --machine <id-or-name>
   bb project source add <projectId> --machine <id-or-name> --path <path>
 
-For thread spawning, machine targeting works with an unmanaged workspace path,
-a new managed worktree, or the personal workspace. Do not combine it with an
+For thread spawning, machine targeting works with an unmanaged folder path,
+a new managed worktree, or the personal folder. Do not combine it with an
 existing environment ID: the reused environment already selects its machine.
 `--new-machine` creates through a machine provider and always needs an explicit
 `--environment-provider <id>`; machine providers do not choose an environment.
-Use `--environment-inputs <json>` for workspace configuration, separately from
+Use `--environment-inputs <json>` for environment configuration, separately from
 `--machine-inputs <json>`. Machine inputs are persisted and readable by
 plugins; never put secrets there. Store credentials in plugin settings and pass
 only non-secret configuration or references.
@@ -225,7 +286,7 @@ checkout whose remote matches is registered instead of cloned again; a
 conflicting target is refused. bb owns a checkout it cloned (here or with
 `project source add --clone`), so environments in it run `.bb-env-setup.sh`
 and `.bb-env-teardown.sh`. The project needs a Git remote and the machine needs
-Git access to it. Choosing Personal workspace does not clone a project.
+Git access to it. Choosing Personal folder does not clone a project.
 Standalone `bb machine create` does not set up a project source and remains
 available until explicitly removed. Machines created for threads retire after
 their last live thread is archived when the provider declares them ephemeral.
@@ -238,17 +299,68 @@ instead of `--path` to clone the project's Git remote there; `--remote-url` and
 
 ## Server access
 
-Set Machines → Server URL reachable by machines, or run `bb settings general
-machineServerUrl https://bb.example.com`. An unset value uses BB_EXTERNAL_URL.
-Set Default machine access with
-`bb settings general defaultMachineAccess direct` or `connect`; `null` uses
-the first registered access provider, or direct when none is registered. An
-unpaired provider reports setup required. `bb settings show --json` includes
-fresh provider availability and the effective selection; failed or timed-out
-checks report unavailable. Machines use this access for ongoing runtime
-requests, including account-pool endpoints. A machine on bb connect access holds
+Machines and apps reach this server over routes: every access provider that is
+set up, in order. Routes are advertised to machines only with the
+`serverRoutes` experiment (on for early adopters); while it is off,
+`routes` is empty, `local-network` is unavailable and each machine uses only
+the URL it was installed with. Settings → Machines → How devices reach this server
+lists each route with its status and address, and offers the others from
+**Add a route**; the CLI is
+`bb server access list|add <id> [url]|remove <id>|order <id...>` (`--json` for
+`{serverId, routes, serverAccess}`). Routes:
+
+- `local-network` (Local network, not added by default): bb also listens on
+  this computer's private LAN addresses (`http://192.168.x.y:<port>`); no
+  restart. It opens only while sign-in is required
+  (`bb access require-sign-in on`); until then its status says so. Devices on
+  the network still sign in, but the traffic is plain HTTP, so add it only for
+  a trusted network; remove it from its ⋯ menu or with
+  `bb server access remove local-network`. Starting bb with
+  `--server-bind-host 0.0.0.0` already listens everywhere.
+- Plugin providers, such as `connect` (bb connect, `<handle>.getbb.app`) and
+  `tailscale` (the Tailscale plugin's Serve address,
+  `https://<machine>.<tailnet>.ts.net`; machines must be on the same tailnet).
+  Each is a route while its plugin reports it available; set it up or turn it
+  off in the plugin's settings (Manage).
+- `direct` (Manual): your own URL, from **Add a route** or
+  `bb server access add direct https://bb.example.com`; an unset value uses
+  BB_EXTERNAL_URL. Remove it from its ⋯ menu or with
+  `bb server access remove direct`.
+
+`bb server access order` puts the listed ids first. A route that needs setup
+or is unavailable is skipped. While `serverRoutes` is off, the rest follow
+plugin install order with Manual last. With it on, the default order is local
+network, private overlay (for example Tailscale), relay (bb connect), then
+custom. A new machine is installed with the first working route in that order,
+and with Local network only when nothing else works. A machine provider can
+limit its machines to the route kinds they can reach (Modal sandboxes use only
+relay and custom, never Local network or Tailscale); each
+connected machine then receives every route with its own credentials when its
+session opens, and is shown "via <route>" in Settings → Machines and the Route
+column of `bb machine list`. Each time a machine connects it probes every route
+(`/health` with a matching `serverId`, 2 s timeout) and uses the first that
+answers, giving each better-ranked route a 500 ms head start. It stays on that
+route until the connection drops and then picks again, so when its route stops
+answering a machine moves to the next route that answers, keeping its session
+if it reconnects within 30 seconds. Machines remember learned routes in
+`server-routes.json` in their data directory, so a restart starts on the best
+one. Attachments and daemon updates always use an encrypted route (HTTPS, such
+as bb connect) unless the server offers only
+its local network. The server has a
+stable id (`serverId` in `bb status --json`, `bb server access list --json`
+and `/health`) that moves with `bb server move`. An available route's hostname is
+accepted by the server's host and origin checks without BB_APP_URL (a plugin
+route's, such as Tailscale's, even with the experiment off). The server
+remembers the admitted addresses across restarts, keeps one through a failed or
+timed-out availability check, and drops it when the provider answers that it is
+unavailable or needs setup, the route is removed, or its plugin is disabled or
+removed.
+`bb settings show --json` includes fresh provider availability; failed or
+timed-out checks report unavailable. Machines use these routes for ongoing
+runtime requests, including account-pool endpoints. A machine on bb connect access holds
 a getbb.app machine credential that `bb machine remove` revokes; if that
-revocation fails, revoke the machine in the getbb.app dashboard.
+revocation fails, the machine is still removed and the response carries a
+warning (printed to stderr) to revoke the machine in the getbb.app dashboard.
 
 Remote access through getbb.app comes from the bundled bb account and Connect
 plugins: `bb account login|status|logout` signs this server in (bb-account
@@ -259,6 +371,52 @@ serves it at `<handle>.getbb.app` and shares HTTP ports from any enrolled host
 mobile app (also shown under Settings → Mobile → Add mobile device); `--json`
 prints `{code, serverUrl, apex, expiresAt}`. Without an installed bb, pair a
 dashboard code with `npx -p bb-app@latest bb connect --code <code>`.
+
+## Sign in other devices
+
+Sign-in is optional until it is turned on. It needs the `serverRoutes`
+experiment (`bb settings experiment serverRoutes true`, or Settings →
+Experiments; on for early adopters), which adds Settings → Devices; it is
+enforced only while that experiment and Require sign-in are both on. Turning
+the experiment off, or on again, also turns Require sign-in off. With either off (the default), a request without a credential is let in as it always was, and a
+stale or foreign credential is ignored. With it on, every request needs a
+credential and bb trusts no request for its address, so a reverse proxy or TCP
+forwarder on the server machine cannot hand strangers access. On the server
+machine the CLI, agents and scripts present the local token from
+`<data dir>/local-access-token` (mode 0600), which the CLI reads for a loopback
+`BB_SERVER_URL`; set `BB_DATA_DIR` when the server uses a non-default data
+directory. Without a credential the API then answers 401 `unauthenticated`.
+
+- `bb access require-sign-in [on|off] [--json]` shows or changes the setting
+  (also Settings → Devices → Require sign-in). Turning it on while the
+  `serverRoutes` experiment is off is refused with 409
+  `server_routes_experiment_disabled`, and a caller that isn't signed in is
+  refused with 409 `sign_in_this_device_first`, so turning it on never locks
+  out the caller: the server machine's CLI uses the local token, Settings →
+  Devices signs its browser in with a pairing code first, and a CLI on another
+  computer that isn't signed in pairs itself first. Machine
+  credentials cannot change it. The Local network server route only opens
+  while it is on.
+
+- `bb access pair [--url <origin>] [--open] [--json]` mints a one-time,
+  10-minute code (`XXXXX-XXXXX`); Settings → Devices shows the same code as a
+  QR code. `--url` prints `<origin>/pair#code=<code>`; `--open` opens that link
+  (default origin `BB_SERVER_URL`) in this computer's browser, which signs it in.
+- `bb access login --code <code> [--label <name>]` signs this CLI in to a
+  remote `BB_SERVER_URL` with a P-256 key it creates. The key and a one-hour
+  access token are stored per origin in `<data dir>/server-credentials.json`
+  (mode 0600); every request carries a DPoP proof, tokens renew automatically,
+  and a copied token is useless without the key. `bb access logout` revokes it
+  and forgets it; `bb access status` shows how the CLI is let in.
+- `bb access list [--json]` lists signed-in devices; `bb access revoke <id>`
+  signs one out and closes its open connections.
+
+A sign-in made over HTTPS is refused over plain HTTP. After ten wrong codes in
+five minutes, further wrong codes are refused for up to five minutes; a correct
+code still works. Agents on another
+enrolled machine reach the server through the daemon's loopback proxy, which
+signs them in with the machine's credential; machine credentials cannot mint
+codes or sign devices out.
 
 ## Move the server
 
@@ -346,7 +504,7 @@ or became stale, without changing its BB host ID:
 
 Run the printed command on the affected machine; if it fails, run it again. The
 machine re-enrolls with a new host key and server access and restarts its
-daemon service. Environments, workspaces, and thread associations are kept. The
+daemon service. Environments, folders, and thread associations are kept. The
 command reuses the data directory the daemon last reported (an explicit
 `BB_DATA_DIR` takes precedence) and refuses a directory that does not hold this
 machine. The server's own machine cannot be reconnected this way.
@@ -379,6 +537,14 @@ Treat it as a credential. It cannot be renewed and does not survive a server
 restart: after it expires, remove the machine and create it again (the app
 offers Generate new command). Server access is resolved through the selected
 default access provider. `--no-wait` returns the creating host ID.
+
+Scripts should use `bb machine create --provider manual --no-wait --json`
+instead of reading the printed text. It waits only until the command is ready,
+then prints the machine record with
+`enrollment: {command, windowsCommand, expiresAt}`, where `expiresAt` is epoch
+milliseconds. It fails if creation ends first, for example when no server
+access route works. Run `enrollment.command` on the target and keep `id` to
+remove the machine later. Other providers return `enrollment: null`.
 
 On Windows, the command installs under
 `%USERPROFILE%\.bb-machines\<server-host>`, starts the daemon at sign-in, and
@@ -431,3 +597,5 @@ Git config. `bb settings general machineGitCredentialsEnabled false` (the
 automatic GH_TOKEN switch in Settings → Environment variables) stops forwarding
 the server's gh credentials; `true` enables it again. This does not log the
 server out or suppress an explicit custom GH_TOKEN.
+
+Resume interrupted threads after a restart is available in Settings → General (default off). Toggle it with `bb settings general resumeThreadsAfterRestart true` or `false`, or through the SDK’s `system.updateGeneralSettings`. Existing experiment opt-ins are preserved.

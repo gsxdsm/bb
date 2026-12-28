@@ -1,12 +1,26 @@
 import { useMemo } from "react";
-import type { MarkdownProps } from "@get-bb/plugin-sdk";
+import type {
+  MarkdownProps,
+  PluginMessageDirectiveMessage,
+} from "@get-bb/plugin-sdk";
 import { getEnvironmentFilePreviewSourceAtRef } from "@bb/client-core";
-import { normalizeAbsoluteFilePath } from "@bb/shared-ui/lib/absolute-file-path";
 import {
+  getAbsoluteDirname,
+  isAbsoluteFilePathWithinRoot,
+  normalizeAbsoluteFilePath,
+} from "@bb/shared-ui/lib/absolute-file-path";
+import {
+  AUTHORED_MARKDOWN_THREAD_MENTIONS,
   MarkdownPreview,
-  type MarkdownThreadMentions,
 } from "@/components/ui/markdown-preview";
 import { buildMarkdownFileRouting } from "@/components/ui/markdown-file-routing";
+import { WithoutCodeFenceRenderers } from "@/components/ui/markdown-code-fence-renderers";
+import type { MarkdownMessageDirectives } from "@/components/ui/markdown-message-directives";
+import {
+  MessageCodeFences,
+  MessageSlotRegistriesProvider,
+  useMessageDirectives,
+} from "@/components/ui/message-markdown-slots";
 import {
   useMessageLinkRouting,
   useThreadTimelineNavigation,
@@ -14,20 +28,21 @@ import {
 import { useAppNavigationHost } from "@/lib/app-navigation-host";
 import {
   buildEnvironmentFileContentUrl,
+  buildHostFileContentUrl,
   buildThreadStorageRawContentUrl,
 } from "@/lib/file-content-urls";
 import { normalizeExperimentalLiveFileTarget } from "@/lib/live-file-navigation";
 import { useLocalFileLinkOpener } from "@/hooks/useLocalFileLinkOpener";
 import { useResolvedLiveFileRoot } from "@/hooks/useResolvedLiveFileTarget";
 
-const PLUGIN_MARKDOWN_THREAD_MENTIONS: MarkdownThreadMentions = {
-  mentions: [],
-  preserveSoftBreaks: false,
-};
+type PluginMarkdownDocument = NonNullable<
+  MarkdownProps["experimental_document"]
+>;
 
 function parsePluginMarkdownDocument(
-  document: NonNullable<MarkdownProps["experimental_document"]>,
-) {
+  document: PluginMarkdownDocument,
+): PluginMarkdownDocument | null {
+  if (document == null || typeof document !== "object") return null;
   const target = normalizeExperimentalLiveFileTarget(document.target);
   const threadId: unknown = document.threadId;
   const documentRootPath: unknown = document.rootPath;
@@ -35,10 +50,17 @@ function parsePluginMarkdownDocument(
     typeof documentRootPath === "string"
       ? normalizeAbsoluteFilePath({ path: documentRootPath })
       : null;
+  if (target === null || rootPath === null) return null;
+  if (target.kind === "host") {
+    return threadId === null &&
+      isAbsoluteFilePathWithinRoot({
+        rootPath,
+        candidatePath: getAbsoluteDirname({ path: target.path }),
+      })
+      ? { rootPath, target, threadId }
+      : null;
+  }
   if (
-    target === null ||
-    target.kind === "host" ||
-    rootPath === null ||
     typeof threadId !== "string" ||
     !threadId.trim() ||
     (target.kind === "thread-storage" && target.threadId !== threadId)
@@ -48,10 +70,6 @@ function parsePluginMarkdownDocument(
   return { rootPath, target, threadId };
 }
 
-type PluginMarkdownDocument = NonNullable<
-  ReturnType<typeof parsePluginMarkdownDocument>
->;
-
 function usePluginMarkdownMessageRouting() {
   return useMessageLinkRouting(useThreadTimelineNavigation()?.threadId);
 }
@@ -60,8 +78,10 @@ function PluginDocumentMarkdown({
   className,
   content,
   document,
+  messageDirectives,
 }: Pick<MarkdownProps, "className" | "content"> & {
-  document: PluginMarkdownDocument;
+  document: Extract<PluginMarkdownDocument, { threadId: string }>;
+  messageDirectives: MarkdownMessageDirectives | undefined;
 }) {
   const messageRouting = usePluginMarkdownMessageRouting();
   const navigation = useAppNavigationHost();
@@ -111,16 +131,20 @@ function PluginDocumentMarkdown({
       content={content}
       className={className}
       linkRouting={linkRouting}
-      threadMentions={PLUGIN_MARKDOWN_THREAD_MENTIONS}
+      messageDirectives={messageDirectives}
+      threadMentions={AUTHORED_MARKDOWN_THREAD_MENTIONS}
     />
   );
 }
 
-export function PluginMarkdown({
+function PluginMarkdownBody({
   content,
   className,
   experimental_document,
-}: MarkdownProps) {
+  messageDirectives,
+}: MarkdownProps & {
+  messageDirectives: MarkdownMessageDirectives | undefined;
+}) {
   const messageRouting = usePluginMarkdownMessageRouting();
   const document = useMemo(
     () =>
@@ -129,12 +153,27 @@ export function PluginMarkdown({
         : parsePluginMarkdownDocument(experimental_document),
     [experimental_document],
   );
-  if (document) {
+  const linkRouting = useMemo(() => {
+    if (document === undefined) return messageRouting;
+    if (document?.threadId !== null) return undefined;
+    const { rootPath, target, threadId } = document;
+    return buildMarkdownFileRouting({
+      hostId: target.hostId,
+      path: target.path,
+      rootPath,
+      threadId,
+      imagesOnly: true,
+      resolveRelativeSrc: (_relativePath, absolutePath) =>
+        buildHostFileContentUrl(target.hostId, absolutePath),
+    });
+  }, [document, messageRouting]);
+  if (document && document.threadId !== null) {
     return (
       <PluginDocumentMarkdown
         className={className}
         content={content}
         document={document}
+        messageDirectives={messageDirectives}
       />
     );
   }
@@ -143,8 +182,66 @@ export function PluginMarkdown({
       allowHtml
       content={content}
       className={className}
-      linkRouting={document === null ? {} : messageRouting}
-      threadMentions={PLUGIN_MARKDOWN_THREAD_MENTIONS}
+      linkRouting={linkRouting}
+      messageDirectives={messageDirectives}
+      threadMentions={AUTHORED_MARKDOWN_THREAD_MENTIONS}
     />
+  );
+}
+
+function parsePluginMarkdownMessage(
+  message: PluginMessageDirectiveMessage,
+): PluginMessageDirectiveMessage | null {
+  const { id, threadId, turnId, projectId }: Record<string, unknown> = {
+    ...message,
+  };
+  if (
+    typeof id !== "string" ||
+    !id.trim() ||
+    typeof threadId !== "string" ||
+    !threadId.trim() ||
+    (turnId !== null && typeof turnId !== "string") ||
+    (projectId !== null && typeof projectId !== "string")
+  ) {
+    return null;
+  }
+  return { id, threadId, turnId, projectId };
+}
+
+function PluginMessageMarkdown({
+  message: { id, threadId, turnId, projectId },
+  ...props
+}: MarkdownProps & { message: PluginMessageDirectiveMessage }) {
+  const message = useMemo(
+    () => ({ id, threadId, turnId, projectId }),
+    [id, threadId, turnId, projectId],
+  );
+  const messageDirectives = useMessageDirectives(message, null);
+  return (
+    <MessageCodeFences message={message} streaming={false}>
+      <PluginMarkdownBody {...props} messageDirectives={messageDirectives} />
+    </MessageCodeFences>
+  );
+}
+
+export function PluginMarkdown({
+  experimental_message,
+  ...props
+}: MarkdownProps) {
+  const message =
+    experimental_message === undefined
+      ? null
+      : parsePluginMarkdownMessage(experimental_message);
+  if (message === null) {
+    return (
+      <WithoutCodeFenceRenderers>
+        <PluginMarkdownBody {...props} messageDirectives={undefined} />
+      </WithoutCodeFenceRenderers>
+    );
+  }
+  return (
+    <MessageSlotRegistriesProvider>
+      <PluginMessageMarkdown {...props} message={message} />
+    </MessageSlotRegistriesProvider>
   );
 }

@@ -18,9 +18,9 @@ import { PERSONAL_PROJECT_ID } from "@bb/domain";
 import {
   APP_ROOT_ROUTE_PATH,
   getPluginDetailRoutePath,
-  getPluginPanelRoutePath,
+  getPluginPanelRoutePathFromUrlSubPath,
   getRootComposeRoutePath,
-  getThreadRoutePath,
+  getThreadLocationPath,
   PLUGIN_DETAIL_ROUTE_PATH,
   PLUGIN_PANEL_ROUTE_PATH,
 } from "@/lib/route-paths";
@@ -59,7 +59,7 @@ function createSinglePaneContentLayout(content: PaneContent): SplitLayout {
 
 export function paneContentRoute(content: PaneContent): string {
   if (content.kind === "thread") {
-    return getThreadRoutePath(content);
+    return getThreadLocationPath(content);
   }
   if (content.kind === "new-thread") {
     return getRootComposeRoutePath();
@@ -67,13 +67,12 @@ export function paneContentRoute(content: PaneContent): string {
   if (content.kind === "plugin-detail") {
     return getPluginDetailRoutePath({ pluginId: content.pluginId });
   }
-  const panelRoute = getPluginPanelRoutePath({
+  const pathname = getPluginPanelRoutePathFromUrlSubPath({
     pluginId: content.pluginId,
     path: content.panelPath,
+    urlSubPath: content.subPath,
   });
-  return content.subPath === ""
-    ? panelRoute
-    : `${panelRoute}/${content.subPath}`;
+  return pathname + (content.search ?? "");
 }
 
 function decodePluginRouteParam(value: string): string {
@@ -84,7 +83,10 @@ function decodePluginRouteParam(value: string): string {
   }
 }
 
-export function paneContentForPathname(pathname: string): PaneContent | null {
+export function paneContentForPathname(
+  pathname: string,
+  search = "",
+): PaneContent | null {
   if (pathname === APP_ROOT_ROUTE_PATH) {
     return { kind: "new-thread" };
   }
@@ -124,6 +126,7 @@ export function paneContentForPathname(pathname: string): PaneContent | null {
       pluginId: decodePluginRouteParam(panel.params.pluginId),
       panelPath: decodePluginRouteParam(panel.params.panelPath),
       subPath: panel.params["*"] ?? "",
+      ...(search ? { search } : {}),
     };
   }
   return null;
@@ -141,7 +144,8 @@ export function reconcileLayoutForContent(
     const withRouteState =
       existing.content.kind === "plugin-panel" &&
       content.kind === "plugin-panel" &&
-      existing.content.subPath !== content.subPath
+      (existing.content.subPath !== content.subPath ||
+        existing.content.search !== content.search)
         ? replacePaneContent(layout, existing.paneId, content)
         : layout;
     return withRouteState.focusedPaneId === existing.paneId

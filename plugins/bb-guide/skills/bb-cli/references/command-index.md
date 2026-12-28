@@ -6,6 +6,17 @@ This index lists every command path that the core CLI registers, including alias
 
 - `bb status`
 
+## access
+
+- `bb access`
+- `bb access pair`
+- `bb access login`
+- `bb access logout`
+- `bb access status`
+- `bb access require-sign-in`
+- `bb access list`
+- `bb access revoke`
+
 ## settings
 
 - `bb settings`
@@ -46,6 +57,11 @@ This index lists every command path that the core CLI registers, including alias
 - `bb project source add`
 - `bb project source update`
 - `bb project source delete`
+- `bb project folder`
+- `bb project folder list`
+- `bb project folder add`
+- `bb project folder update`
+- `bb project folder remove`
 - `bb project attachment`
 - `bb project attachment upload`
 - `bb project attachment download`
@@ -76,7 +92,7 @@ This index lists every command path that the core CLI registers, including alias
 - `bb provider disable`
 - `bb provider models`
 
-Use `--selected-model <model-id>` to discover its reasoning choices and include selected-only entries.
+It lists primary and selected-only models. Use `--selected-model <model-id>` to discover a model's reasoning choices.
 
 ## machine
 
@@ -92,6 +108,7 @@ Use `--selected-model <model-id>` to discover its reasoning choices and include 
 - `bb machine show`
 - `bb machine reconnect`
 - `bb machine rename`
+- `bb machine set`
 - `bb machine remove`
 - `bb machine suspend`
 - `bb machine resume`
@@ -105,6 +122,11 @@ Use `--selected-model <model-id>` to discover its reasoning choices and include 
 ## server
 
 - `bb server`
+- `bb server access`
+- `bb server access list`
+- `bb server access add`
+- `bb server access remove`
+- `bb server access order`
 - `bb server move`
 - `bb server move status`
 - `bb server move cancel`
@@ -113,6 +135,8 @@ Use `--selected-model <model-id>` to discover its reasoning choices and include 
 - `bb server unlock`
 - `bb server allow-connect`
 - `bb server delete-old-copy`
+- `bb server sweeps`
+- `bb server sweeps retry`
 - `bb server install-machine-service`
 
 ## updates
@@ -154,6 +178,7 @@ Use `--selected-model <model-id>` to discover its reasoning choices and include 
 - `bb thread create`
 - `bb thread new`
 - `bb thread fork`
+- `bb thread sidebar-page`
 - `bb thread list`
 - `bb thread show`
 - `bb thread get`
@@ -191,6 +216,8 @@ Use `--selected-model <model-id>` to discover its reasoning choices and include 
 - `bb thread archive`
 - `bb thread unarchive`
 - `bb thread restore-environment`
+- `bb thread export`
+- `bb thread import`
 - `bb thread pin`
 - `bb thread unpin`
 - `bb thread regenerate-title`
@@ -208,6 +235,13 @@ Use `--selected-model <model-id>` to discover its reasoning choices and include 
 - `bb thread clear`
 - `bb thread cancel-plan`
 - `bb thread clear-goal`
+- `bb thread background-tasks`
+- `bb thread background-tasks list`
+- `bb thread background-tasks stop`
+- `bb thread env`
+- `bb thread env list`
+- `bb thread env attach`
+- `bb thread env detach`
 - `bb thread interactions`
 - `bb thread interactions list`
 - `bb thread interactions show`
@@ -221,10 +255,12 @@ Use `--selected-model <model-id>` to discover its reasoning choices and include 
 
 - `bb environment`
 - `bb environment providers`
+- `bb environment create`
 - `bb environment list`
 - `bb environment delete`
 - `bb environment cleanup`
 - `bb environment show`
+- `bb environment repos`
 - `bb environment get`
 - `bb environment paths`
 - `bb environment update`
@@ -258,6 +294,8 @@ Use `--selected-model <model-id>` to discover its reasoning choices and include 
 
 - `bb plugin`
 - `bb plugin search`
+- `bb plugin graph`
+- `bb plugin doctor`
 - `bb plugin list`
 - `bb plugin source`
 - `bb plugin install`
@@ -270,12 +308,16 @@ Use `--selected-model <model-id>` to discover its reasoning choices and include 
 - `bb plugin types`
 - `bb plugin migrate`
 - `bb plugin build`
+- `bb plugin publish`
 - `bb plugin dev`
 - `bb plugin reload`
 - `bb plugin rpc`
 - `bb plugin rpc list`
 - `bb plugin rpc inspect`
 - `bb plugin rpc call`
+- `bb plugin services`
+- `bb plugin use`
+- `bb plugin call`
 - `bb plugin enable`
 - `bb plugin disable`
 - `bb plugin safe-mode`
@@ -291,6 +333,8 @@ Use `--selected-model <model-id>` to discover its reasoning choices and include 
 
 - `bb marketplace`
 - `bb marketplace add`
+- `bb marketplace disable`
+- `bb marketplace enable`
 - `bb marketplace list`
 - `bb marketplace refresh`
 - `bb marketplace remove`

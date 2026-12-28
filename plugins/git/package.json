@@ -6,7 +6,7 @@
   "description": "Git status, changed files and the Diff tab for each environment",
   "engines": {
     "bb": ">=0.0",
-    "bbPluginSdk": ">=0.6.90"
+    "bbPluginSdk": ">=0.6.330"
   },
   "bb": {
     "name": "Git",
@@ -40,7 +40,7 @@
     "@bb/server-contract": "workspace:*",
     "@bb/shared-ui": "workspace:*",
     "@bb/thread-view": "workspace:*",
-    "@tanstack/react-virtual": "3.14.20",
+    "@tanstack/react-virtual": "3.14.32",
     "bb-environment-provider-host": "workspace:*",
     "mime-types": "^3.0.2",
     "picomatch": "^4.0.7",
@@ -51,19 +51,22 @@
     "@bb/host-daemon-contract": "workspace:*",
     "@bb/plugin-build": "workspace:*",
     "@bb/test-helpers": "workspace:*",
+    "@get-bb/plugin": "workspace:*",
     "@get-bb/plugin-sdk": "workspace:*",
     "@testing-library/react": "^16.3.3",
     "@types/mime-types": "^3.0.1",
     "@types/node": "^22.20.5",
     "@types/picomatch": "^4.0.3",
-    "@types/react": "^19.3.0",
+    "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
+    "cron-parser": "^5.10.7",
+    "hono": "4.13.23",
     "jsdom": "^29.1.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "sonner": "^1.7.4",
+    "sonner": "^2.0.8",
     "tsrs": "0.18.0-ts7.1.0-dev.20260929",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "vitest": "^4.1.12"
+    "vitest": "^5.1.2"
   }
 }

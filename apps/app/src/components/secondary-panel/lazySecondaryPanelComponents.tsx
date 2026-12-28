@@ -8,10 +8,17 @@ import {
 import { useAtomValue } from "jotai";
 import { Panel } from "react-resizable-panels";
 import { cn } from "@bb/shared-ui/lib/utils";
-import { preloadTerminalModules } from "@/components/thread/terminal/terminal-modules";
+import { usePreloadTerminal } from "@/components/thread/terminal/terminal-renderer";
+import { CHROME_ROW_HEIGHT_CLASS } from "@/lib/bb-desktop";
+import { CORE_PLUGIN_ID } from "@bb/domain";
+import type { ExperimentalThreadTabProps } from "@get-bb/plugin-sdk";
 import { FilePreviewLoading } from "./FilePreviewChrome";
+import { ThreadInfo, ThreadInfoSkeleton } from "./info/ThreadInfo";
 import { SecondaryPanelContentSkeleton } from "./SecondaryPanelContentSkeleton";
-import { PANEL_COLLAPSE_TRANSITION_CLASS } from "./panelTransitionTokens";
+import {
+  getPanelCollapseTransitionClass,
+  usePanelCollapseTransitionsReadyContext,
+} from "./panelTransitionTokens";
 import {
   CONVERSATION_COLLAPSED_PANEL_SIZE_PERCENT,
   useSecondaryPanelMinimum,
@@ -33,6 +40,7 @@ function ThreadSecondaryPanelInlinePlaceholder({
   resizablePanelId,
   children,
 }: ThreadSecondaryPanelInlinePlaceholderProps) {
+  const transitionsReady = usePanelCollapseTransitionsReadyContext();
   const minimumSize = useSecondaryPanelMinimum();
   const persistedWidthPercent = useAtomValue(
     useContext(SecondaryPanelWidthPercentAtomContext),
@@ -54,8 +62,8 @@ function ThreadSecondaryPanelInlinePlaceholder({
       order={2}
       style={{ overflow: "clip" }}
       className={cn(
-        "min-w-0",
-        `relative transition-[flex-grow,flex-basis] ${PANEL_COLLAPSE_TRANSITION_CLASS}`,
+        "relative min-w-0 transition-[flex-grow,flex-basis]",
+        getPanelCollapseTransitionClass(transitionsReady),
         isOpen && !isConversationCollapsed && "border-l border-border-seam",
       )}
       data-testid="thread-secondary-panel-placeholder"
@@ -71,26 +79,65 @@ function ThreadSecondaryPanelInlinePlaceholder({
 
 function ThreadSecondaryPanelPlaceholderContent({
   activeTab,
-  metadataContent,
-}: Pick<LazyThreadSecondaryPanelProps, "activeTab" | "metadataContent">) {
+  threadInfo,
+}: Pick<LazyThreadSecondaryPanelProps, "activeTab" | "threadInfo">) {
+  const showsThreadInfo =
+    activeTab?.kind === "thread-info" ||
+    (activeTab?.kind === "plugin-fixed" &&
+      activeTab.pluginId === CORE_PLUGIN_ID &&
+      activeTab.tabId === "info");
+  if (showsThreadInfo) {
+    return (
+      <div className="flex min-h-0 flex-1 flex-col">
+        {threadInfo === null ? (
+          <ThreadInfoSkeleton />
+        ) : (
+          <ThreadInfo {...threadInfo} />
+        )}
+      </div>
+    );
+  }
   switch (activeTab?.kind) {
-    case "thread-info":
-      return (
-        <div className="flex min-h-0 flex-1 flex-col">{metadataContent}</div>
-      );
     case "workspace-file-preview":
     case "host-file-preview":
     case "thread-storage-file-preview":
       return <FilePreviewLoading path={activeTab.path} copyPath={null} />;
+    case "git-diff":
+    case "plugin-fixed":
+    case "plugin-page-fixed":
+    case "plugin-panel":
+    case "plugin-detail":
+      return null;
     default:
       return <SecondaryPanelContentSkeleton />;
   }
+}
+
+export function ThreadSecondaryPanelDrawerPlaceholder({
+  activeTab,
+  threadInfo,
+}: Pick<LazyThreadSecondaryPanelProps, "activeTab" | "threadInfo">) {
+  return (
+    <div
+      className="flex h-full min-h-0 flex-1 flex-col overflow-hidden bg-sidebar"
+      data-testid="thread-secondary-panel-drawer-placeholder"
+    >
+      <div aria-hidden className={cn("shrink-0", CHROME_ROW_HEIGHT_CLASS)} />
+      <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+        <ThreadSecondaryPanelPlaceholderContent
+          activeTab={activeTab}
+          threadInfo={threadInfo}
+        />
+      </div>
+    </div>
+  );
 }
 
 type LazyThreadSecondaryPanelProps = ComponentProps<
   ThreadSecondaryPanelModule["ThreadSecondaryPanel"]
 > & {
   drawerFallback: ReactNode;
+  threadInfo: ExperimentalThreadTabProps | null;
 };
 
 const ThreadSecondaryPanelSplit = defineSplit<LazyThreadSecondaryPanelProps>({
@@ -110,7 +157,7 @@ const ThreadSecondaryPanelSplit = defineSplit<LazyThreadSecondaryPanelProps>({
       >
         <ThreadSecondaryPanelPlaceholderContent
           activeTab={props.activeTab}
-          metadataContent={props.metadataContent}
+          threadInfo={props.threadInfo}
         />
       </ThreadSecondaryPanelInlinePlaceholder>
     ),
@@ -148,6 +195,7 @@ export const LazyThreadSecondaryPanel = Object.assign(
         for (const split of panelContentSplits) void split.preload();
       }
     }, [props.isOpen]);
+    usePreloadTerminal(props.isOpen);
     return <ThreadSecondaryPanelSplit {...props} />;
   },
   ThreadSecondaryPanelSplit,
@@ -159,12 +207,10 @@ export function preloadThreadSecondaryPanel(): void {
 
 export const LazyThreadTerminalPanel = defineSplit({
   id: "thread-terminal-panel",
-  load: () => {
-    preloadTerminalModules();
-    return import("@/components/thread/terminal/ThreadTerminalPanel").then(
+  load: () =>
+    import("@/components/thread/terminal/ThreadTerminalPanel").then(
       (module) => module.ThreadTerminalPanel,
-    );
-  },
+    ),
   loading: () => (
     <div role="status" aria-label="Loading terminal">
       <SecondaryPanelContentSkeleton />

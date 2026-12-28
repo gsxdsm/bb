@@ -7,6 +7,7 @@ import {
   type MachineEnvironmentList,
 } from "./api/machine-environment.js";
 import {
+  type DesktopQuitStatus,
   machineEnvironmentReplaceSchema,
   recordTelemetryEventRequestSchema,
   setAiServiceSelectionRequestSchema,
@@ -20,6 +21,7 @@ import {
   type SystemProviderEnabledRequest,
   type TestAiServiceRequest,
   type TestAiServiceResponse,
+  type SystemSetupGuideResponse,
 } from "./api/system.js";
 import {
   desktopBrowserBrokerProofRequestSchema,
@@ -59,14 +61,16 @@ import {
   type AppKeybindingOverrides,
   type Environment,
   type ExperimentUpdates,
-  type Experiments,
+  type ReportedExperiments,
   type Host,
   type PendingInteraction,
   type ProjectExecutionDefaults,
   type ProjectSource,
+  type ProjectSourceFolder,
   type ResolvedThreadExecutionOptions,
   type ThreadEventRow,
   type ThreadQueuedMessage,
+  type ThreadStatus,
   appSettingsUpdateSchema,
   appKeybindingOverridesSchema,
   appThemeSelectionSchema,
@@ -106,6 +110,8 @@ import {
   type CreateTerminalRequest,
   type CreateProjectRequest,
   type CreateProjectSourceRequest,
+  type CreateProjectSourceFolderRequest,
+  type UpdateProjectSourceFolderRequest,
   type CreateQueuedMessageRequest,
   type CreateThreadSectionRequest,
   type CreateThreadRequest,
@@ -120,16 +126,19 @@ import {
   type EnvironmentActionResponse,
   type EnvironmentArchiveThreadsResponse,
   type EnvironmentPathsQuery,
+  type EnvironmentReposResponse,
   type HostDirectoryListing,
   type HostDirectoryQuery,
   type HostDiscoveredReposResponse,
   type HostEnrollmentCommandResponse,
   type HostReconnectResponse,
   type HostListQuery,
+  type HostGetQuery,
   type HostDeleteQuery,
   type HostProviderCliStatusQuery,
   type EnvironmentCleanupQuery,
-  type HostActionResponse,
+  type HostRemovalResponse,
+  type OperationResponse,
   type HostCloneDefaultPathQuery,
   type HostCloneDefaultPathResponse,
   type HostFileListRequest,
@@ -139,13 +148,10 @@ import {
   type HostFileWriteRequest,
   type HostFileWriteResponse,
   type HostMkdirRequest,
-  type HostMkdirResponse,
   type HostMovePathRequest,
-  type HostMovePathResponse,
   type HostPathListRequest,
   type HostPathListResponse,
   type HostRemovePathRequest,
-  type HostRemovePathResponse,
   type CreateFilePreviewRequest,
   type CreateFilePreviewResponse,
   type HostPickFolderRequest,
@@ -164,6 +170,8 @@ import {
   type ProjectBranchesResponse,
   type ProjectCommandsQuery,
   type ProjectDefaultExecutionOptionsQuery,
+  type ProjectNewThreadExecutionQuery,
+  type NewThreadExecution,
   type ProjectFilesQuery,
   type ProjectListQuery,
   type ProjectPathsQuery,
@@ -196,9 +204,11 @@ import {
   type SetQueuedMessageGroupBoundaryRequest,
   type SendQueuedMessageRequest,
   type SendQueuedMessageResponse,
+  type SidebarBootstrapQuery,
   type SidebarBootstrapResponse,
+  type SidebarThreadPageQuery,
+  type SidebarThreadPageResponse,
   type SystemAttentionResponse,
-  type SystemSetupGuideResponse,
   type SystemConfigReloadResponse,
   type SystemConfigResponse,
   type SystemMobileAppReleasesResponse,
@@ -235,8 +245,11 @@ import {
   type TerminalOutputResponse,
   type TerminalResizeRequest,
   type ThreadArchiveAllResponse,
+  type ThreadImportForm,
+  type ThreadImportResponse,
   type ThreadChildSummaryResponse,
   type ThreadEventWaitQuery,
+  type ThreadStatusWaitQuery,
   type ThreadEventsQuery,
   type ThreadMessageQuery,
   type ThreadMessageResponse,
@@ -283,6 +296,7 @@ import {
   type TimelineTurnSummaryDetailsQuery,
   type TimelineTurnSummaryDetailsResponse,
   type ListEnvironmentsQuery,
+  type CreateEnvironmentRequest,
   type UpdateEnvironmentRequest,
   type UpdateThreadSectionRequest,
   type UpdateTerminalRequest,
@@ -295,7 +309,7 @@ import {
   type UpdateQueuedMessageRequest,
   type UploadedPromptAttachment,
   type WorkspaceFileListResponse,
-  type WorkspacePathListResponse,
+  type WorkspaceSearchPathListResponse,
   closeTerminalRequestSchema,
   copyProjectAttachmentsRequestSchema,
   createFilePreviewRequestSchema,
@@ -307,6 +321,8 @@ import {
   createHostJoinCodeRequestSchema,
   createMachineRequestSchema,
   createProjectSourceRequestSchema,
+  createProjectSourceFolderRequestSchema,
+  updateProjectSourceFolderRequestSchema,
   createQueuedMessageRequestSchema,
   queuedMessageListQuerySchema,
   updateQueuedMessageRequestSchema,
@@ -323,6 +339,7 @@ import {
   environmentPathsQuerySchema,
   hostDirectoryQuerySchema,
   hostListQuerySchema,
+  hostGetQuerySchema,
   hostDeleteQuerySchema,
   hostProviderCliStatusQuerySchema,
   environmentCleanupQuerySchema,
@@ -341,6 +358,7 @@ import {
   projectBranchesQuerySchema,
   projectCommandsQuerySchema,
   projectDefaultExecutionOptionsQuerySchema,
+  projectNewThreadExecutionQuerySchema,
   projectFilesQuerySchema,
   projectListQuerySchema,
   projectPathsQuerySchema,
@@ -373,11 +391,14 @@ import {
   systemAppUpdateApplyRequestSchema,
   systemAppUpdateQuerySchema,
   threadEventWaitQuerySchema,
+  threadStatusWaitQuerySchema,
   threadEventsQuerySchema,
   threadMessageQuerySchema,
   threadGetQuerySchema,
   threadCountQuerySchema,
   threadListQuerySchema,
+  sidebarBootstrapQuerySchema,
+  sidebarThreadPageQuerySchema,
   threadOpenRequestSchema,
   threadPaneActionRequestSchema,
   threadSearchQuerySchema,
@@ -393,6 +414,7 @@ import {
   threadConversationOutlineQuerySchema,
   timelineTurnSummaryDetailsQuerySchema,
   listEnvironmentsQuerySchema,
+  createEnvironmentRequestSchema,
   updateEnvironmentRequestSchema,
   updateHostRequestSchema,
   updateHostPermissionCeilingRequestSchema,
@@ -408,6 +430,11 @@ import {
   updateThreadTabsRequestSchema,
 } from "./api/thread-tabs.js";
 import {
+  attachThreadEnvironmentRequestSchema,
+  type AttachThreadEnvironmentRequest,
+  type ThreadEnvironmentLinksResponse,
+} from "./api/thread-environments.js";
+import {
   serverMoveCheckRequestSchema,
   serverMoveStartRequestSchema,
   type DeleteOldServerCopyResponse,
@@ -418,6 +445,28 @@ import {
   type ServerMoveStatus,
   type ServerMoveStatusResponse,
 } from "./api/server-move.js";
+import type {
+  ServerSweepFailuresResponse,
+  ServerSweepRetryResponse,
+} from "./api/server-sweeps.js";
+import {
+  createLocalSessionRequestSchema,
+  redeemAccessPairingRequestSchema,
+  setRequireSignInRequestSchema,
+  type SetRequireSignInRequest,
+  type SetRequireSignInResponse,
+  type CreateLocalSessionRequest,
+  type RenewAccessTokenResponse,
+  type SessionCookieResponse,
+  type WebsocketTicketResponse,
+  type AccessCredentialListResponse,
+  type AccessPairing,
+  type AccessSessionResponse,
+  type AccessSignOutResponse,
+  type RedeemAccessPairingRequest,
+  type RedeemAccessPairingResponse,
+  type RevokeAccessCredentialResponse,
+} from "./api/access.js";
 import {
   updateUiPreferenceRequestSchema,
   type PathUiPreferenceKey,
@@ -426,14 +475,98 @@ import {
   type UpdateUiPreferenceRequest,
 } from "./api/ui-preferences.js";
 import type { ApiError } from "./errors.js";
+import type { ThreadBackgroundTasksResponse } from "./api/thread-background-tasks.js";
 
 type PathProjectSourceId = { param: { id: string; sourceId: string } };
+type PathProjectSourceFolderId = {
+  param: { id: string; sourceId: string; folderId: string };
+};
 type PathThreadMessage = { param: { id: string; seq: string } };
 type PathThreadInteractionId = {
   param: { id: string; interactionId: string };
 };
+type PathThreadBackgroundTaskId = {
+  param: { id: string; itemId: string };
+};
+type PathThreadEnvironmentId = {
+  param: { id: string; environmentId: string };
+};
 
 export const publicApiRoutes = {
+  access: {
+    session: defineRoute({
+      path: "/access/session",
+      method: "get",
+      request: noRequest(),
+      response: jsonResponse<AccessSessionResponse>(),
+    }),
+    createPairing: defineRoute({
+      path: "/access/pairings",
+      method: "post",
+      request: noRequest(),
+      response: jsonResponse<AccessPairing>(),
+    }),
+    redeemPairing: defineRoute({
+      path: "/access/pairings/redeem",
+      method: "post",
+      request: jsonRequest<EmptyInput, RedeemAccessPairingRequest>(
+        redeemAccessPairingRequestSchema,
+      ),
+      response: jsonResponse<RedeemAccessPairingResponse>(),
+    }),
+    listCredentials: defineRoute({
+      path: "/access/credentials",
+      method: "get",
+      request: noRequest(),
+      response: jsonResponse<AccessCredentialListResponse>(),
+    }),
+    revokeCredential: defineRoute({
+      path: "/access/credentials/:id",
+      method: "delete",
+      request: noRequest<PathId>(),
+      response: jsonResponse<RevokeAccessCredentialResponse>(),
+    }),
+    signOut: defineRoute({
+      path: "/access/sign-out",
+      method: "post",
+      request: noRequest(),
+      response: jsonResponse<AccessSignOutResponse>(),
+    }),
+    renewToken: defineRoute({
+      path: "/access/token",
+      method: "post",
+      request: noRequest(),
+      response: jsonResponse<RenewAccessTokenResponse>(),
+    }),
+    createLocalSession: defineRoute({
+      path: "/access/local-sessions",
+      method: "post",
+      request: jsonRequest<EmptyInput, CreateLocalSessionRequest>(
+        createLocalSessionRequestSchema,
+      ),
+      response: jsonResponse<SessionCookieResponse>(),
+    }),
+    createDeviceBrowserSession: defineRoute({
+      path: "/access/device-browser-sessions",
+      method: "post",
+      request: noRequest(),
+      response: jsonResponse<SessionCookieResponse>(),
+    }),
+    createWebsocketTicket: defineRoute({
+      path: "/access/websocket-tickets",
+      method: "post",
+      request: noRequest(),
+      response: jsonResponse<WebsocketTicketResponse>(),
+    }),
+    setRequireSignIn: defineRoute({
+      path: "/access/require-sign-in",
+      method: "put",
+      request: jsonRequest<EmptyInput, SetRequireSignInRequest>(
+        setRequireSignInRequestSchema,
+      ),
+      response: jsonResponse<SetRequireSignInResponse>(),
+    }),
+  },
   promptHistory: {
     list: defineRoute({
       path: "/prompt-history",
@@ -497,7 +630,9 @@ export const publicApiRoutes = {
     sidebarBootstrap: defineRoute({
       path: "/sidebar-bootstrap",
       method: "get",
-      request: noRequest(),
+      request: optionalQueryRequest<EmptyInput, SidebarBootstrapQuery>(
+        sidebarBootstrapQuerySchema,
+      ),
       response: jsonResponse<SidebarBootstrapResponse>(),
     }),
     get: defineRoute({
@@ -518,7 +653,7 @@ export const publicApiRoutes = {
       path: "/projects/:id",
       method: "delete",
       request: noRequest<PathProjectId>(),
-      response: jsonResponse<{ ok: true }>(),
+      response: jsonResponse<OperationResponse>(),
     }),
     reorder: defineRoute({
       path: "/projects/:id/order",
@@ -535,6 +670,15 @@ export const publicApiRoutes = {
         projectDefaultExecutionOptionsQuerySchema,
       ),
       response: jsonResponse<ProjectExecutionDefaults | null>(),
+    }),
+    newThreadExecution: defineRoute({
+      path: "/projects/:id/new-thread-execution",
+      method: "get",
+      request: optionalQueryRequest<
+        PathProjectId,
+        ProjectNewThreadExecutionQuery
+      >(projectNewThreadExecutionQuerySchema),
+      response: jsonResponse<NewThreadExecution>(),
     }),
     promptHistory: defineRoute({
       path: "/projects/:id/prompt-history",
@@ -564,7 +708,37 @@ export const publicApiRoutes = {
       path: "/projects/:id/sources/:sourceId",
       method: "delete",
       request: noRequest<PathProjectSourceId>(),
-      response: jsonResponse<{ ok: true }>(),
+      response: jsonResponse<OperationResponse>(),
+    }),
+    listSourceFolders: defineRoute({
+      path: "/projects/:id/sources/:sourceId/folders",
+      method: "get",
+      request: noRequest<PathProjectSourceId>(),
+      response: jsonResponse<ProjectSourceFolder[]>(),
+    }),
+    addSourceFolder: defineRoute({
+      path: "/projects/:id/sources/:sourceId/folders",
+      method: "post",
+      request: jsonRequest<
+        PathProjectSourceId,
+        CreateProjectSourceFolderRequest
+      >(createProjectSourceFolderRequestSchema),
+      response: jsonResponse<ProjectSourceFolder>({ status: 201 }),
+    }),
+    updateSourceFolder: defineRoute({
+      path: "/projects/:id/sources/:sourceId/folders/:folderId",
+      method: "patch",
+      request: jsonRequest<
+        PathProjectSourceFolderId,
+        UpdateProjectSourceFolderRequest
+      >(updateProjectSourceFolderRequestSchema),
+      response: jsonResponse<ProjectSourceFolder>(),
+    }),
+    removeSourceFolder: defineRoute({
+      path: "/projects/:id/sources/:sourceId/folders/:folderId",
+      method: "delete",
+      request: noRequest<PathProjectSourceFolderId>(),
+      response: jsonResponse<OperationResponse>(),
     }),
     files: defineRoute({
       path: "/projects/:id/files",
@@ -592,7 +766,7 @@ export const publicApiRoutes = {
       request: queryRequest<PathProjectId, ProjectPathsQuery>(
         projectPathsQuerySchema,
       ),
-      response: jsonResponse<WorkspacePathListResponse>(),
+      response: jsonResponse<WorkspaceSearchPathListResponse>(),
     }),
     commands: defineRoute({
       path: "/projects/:id/commands",
@@ -670,7 +844,7 @@ export const publicApiRoutes = {
       request: jsonRequest<PathProjectId, CopyProjectAttachmentsRequest>(
         copyProjectAttachmentsRequestSchema,
       ),
-      response: jsonResponse<{ ok: true }>(),
+      response: jsonResponse<OperationResponse>(),
     }),
     attachmentContent: defineRoute({
       path: "/projects/:id/attachments/content",
@@ -721,7 +895,7 @@ export const publicApiRoutes = {
       request: jsonRequest<EmptyInput, HostMkdirRequest>(
         hostMkdirRequestSchema,
       ),
-      response: jsonResponse<HostMkdirResponse>(),
+      response: jsonResponse<OperationResponse>(),
     }),
     move: defineRoute({
       path: "/files/move",
@@ -729,7 +903,7 @@ export const publicApiRoutes = {
       request: jsonRequest<EmptyInput, HostMovePathRequest>(
         hostMovePathRequestSchema,
       ),
-      response: jsonResponse<HostMovePathResponse>(),
+      response: jsonResponse<OperationResponse>(),
     }),
     remove: defineRoute({
       path: "/files/remove",
@@ -737,7 +911,7 @@ export const publicApiRoutes = {
       request: jsonRequest<EmptyInput, HostRemovePathRequest>(
         hostRemovePathRequestSchema,
       ),
-      response: jsonResponse<HostRemovePathResponse>(),
+      response: jsonResponse<OperationResponse>(),
     }),
     createPreview: defineRoute({
       path: "/files/previews",
@@ -813,7 +987,7 @@ export const publicApiRoutes = {
       request: jsonRequest<EmptyInput, ExperimentalDesktopBrowserLeaseRequest>(
         desktopBrowserLeaseRequestSchema,
       ),
-      response: jsonResponse<{ ok: true }>(),
+      response: jsonResponse<OperationResponse>(),
     }),
     closeTab: defineRoute({
       path: "/desktop-browsers/close",
@@ -821,7 +995,7 @@ export const publicApiRoutes = {
       request: jsonRequest<EmptyInput, ExperimentalDesktopBrowserTabRequest>(
         desktopBrowserTabRequestSchema,
       ),
-      response: jsonResponse<{ ok: true }>(),
+      response: jsonResponse<OperationResponse>(),
     }),
     revealTab: defineRoute({
       path: "/desktop-browsers/reveal",
@@ -829,7 +1003,7 @@ export const publicApiRoutes = {
       request: jsonRequest<EmptyInput, ExperimentalDesktopBrowserTabRequest>(
         desktopBrowserTabRequestSchema,
       ),
-      response: jsonResponse<{ ok: true }>(),
+      response: jsonResponse<OperationResponse>(),
     }),
     captureTab: defineRoute({
       path: "/desktop-browsers/capture",
@@ -887,7 +1061,7 @@ export const publicApiRoutes = {
     get: defineRoute({
       path: "/hosts/:id",
       method: "get",
-      request: noRequest<PathId>(),
+      request: optionalQueryRequest<PathId, HostGetQuery>(hostGetQuerySchema),
       response: jsonResponse<
         Host & {
           connectMachineId: string | null;
@@ -949,7 +1123,7 @@ export const publicApiRoutes = {
       path: "/hosts/:id/retry-cleanup",
       method: "post",
       request: noRequest<PathId>(),
-      response: jsonResponse<HostActionResponse>(),
+      response: jsonResponse<HostRemovalResponse>(),
     }),
     delete: defineRoute({
       path: "/hosts/:id",
@@ -957,7 +1131,7 @@ export const publicApiRoutes = {
       request: optionalQueryRequest<PathId, HostDeleteQuery>(
         hostDeleteQuerySchema,
       ),
-      response: jsonResponse<{ ok: true }>(),
+      response: jsonResponse<HostRemovalResponse>(),
     }),
     directory: defineRoute({
       path: "/hosts/:id/directory",
@@ -1097,6 +1271,18 @@ export const publicApiRoutes = {
       request: noRequest(),
       response: binaryResponse<Uint8Array>(),
     }),
+    sweepFailures: defineRoute({
+      path: "/server/sweep-failures",
+      method: "get",
+      request: noRequest(),
+      response: jsonResponse<ServerSweepFailuresResponse>(),
+    }),
+    retrySweepFailures: defineRoute({
+      path: "/server/sweep-failures/retry",
+      method: "post",
+      request: noRequest(),
+      response: jsonResponse<ServerSweepRetryResponse>(),
+    }),
   },
 
   terminals: {
@@ -1179,7 +1365,7 @@ export const publicApiRoutes = {
       request: optionalQueryRequest<PathId, EnvironmentCleanupQuery>(
         environmentCleanupQuerySchema,
       ),
-      response: jsonResponse<{ ok: true }>(),
+      response: jsonResponse<OperationResponse>(),
     }),
     list: defineRoute({
       path: "/environments",
@@ -1189,12 +1375,24 @@ export const publicApiRoutes = {
       ),
       response: jsonResponse<Environment[]>(),
     }),
+    create: defineRoute({
+      path: "/environments",
+      method: "post",
+      request: jsonRequest<EmptyInput, CreateEnvironmentRequest>(
+        createEnvironmentRequestSchema,
+      ),
+      response: [
+        jsonResponse<Environment>({ status: 201 }),
+        jsonResponse<ApiError>({ status: 404 }),
+        jsonResponse<ApiError>({ status: 409 }),
+      ],
+    }),
     delete: defineRoute({
       path: "/environments/:id",
       method: "delete",
       request: noRequest<PathId>(),
       response: [
-        jsonResponse<{ ok: true }>(),
+        jsonResponse<OperationResponse>(),
         jsonResponse<ApiError>({ status: 404 }),
         jsonResponse<ApiError>({ status: 409 }),
       ],
@@ -1216,13 +1414,19 @@ export const publicApiRoutes = {
       ),
       response: jsonResponse<Environment>(),
     }),
+    repos: defineRoute({
+      path: "/environments/:id/repos",
+      method: "get",
+      request: noRequest<PathId>(),
+      response: jsonResponse<EnvironmentReposResponse>(),
+    }),
     paths: defineRoute({
       path: "/environments/:id/paths",
       method: "get",
       request: queryRequest<PathId, EnvironmentPathsQuery>(
         environmentPathsQuerySchema,
       ),
-      response: jsonResponse<WorkspacePathListResponse>(),
+      response: jsonResponse<WorkspaceSearchPathListResponse>(),
     }),
     file: defineRoute({
       path: "/environments/:id/files/:filePath{.+}",
@@ -1300,6 +1504,14 @@ export const publicApiRoutes = {
   },
 
   threads: {
+    sidebarPage: defineRoute({
+      path: "/threads/sidebar-page",
+      method: "get",
+      request: optionalQueryRequest<EmptyInput, SidebarThreadPageQuery>(
+        sidebarThreadPageQuerySchema,
+      ),
+      response: jsonResponse<SidebarThreadPageResponse>(),
+    }),
     list: defineRoute({
       path: "/threads",
       method: "get",
@@ -1462,7 +1674,7 @@ export const publicApiRoutes = {
       request: jsonRequest<PathId, DeleteThreadRequest>(
         deleteThreadRequestSchema,
       ),
-      response: jsonResponse<{ ok: true }>(),
+      response: jsonResponse<OperationResponse>(),
     }),
     childSummary: defineRoute({
       path: "/threads/:id/child-summary",
@@ -1554,7 +1766,7 @@ export const publicApiRoutes = {
       path: "/threads/:id/queued-messages/:queuedMessageId/edit-hold",
       method: "delete",
       request: noRequest<PathThreadAndQueuedMessage>(),
-      response: jsonResponse<{ ok: true }>(),
+      response: jsonResponse<OperationResponse>(),
     }),
     reorderQueuedMessage: defineRoute({
       path: "/threads/:id/queued-messages/:queuedMessageId/order",
@@ -1585,37 +1797,49 @@ export const publicApiRoutes = {
       path: "/threads/:id/queued-messages/:queuedMessageId",
       method: "delete",
       request: noRequest<PathThreadAndQueuedMessage>(),
-      response: jsonResponse<{ ok: true }>(),
+      response: jsonResponse<OperationResponse>(),
     }),
     stop: defineRoute({
       path: "/threads/:id/stop",
       method: "post",
       request: noRequest<PathId>(),
-      response: jsonResponse<{ ok: true }>(),
+      response: jsonResponse<OperationResponse & { status: ThreadStatus }>(),
     }),
     compact: defineRoute({
       path: "/threads/:id/compact",
       method: "post",
       request: noRequest<PathId>(),
-      response: jsonResponse<{ ok: true }>(),
+      response: jsonResponse<OperationResponse>(),
     }),
     clearContext: defineRoute({
       path: "/threads/:id/context/clear",
       method: "post",
       request: noRequest<PathId>(),
-      response: jsonResponse<{ ok: true }>(),
+      response: jsonResponse<OperationResponse>(),
     }),
     cancelPlan: defineRoute({
       path: "/threads/:id/plan/cancel",
       method: "post",
       request: noRequest<PathId>(),
-      response: jsonResponse<{ ok: true }>(),
+      response: jsonResponse<OperationResponse>(),
     }),
     clearGoal: defineRoute({
       path: "/threads/:id/goal/clear",
       method: "post",
       request: noRequest<PathId>(),
-      response: jsonResponse<{ ok: true }>(),
+      response: jsonResponse<OperationResponse>(),
+    }),
+    backgroundTasks: defineRoute({
+      path: "/threads/:id/background-tasks",
+      method: "get",
+      request: noRequest<PathId>(),
+      response: jsonResponse<ThreadBackgroundTasksResponse>(),
+    }),
+    stopBackgroundTask: defineRoute({
+      path: "/threads/:id/background-tasks/:itemId/stop",
+      method: "post",
+      request: noRequest<PathThreadBackgroundTaskId>(),
+      response: jsonResponse<OperationResponse>(),
     }),
     open: defineRoute({
       path: "/threads/:id/open",
@@ -1630,6 +1854,26 @@ export const publicApiRoutes = {
         threadPaneActionRequestSchema,
       ),
       response: jsonResponse<ThreadPaneActionResponse>(),
+    }),
+    environments: defineRoute({
+      path: "/threads/:id/environments",
+      method: "get",
+      request: noRequest<PathId>(),
+      response: jsonResponse<ThreadEnvironmentLinksResponse>(),
+    }),
+    attachEnvironment: defineRoute({
+      path: "/threads/:id/environments",
+      method: "post",
+      request: jsonRequest<PathId, AttachThreadEnvironmentRequest>(
+        attachThreadEnvironmentRequestSchema,
+      ),
+      response: jsonResponse<ThreadEnvironmentLinksResponse>(),
+    }),
+    detachEnvironment: defineRoute({
+      path: "/threads/:id/environments/:environmentId",
+      method: "delete",
+      request: noRequest<PathThreadEnvironmentId>(),
+      response: jsonResponse<ThreadEnvironmentLinksResponse>(),
     }),
     tabs: defineRoute({
       path: "/threads/:id/tabs",
@@ -1726,7 +1970,32 @@ export const publicApiRoutes = {
       path: "/threads/:id/unarchive",
       method: "post",
       request: noRequest<PathId>(),
-      response: jsonResponse<{ ok: true }>(),
+      response: jsonResponse<OperationResponse>(),
+    }),
+    /**
+     * Download the thread as a self-contained thread file: zstd-compressed JSONL
+     * with a header line naming the thread, then the thread's rows, every event
+     * in sequence order, and its attachments. A deleted thread can still be
+     * exported until its purge starts; 409 after that.
+     */
+    exportThread: defineRoute({
+      path: "/threads/:id/export",
+      method: "get",
+      request: noRequest<PathId>(),
+      response: binaryResponse<Uint8Array>(),
+    }),
+    /**
+     * Import a thread file, recreating a deleted thread in its project. A
+     * recreated archived thread counts as archived now. 404 when the project
+     * is not on this server; 400 when the file is not a thread file or uses an
+     * unknown format version; 409 when the thread still exists, is still being
+     * deleted, or another import or export of it is running.
+     */
+    importThread: defineRoute({
+      path: "/threads/import",
+      method: "post",
+      request: formRequest<EmptyInput, ThreadImportForm>(),
+      response: jsonResponse<ThreadImportResponse>(),
     }),
     /**
      * Ask the environment provider to restore a thread's destroyed environment
@@ -1820,6 +2089,19 @@ export const publicApiRoutes = {
         threadEventWaitQuerySchema,
       ),
       response: jsonResponse<ThreadEventRow | null>(),
+    }),
+    /**
+     * Long-polls for a change that can end a status wait: answers with the
+     * thread as soon as its status is not `notStatus` or its queued messages
+     * change, and with 204 when `waitMs` (at most 60000) passes first.
+     */
+    statusWait: defineRoute({
+      path: "/threads/:id/status/wait",
+      method: "get",
+      request: queryRequest<PathId, ThreadStatusWaitQuery>(
+        threadStatusWaitQuerySchema,
+      ),
+      response: jsonResponse<ThreadResponse | null>(),
     }),
     defaultExecutionOptions: defineRoute({
       path: "/threads/:id/default-execution-options",
@@ -1925,6 +2207,12 @@ export const publicApiRoutes = {
       request: noRequest(),
       response: jsonResponse<SystemMobileAppReleasesResponse>(),
     }),
+    quitStatus: defineRoute({
+      path: "/system/quit-status",
+      method: "get",
+      request: noRequest(),
+      response: jsonResponse<DesktopQuitStatus>(),
+    }),
     config: defineRoute({
       path: "/system/config",
       method: "get",
@@ -1965,7 +2253,7 @@ export const publicApiRoutes = {
       request: jsonRequest<EmptyInput, RecordTelemetryEventRequest>(
         recordTelemetryEventRequestSchema,
       ),
-      response: jsonResponse<{ ok: true }>(),
+      response: jsonResponse<OperationResponse>(),
     }),
     generalSettings: defineRoute({
       path: "/settings/general",
@@ -1991,7 +2279,7 @@ export const publicApiRoutes = {
       request: jsonRequest<EmptyInput, ExperimentUpdates>(
         experimentUpdatesSchema,
       ),
-      response: jsonResponse<Experiments>(),
+      response: jsonResponse<ReportedExperiments>(),
     }),
     appearance: defineRoute({
       path: "/settings/appearance",

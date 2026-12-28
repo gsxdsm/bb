@@ -17,6 +17,7 @@ import type {
   HostDirectoryQuery,
   HostDiscoveredReposResponse,
   HostActionResponse,
+  HostRemovalResponse,
   HostPathsExistRequest,
   HostPathsExistResponse,
   HostPickFolderRequest,
@@ -37,6 +38,14 @@ const JOB_POLL_INTERVAL_MS = 1_000;
 export interface HostGetArgs {
   hostId: string;
   signal?: AbortSignal;
+}
+
+export interface HostReadArgs extends HostGetArgs {
+  /**
+   * Also return a removed machine, disconnected, instead of failing with 404,
+   * so an environment it ran can still name it.
+   */
+  includeRemoved?: boolean;
 }
 
 export interface HostProviderCliStatusArgs extends HostGetArgs {
@@ -100,8 +109,7 @@ export interface HostProviderCliInstallJobArgs {
   signal?: AbortSignal;
 }
 
-export interface HostProviderCliInstallJobWaitArgs
-  extends HostProviderCliInstallJobArgs {
+export interface HostProviderCliInstallJobWaitArgs extends HostProviderCliInstallJobArgs {
   onJob?: (job: HostProviderCliInstallJob) => void;
 }
 
@@ -115,11 +123,22 @@ export interface HostProviderCliInstallJobsArea {
 
 export interface HostListArgs {
   includeCreating?: boolean;
+  /** Only machines this thread made for itself. Experimental: see docs/api_to_audit.md. */
+  ownerThreadId?: string;
   type?: HostType;
   signal?: AbortSignal;
 }
 
-export interface MachineCreateArgs extends CreateMachineRequest {
+export interface MachineCreateArgs extends Omit<
+  CreateMachineRequest,
+  "ownerThreadId"
+> {
+  /**
+   * The thread this machine is made for. bb removes the machine when that
+   * thread is archived or deleted. `null` or absent: the machine stays until
+   * it is deleted. Experimental: see docs/api_to_audit.md.
+   */
+  ownerThreadId?: string | null;
   wait?: boolean;
   signal?: AbortSignal;
 }
@@ -129,7 +148,7 @@ export interface MachineProviderListArgs {
 }
 
 export type HostCreateJoinCodeResult = CreateHostJoinCodeResponse;
-export type HostDeleteResult = { ok: true };
+export type HostDeleteResult = HostRemovalResponse;
 export type HostDirectoryResult = HostDirectoryListing;
 export type HostDiscoverReposResult = HostDiscoveredReposResponse;
 export type HostGetResult = Host & {
@@ -146,6 +165,7 @@ export type HostPickFolderResult = HostPickFolderResponse;
 export type HostProviderCliStatusResult = HostProviderCliStatusResponse;
 export type HostRetryUpdateResult = HostRetryUpdateResponse;
 export type HostActionResult = HostActionResponse;
+export type HostRetryCleanupResult = HostRemovalResponse;
 export type HostUpdateResult = Host;
 export type MachineProviderListResult = SystemMachineProvider[];
 
@@ -165,7 +185,7 @@ export interface HostsArea {
   experimental_discoverRepos(
     args: HostDiscoverReposArgs,
   ): Promise<HostDiscoverReposResult>;
-  get(args: HostGetArgs): Promise<HostGetResult>;
+  get(args: HostReadArgs): Promise<HostGetResult>;
   cloneDefaultPath(
     args: HostCloneDefaultPathArgs,
   ): Promise<HostCloneDefaultPathResult>;
@@ -186,7 +206,9 @@ export interface HostsArea {
     args: HostProviderCliStatusArgs,
   ): Promise<HostProviderCliStatusResult>;
   experimental_resume(args: HostActionArgs): Promise<Host>;
-  experimental_retryCleanup(args: HostActionArgs): Promise<HostActionResult>;
+  experimental_retryCleanup(
+    args: HostActionArgs,
+  ): Promise<HostRetryCleanupResult>;
   retryUpdate(args: HostRetryUpdateArgs): Promise<HostRetryUpdateResult>;
   experimental_suspend(args: HostActionArgs): Promise<Host>;
   experimental_reconcile(args: HostActionArgs): Promise<Host>;
@@ -253,6 +275,10 @@ export function createHostsArea(args: CreateSdkAreaArgs): HostsArea {
               machineProviderId: input.machineProviderId,
               inputs: input.inputs,
               ...(input.key === undefined ? {} : { key: input.key }),
+              ...(input.ownerThreadId === undefined ||
+              input.ownerThreadId === null
+                ? {}
+                : { ownerThreadId: input.ownerThreadId }),
             },
           },
           ...signalRequestArgs(input.signal),
@@ -299,18 +325,16 @@ export function createHostsArea(args: CreateSdkAreaArgs): HostsArea {
       );
     },
     async delete(input) {
-      await transport.readVoid(
+      return transport.readJson(
         transport.api.v1.hosts[":id"].$delete({
           param: { id: input.hostId },
           query: input.force ? { force: "true" } : {},
         }),
       );
-      return { ok: true };
     },
     async experimental_deleteOldServerCopy(input) {
-      const jobs = transport.api.v1.hosts[":id"]["old-server-copy"][
-        "delete-jobs"
-      ];
+      const jobs =
+        transport.api.v1.hosts[":id"]["old-server-copy"]["delete-jobs"];
       const read = async (jobId: string): Promise<OldServerCopyDeleteJob> =>
         oldServerCopyDeleteJobResponseSchema.parse(
           await transport.readJson(
@@ -318,9 +342,7 @@ export function createHostsArea(args: CreateSdkAreaArgs): HostsArea {
           ),
         ).job;
       const started = oldServerCopyDeleteJobResponseSchema.parse(
-        await transport.readJson(
-          jobs.$post({ param: { id: input.hostId } }),
-        ),
+        await transport.readJson(jobs.$post({ param: { id: input.hostId } })),
       ).job;
       const job = await waitForJob({
         job: started,
@@ -330,7 +352,9 @@ export function createHostsArea(args: CreateSdkAreaArgs): HostsArea {
       });
       if (job.state === "completed") return { deleted: job.deleted };
       throw new Error(
-        job.state === "failed" ? job.error : "Deleting the old copy did not finish",
+        job.state === "failed"
+          ? job.error
+          : "Deleting the old copy did not finish",
       );
     },
     async directory(input) {
@@ -355,9 +379,12 @@ export function createHostsArea(args: CreateSdkAreaArgs): HostsArea {
     async get(input) {
       return transport.readJson(
         transport.api.v1.hosts[":id"].$get(
-          {
-            param: { id: input.hostId },
-          },
+          input.includeRemoved === true
+            ? {
+                param: { id: input.hostId },
+                query: { includeRemoved: "true" },
+              }
+            : { param: { id: input.hostId } },
           ...signalRequestArgs(input.signal),
         ),
       );
@@ -399,6 +426,9 @@ export function createHostsArea(args: CreateSdkAreaArgs): HostsArea {
                 : {
                     includeCreating: input.includeCreating ? "true" : "false",
                   }),
+              ...(input?.ownerThreadId === undefined
+                ? {}
+                : { ownerThreadId: input.ownerThreadId }),
               ...(input?.type === undefined ? {} : { type: input.type }),
             },
           },
@@ -487,7 +517,11 @@ export function createHostsArea(args: CreateSdkAreaArgs): HostsArea {
       return transport.readJson(
         transport.api.v1.hosts[":id"].$patch({
           param: { id: input.hostId },
-          json: { name: input.name },
+          json: {
+            name: input.name,
+            kindOverride: input.kindOverride,
+            notifyWhenOffline: input.notifyWhenOffline,
+          },
         }),
       );
     },

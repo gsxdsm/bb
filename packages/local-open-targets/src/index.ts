@@ -3,6 +3,7 @@ import {
   hostToolchain,
   execPortableFile,
   pathExists,
+  resolveUserShell,
   sanitizeInheritedChildProcessEnv,
 } from "@bb/process-utils";
 import fs from "node:fs/promises";
@@ -745,17 +746,25 @@ function sortNewestNameFirst(entries: string[]): string[] {
   return [...entries].sort((a, b) => b.localeCompare(a));
 }
 
-async function findJetBrainsToolboxApplicationPath(
-  definition: LaunchAdapter,
-  runtime: WorkspaceOpenTargetRuntime,
-): Promise<string | null> {
-  if (
-    definition.macos.openMode === "default-app" ||
-    definition.macos.jetBrainsToolbox === undefined
-  ) {
-    return null;
-  }
+const jetBrainsToolboxApplicationScans = new WeakMap<
+  WorkspaceOpenTargetRuntime,
+  Promise<readonly string[]>
+>();
 
+function listJetBrainsToolboxApplicationPaths(
+  runtime: WorkspaceOpenTargetRuntime,
+): Promise<readonly string[]> {
+  let scan = jetBrainsToolboxApplicationScans.get(runtime);
+  if (scan === undefined) {
+    scan = scanJetBrainsToolboxApplicationPaths(runtime);
+    jetBrainsToolboxApplicationScans.set(runtime, scan);
+  }
+  return scan;
+}
+
+async function scanJetBrainsToolboxApplicationPaths(
+  runtime: WorkspaceOpenTargetRuntime,
+): Promise<readonly string[]> {
   const toolboxRoot = path.join(
     runtime.env?.HOME ?? os.homedir(),
     "Library",
@@ -764,6 +773,7 @@ async function findJetBrainsToolboxApplicationPath(
     "Toolbox",
     "apps",
   );
+  const applicationPaths: string[] = [];
   const pending: Array<{ depth: number; directory: string }> = [
     { directory: toolboxRoot, depth: 0 },
   ];
@@ -790,28 +800,42 @@ async function findJetBrainsToolboxApplicationPath(
       }
 
       const entryPath = path.join(current.directory, entry.name);
-      const lowerName = entry.name.toLowerCase();
-      if (
-        lowerName.endsWith(".app") &&
-        definition.macos.jetBrainsToolbox.bundlePrefixes.some((prefix) =>
-          lowerName.startsWith(prefix),
-        )
-      ) {
-        const executablePath = path.join(
-          entryPath,
-          "Contents",
-          "MacOS",
-          definition.macos.jetBrainsToolbox.executable,
-        );
-        if (await pathExists(executablePath)) {
-          return entryPath;
-        }
+      if (entry.name.toLowerCase().endsWith(".app")) {
+        applicationPaths.push(entryPath);
       }
-
       pending.push({
         directory: entryPath,
         depth: current.depth + 1,
       });
+    }
+  }
+
+  return applicationPaths;
+}
+
+async function findJetBrainsToolboxApplicationPath(
+  definition: LaunchAdapter,
+  runtime: WorkspaceOpenTargetRuntime,
+): Promise<string | null> {
+  if (
+    definition.macos.openMode === "default-app" ||
+    definition.macos.jetBrainsToolbox === undefined
+  ) {
+    return null;
+  }
+
+  const { bundlePrefixes, executable } = definition.macos.jetBrainsToolbox;
+  for (const applicationPath of await listJetBrainsToolboxApplicationPaths(
+    runtime,
+  )) {
+    const lowerName = path.basename(applicationPath).toLowerCase();
+    if (
+      bundlePrefixes.some((prefix) => lowerName.startsWith(prefix)) &&
+      (await pathExists(
+        path.join(applicationPath, "Contents", "MacOS", executable),
+      ))
+    ) {
+      return applicationPath;
     }
   }
 
@@ -1060,7 +1084,7 @@ function requireLaunchAdapter(targetId: WorkspaceOpenTargetId): LaunchAdapter {
   if (!definition) {
     throw new WorkspaceOpenTargetError({
       code: "target_unavailable",
-      message: `Workspace open target is unavailable: ${targetId}`,
+      message: `Open-in-app target is unavailable: ${targetId}`,
     });
   }
   return definition;
@@ -1340,7 +1364,7 @@ async function maybeResolveMacLocalTerminalOpenInvocation(
       lineNumber: args.lineNumber,
       path: args.existingPath.path,
       pathType: args.existingPath.type,
-      shellPath: runtime.env?.SHELL?.trim() || "/bin/zsh",
+      shellPath: await resolveUserShell(runtime.env ?? process.env),
     }),
   };
 }
@@ -1552,7 +1576,7 @@ async function resolveMacRemoteSshOpenInvocation(
     file: commandExecutable.file,
     args: [
       ...commandExecutable.argsPrefix,
-      ...remoteSshOpenCommand.toArgs({
+      ...(await remoteSshOpenCommand.toArgs({
         columnNumber: remoteSshOpenCommand.capabilities.openFileAtColumn
           ? args.columnNumber
           : null,
@@ -1561,7 +1585,7 @@ async function resolveMacRemoteSshOpenInvocation(
           : null,
         path: args.path,
         sshAuthority: args.sshAuthority,
-      }),
+      })),
     ],
     env: commandExecutable.env,
   };
@@ -1581,7 +1605,7 @@ async function resolveGenericMacApplicationOpenInvocation(
   if (appPath === null) {
     throw new WorkspaceOpenTargetError({
       code: "target_unavailable",
-      message: `Workspace open target is unavailable: ${args.bundleId}`,
+      message: `Open-in-app target is unavailable: ${args.bundleId}`,
     });
   }
 
@@ -1615,7 +1639,7 @@ async function resolveCliOpenInvocation(
 
   throw new WorkspaceOpenTargetError({
     code: "target_unavailable",
-    message: `Workspace open target is unavailable: ${args.definition.label}`,
+    message: `Open-in-app target is unavailable: ${args.definition.label}`,
   });
 }
 
@@ -1868,7 +1892,7 @@ async function resolveLinuxDesktopApplicationOpenInvocation(
   if (application === null) {
     throw new WorkspaceOpenTargetError({
       code: "target_unavailable",
-      message: `Workspace open target is unavailable: ${args.desktopFileId}`,
+      message: `Open-in-app target is unavailable: ${args.desktopFileId}`,
     });
   }
   return {
@@ -1887,7 +1911,7 @@ async function resolvePlatformOpenInvocation(
   if (runtime.platform !== "linux" && runtime.platform !== "win32") {
     throw new WorkspaceOpenTargetError({
       code: "unsupported_platform",
-      message: "Workspace open targets are not supported on this platform",
+      message: "Open-in-app targets are not supported on this platform",
     });
   }
 
@@ -1990,7 +2014,7 @@ async function resolvePlatformOpenInvocation(
 
   throw new WorkspaceOpenTargetError({
     code: "target_unavailable",
-    message: `Workspace open target is unavailable: ${args.targetId}`,
+    message: `Open-in-app target is unavailable: ${args.targetId}`,
   });
 }
 
@@ -2027,7 +2051,7 @@ export async function openPathInTargetWithRuntime(
   if (!(await isMacTargetAvailable(definition, runtime))) {
     throw new WorkspaceOpenTargetError({
       code: "target_unavailable",
-      message: `Workspace open target is unavailable: ${definition.label}`,
+      message: `Open-in-app target is unavailable: ${definition.label}`,
     });
   }
 

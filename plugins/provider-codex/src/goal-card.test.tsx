@@ -1,10 +1,13 @@
 // @vitest-environment jsdom
 
 import { cleanup, fireEvent, screen } from "@testing-library/react";
-import { renderSlot } from "@get-bb/plugin-sdk/testing/app";
+import { loadPluginApp, renderSlot } from "@get-bb/plugin/testing/app";
 import { afterEach, describe, expect, it } from "vitest";
 import { CodexGoalBanner } from "./goal-card.js";
 
+const app = await loadPluginApp(() => import("../app.js"), {
+  pluginId: "provider-codex",
+});
 const THREAD_ID = "thr_goal";
 
 const PAUSED_GOAL = {
@@ -24,9 +27,21 @@ function renderGoal(state: unknown) {
     { component: CodexGoalBanner },
     {},
     {
-      composer: { scope: { kind: "thread", threadId: THREAD_ID } },
+      appContext: app,
+      composer: {
+        scope: {
+          kind: "thread",
+          threadId: THREAD_ID,
+          projectId: "proj_test",
+          environmentId: null,
+        },
+      },
       threadExtensionStates: { [THREAD_ID]: { goal: state } },
-      sdk: { threads: { clearGoal: async () => ({ ok: true }) } },
+      sdk: {
+        threads: {
+          clearGoal: async () => ({ ok: true, progress: "complete" }),
+        },
+      },
     },
   );
 }
@@ -46,7 +61,10 @@ describe("Codex Goal banner", () => {
     await expect
       .poll(() => slot.inspection.sdkCalls)
       .toEqual([
-        { method: "threads.clearGoal", args: [{ threadId: THREAD_ID }] },
+        {
+          method: "threads.clearGoal",
+          args: [{ threadId: THREAD_ID, signal: expect.any(AbortSignal) }],
+        },
       ]);
   });
 

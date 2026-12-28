@@ -4,7 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { TooltipProvider } from "@bb/shared-ui/tooltip";
 import { createStore, Provider as JotaiProvider } from "jotai";
-import { vi } from "vitest";
+import { afterAll, vi } from "vitest";
 import {
   defaultUiPreferences,
   PERSONAL_PROJECT_ID,
@@ -23,21 +23,20 @@ import {
   sidebarNavigationQueryKey,
   uiPreferencesQueryKey,
 } from "@/hooks/queries/query-keys";
-import {
-  Sidebar,
-  SidebarContent,
-  SidebarProvider,
-} from "@/components/ui/sidebar";
+import { Sidebar, SidebarProvider } from "@/components/ui/sidebar";
 import { isPluginAppDefinition } from "@/lib/plugin-app-definition";
 import { installPluginRuntime } from "@/lib/plugin-frontend";
-import type { ResolvedReplacement } from "@/lib/plugin-slot-resolvers";
+import type { ExclusiveResolution } from "@/lib/plugin-replacement-preference";
 import {
   setPluginSlotRegistrations,
   type PluginThreadListSlot,
 } from "@/lib/plugin-slots";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
-import { collectPluginAppRegistrations } from "@get-bb/plugin-sdk/internal/plugin-app-collector";
-import { SidebarThreadEntriesTestProvider } from "@/test/sidebarThreadEntriesTestProvider";
+import { callPluginRpc } from "@/lib/plugin-sdk-hooks";
+import { collectSidebarPlugin } from "./sidebar-plugin";
+
+const owner = new AbortController();
+afterAll(() => owner.abort());
 
 const PROJECT_COUNT = 40;
 const SECTION_COUNT = 8;
@@ -81,10 +80,19 @@ async function loadPluginAppThreadActions(pluginId: string) {
   if (!isPluginAppDefinition(module.default)) {
     throw new Error(`${pluginId}'s app.tsx exports no plugin app definition`);
   }
-  const collected = collectPluginAppRegistrations(module.default);
+  const collected = collectSidebarPlugin(
+    pluginId,
+    module.default,
+    owner.signal,
+    (id, method, input, signal) =>
+      callPluginRpc(fetch, id, method, input, signal),
+  );
   setPluginSlotRegistrations(
     pluginId,
-    makePluginRegistrationSet({ threadActions: collected.threadActions }),
+    makePluginRegistrationSet({
+      appContext: collected.appContext,
+      threadActions: collected.threadActions,
+    }),
   );
   return collected;
 }
@@ -93,7 +101,7 @@ export async function loadPluginThreadListReplacement({
   withNotifications,
 }: {
   withNotifications: boolean;
-}): Promise<ResolvedReplacement<PluginThreadListSlot>> {
+}): Promise<ExclusiveResolution<PluginThreadListSlot>> {
   if (withNotifications) {
     await loadPluginAppThreadActions("push-notifications");
   }
@@ -105,6 +113,7 @@ export async function loadPluginThreadListReplacement({
   return {
     kind: "plugin",
     registration: { ...registration, pluginId: "thread-list", generation: 1 },
+    fallback: null,
   };
 }
 
@@ -205,15 +214,11 @@ export function SidebarThreadListHarness({
     <TooltipProvider>
       <JotaiProvider store={createStore()}>
         <QueryClientProvider client={queryClient}>
-          <SidebarThreadEntriesTestProvider>
-            <MemoryRouter>
-              <SidebarProvider>
-                <Sidebar>
-                  <SidebarContent>{children}</SidebarContent>
-                </Sidebar>
-              </SidebarProvider>
-            </MemoryRouter>
-          </SidebarThreadEntriesTestProvider>
+          <MemoryRouter>
+            <SidebarProvider>
+              <Sidebar>{children}</Sidebar>
+            </SidebarProvider>
+          </MemoryRouter>
         </QueryClientProvider>
       </JotaiProvider>
     </TooltipProvider>

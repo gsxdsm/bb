@@ -1,7 +1,7 @@
 # Pi provider
 
 First-party plugin for the [Pi coding agent](https://github.com/earendil-works/pi/tree/main/packages/coding-agent).
-Pi is user-installed (`npm install -g @earendil-works/pi-coding-agent`, 0.84.0
+Pi is user-installed (`npm install -g @earendil-works/pi-coding-agent`, 0.84.3
 or newer); the plugin ships no agent tree.
 
 What lives here:
@@ -14,7 +14,7 @@ What lives here:
   (`src/native-roots.ts`).
 - `src/delta-translation.ts` — pi's session events become bb's thread deltas.
 - `src/bridge/provider-maintenance.ts` — the install gate (`pi --version`
-  ≥ 0.84.0) and the install/update actions: install through npm; update a
+  ≥ 0.84.3) and the install/update actions: install through npm; update a
   pi.dev managed install (`src/bridge/pi-managed-install.ts`) with
   `pi update --self`, a Bun or npm global install through that package
   manager, and any other install with `pi update --self`.
@@ -37,7 +37,7 @@ own and core holds no pi policy. The registration declares the documented
 directories (`experimental_nativeSkillRoots`):
 
 - `user`: `.pi/agent/skills` and `.agents/skills` under the host's home.
-- `project`: `.pi/skills` and `.agents/skills` under the workspace.
+- `project`: `.pi/skills` and `.agents/skills` under the thread's folder.
 
 The directories only a host knows are the host entry's answer
 (`experimental_resolvesNativeRoots`): when bb lists skills on a host it asks
@@ -56,8 +56,8 @@ Not listed, by design:
   markdown file pi loads as one skill): it has no directory root to scan.
 - The trusted project's `.pi/settings.json` `skills` entries: the host entry
   reads the user settings only.
-- `.agents/skills` in ancestor directories of the workspace (pi walks up to
-  the git root): the declared `project` roots resolve against the workspace
+- `.agents/skills` in ancestor directories of the thread's folder (pi walks up
+  to the git root): the declared `project` roots resolve against the folder
   only.
 
 ## Environment

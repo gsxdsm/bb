@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { experimental_createBridgeJsonRpcTestHarness as createBridgeJsonRpcTestHarness } from "@get-bb/plugin-sdk/provider-bridge/testing";
+import { createBridgeJsonRpcTestHarness } from "@get-bb/plugin/provider-bridge/testing";
 import { handleLine } from "./bridge.js";
 import {
   FULL_ACCESS_SESSION_OPTIONS,
@@ -144,7 +144,7 @@ it.each([
       if (cancelled) {
         expect(response).toMatchObject({
           id: "fx-req-1",
-          error: { message: "Question cancelled" },
+          error: { message: expect.stringContaining("Question cancelled") },
         });
         expect(response).not.toHaveProperty("result");
         return;

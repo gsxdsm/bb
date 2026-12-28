@@ -9,13 +9,19 @@ bb plugin install .            # registers the directory in place (--yes to skip
 bb plugin dev                  # rebuild app/host bundles + reload on every save
 ```
 
+The starter has four files to read in this order: `contract.ts` (what the
+plugin offers), `server.ts` (storage, rules, commands), `app.tsx` (the page)
+and `server.test.ts` (run with `npm test`). plugin-api.md explains the API. Run
+`bb plugin doctor` to check the package, and `bb plugin graph` after install.
+
 `bb plugin new` needs no running server. It installs the scaffold's npm
-dependencies, including `@get-bb/plugin-sdk` pinned to this bb's exact SDK
-version, and warns when that SDK version is not on npm yet. When npm leaves a
+dependencies, including `@get-bb/plugin`, and warns when the version this bb
+supports is not on npm yet. When npm leaves a
 package out, it prints the manual `npm install --include=dev` step to run
 before `bb plugin build`.
 
-A plugin installed from `$BB_THREAD_STORAGE` or from a bb-managed workspace
+Hostless threads have no `$BB_THREAD_STORAGE`; install from an explicit machine
+path instead. A plugin installed from `$BB_THREAD_STORAGE` (when available) or from a bb-managed folder
 (such as a thread's worktree) keeps working after bb deletes that folder: bb
 first copies it to `<dataDir>/plugins/<id>/preserved-source` and moves the
 install there. `bb plugin install` prints a `note:` line when this applies.
@@ -134,8 +140,10 @@ Default to `bb-plugin-hello` for the package name. Scoped names such as
 package-name component minus the `bb-plugin-` prefix. BB lowercases it,
 replaces non-alphanumeric runs with `-`, and trims separators. An empty result
 is invalid. Every bundled plugin id is reserved for its bundled source, and
-ids starting with `bb--` are reserved for plugins bundled with BB. The id
-namespaces routes, storage, settings, and CLI commands.
+ids starting with `bb--` are reserved for plugins bundled with BB. The ids
+`npm`, `cache`, `runtime`, and `snapshots` are refused because BB keeps its own
+folders under those names in `<dataDir>/plugins/`. The id namespaces routes,
+storage, settings, and CLI commands.
 
 ## Builds, installs, and dependencies
 
@@ -160,13 +168,20 @@ namespaces routes, storage, settings, and CLI commands.
   when it declares `bb.app`, and its host bundle and metadata when it declares
   `bb.host`.
 - `bb plugin build` stamps every declared artifact's `dist/*.meta.json` with
-  `sdkMajor`, `sdkVersion`, `artifactFormatVersion` (currently `1`),
+  `sdkMajor`, `sdkVersion`, `artifactFormatVersion` (`1`, or `2` with chunks),
   `pluginId`, `pluginVersion`, and `builtWith: { bbVersion, pluginSdkVersion }`.
   Managed installs reject artifacts whose `pluginId`/`pluginVersion` disagree
   with the package manifest, or whose SDK major does not match the host.
   `app.meta.json` also lists `runtimeSlots`, the shimmed host modules the
   bundle imports. bb downloads `@pierre/diffs` only before evaluating a bundle
   that lists it; a bundle built without the field gets every slot.
+- Each dynamic `import()` in app code becomes a chunk in `dist/chunks/`,
+  listed in `app.meta.json` (`chunks`, `entryChunks`, `chunkRuntimeSlots`),
+  and the meta's `artifactFormatVersion` becomes `2`; bb versions that only
+  know `1` refuse the bundle. bb serves chunks under the bundle's content
+  hash, so a chunk always matches the entry that imports it. Ship
+  `dist/chunks/` with `dist/app.js` in npm packages. See "Loading a
+  surface's code when it first renders" in frontend-registration.md.
 - Give every mount and portal your plugin id. Current `lib/portal-scope`
   and the shared overlays set `data-bb-plugin` next to `data-bb-plugin-root`.
   If `app.js` sets `data-bb-plugin-root` without it, as copies of
@@ -186,6 +201,14 @@ namespaces routes, storage, settings, and CLI commands.
   (`bb plugin new` writes all of them; `bb plugin types` repins them). Never
   put one in `dependencies` — that bundles a second copy beside the host's.
   Host entries have one exception for the SDK itself; see backend-foundation.md.
+- Registry components pin the majors they are written for: `@bb/chart`
+  installs `recharts@^3` and `@bb/resizable` `react-resizable-panels@^4`.
+  Re-vendoring `@bb/resizable` over a copy written for v2:
+  `ResizablePanelGroup` takes `orientation` instead of `direction`, a number
+  size (`defaultSize`, `minSize`, `maxSize`) now means pixels, so write
+  percentages as strings (`"30%"` or `"30"`), `autoSaveId` is replaced by
+  the library's `useDefaultLayout` hook, and panels clip their content unless
+  you pass `style={{ overflow: "auto" }}`.
 - Building yourself (CI, or verifying a build without a running bb): add
   `bb-app` to `devDependencies` and set `"build": "bb plugin build"`.
   `bb plugin build` needs no running server, but the manifest still needs
@@ -205,5 +228,6 @@ The scaffold tsconfig typechecks both `server.ts` and `app.tsx`.
 ## On-disk state
 
 Each plugin has `<dataDir>/plugins/<id>/data.db` (its SQLite), `secrets/`
-(secret settings + HTTP token), and `logs/plugin.log` (JSONL, rotated at
-5MB).
+(secret settings + HTTP token), `files/` (the plugin's own files, from
+`bb.storage.experimental_directory()`), and `logs/plugin.log` (JSONL, rotated
+at 5MB). Uninstall deletes `secrets/` and `files/`; `data.db` and logs stay.

@@ -25,13 +25,11 @@ import {
   SettingsRowList,
   SettingsSection,
   SettingsWithControl,
-} from "@/components/ui/settings-section";
+} from "@bb/shared-ui/settings-section";
 import { ProviderIcon } from "@/components/plugin/ProviderIcon";
 import { useSetProviderEnabled } from "@/hooks/mutations/provider-mutations";
-import {
-  useSystemProviderCatalog,
-  useSystemProviders,
-} from "@/hooks/queries/system-queries";
+import { useSystemProviders } from "@/hooks/queries/system-queries";
+import { useSystemProviderCatalog } from "@/hooks/queries/system-settings-queries";
 import {
   SETTINGS_DROPDOWN_CONTENT_CLASS,
   SETTINGS_DROPDOWN_TRIGGER_CLASS,
@@ -39,7 +37,7 @@ import {
 import {
   SortableSettingsRowList,
   useSortableSettingsRow,
-} from "./sortable-settings-rows";
+} from "@/components/ui/sortable-settings-rows";
 
 function idleTimeoutLabel(minutes: number): string {
   return minutes === 0 ? "ASAP" : `${minutes} minutes`;
@@ -204,7 +202,7 @@ function SortableProviderRow({
       style={style}
       className={cn(
         "group/provider-row",
-        isDragging && "relative z-10 rounded-md bg-card opacity-90 shadow-lift",
+        isDragging && "relative z-10 rounded-md bg-card shadow-lift",
       )}
     >
       {handle}
@@ -315,10 +313,7 @@ export function ProvidersSettingsSection({
 
   return (
     <>
-      <SettingsSection
-        title="Providers"
-        description="Choose which agents you use in BB. Drag to reorder them in provider pickers."
-      >
+      <SettingsSection>
         {providersQuery.isPending ? (
           <p className="text-sm text-muted-foreground">Loading providers…</p>
         ) : providers.length === 0 && disabledProviders.length === 0 ? (

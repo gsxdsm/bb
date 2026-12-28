@@ -7,7 +7,9 @@ import {
 } from "react";
 import type { Action, ExternalToast } from "sonner";
 import { Button } from "@bb/shared-ui/button";
+import { ActivityMotion } from "@bb/shared-ui/activity-motion";
 import { Icon, type IconName } from "@bb/shared-ui/icon";
+import { observeSharedResize } from "@bb/shared-ui/lib/shared-resize-observer";
 import { cn } from "@bb/shared-ui/lib/utils";
 import {
   openNotificationCenter,
@@ -147,16 +149,11 @@ function AppToastOverflowText({
     if (body === null) {
       return;
     }
-    const measure = () => {
-      setTruncated(
-        body.scrollHeight - body.clientHeight > 1 ||
-          body.scrollWidth - body.clientWidth > 1,
-      );
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(body);
-    return () => observer.disconnect();
+    const measure = () =>
+      body.scrollHeight - body.clientHeight > 1 ||
+      body.scrollWidth - body.clientWidth > 1;
+    setTruncated(measure());
+    return observeSharedResize(body, { read: measure, write: setTruncated });
   }, [content]);
 
   return (
@@ -217,9 +214,11 @@ export function AppToastContent({
     <div className="w-[var(--width,356px)] max-w-[calc(100vw-32px)] shrink-0 rounded-md border border-border bg-popover px-4 py-3 text-popover-foreground shadow-sm max-[600px]:w-[calc(100vw-32px)]">
       <div className="flex min-w-0 items-start gap-3">
         <div className="mt-0.5 flex size-4 shrink-0 items-center justify-center text-foreground">
-          <Icon
-            name={iconForTone(tone)}
-            className={cn("size-4", tone === "loading" && "animate-spin")}
+          <ActivityMotion
+            motion="spin"
+            active={tone === "loading"}
+            icon={iconForTone(tone)}
+            iconClassName="size-4"
             style={{ margin: 0 }}
             aria-hidden
           />

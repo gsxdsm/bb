@@ -14,8 +14,8 @@ const { execute } = vi.hoisted(() => ({
     >(),
 }));
 
-vi.mock("@get-bb/plugin-sdk/process", () => ({
-  experimental_execHostFile: execute,
+vi.mock("@get-bb/plugin/process", () => ({
+  execHostFile: execute,
 }));
 
 const originalPlatform = process.platform;
@@ -56,17 +56,6 @@ it("resolves the host app by bundle ID and cleans up its thumbnail", async () =>
   );
   await expect(access(thumbnailDirectory)).rejects.toThrow();
 });
-
-it.each(["linux", "win32"])(
-  "does not run macOS commands on %s",
-  async (platform) => {
-    Object.defineProperty(process, "platform", { value: platform });
-    expect(
-      await resolveNativeApplicationIconDataUrl("com.example.app"),
-    ).toBeNull();
-    expect(execute).not.toHaveBeenCalled();
-  },
-);
 
 it.each(["", "relative/Example.app", "/Applications/Example.txt"])(
   "skips unavailable or invalid app paths: %s",

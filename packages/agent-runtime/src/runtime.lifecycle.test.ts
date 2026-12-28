@@ -260,12 +260,14 @@ describe("createAgentRuntime lifecycle", () => {
           value: "/plugin/bin",
           source: { plugin: "env-test" },
           reason: "Use the plugin toolchain",
+          recordValue: false,
         },
         {
           name: "AUTH_PROXY_URL",
           value: { serverPath: "/plugins/env-test/auth" },
           source: { plugin: "env-test" },
           reason: "Use the authenticated server proxy",
+          recordValue: false,
         },
       ] as const;
       const runtime = createScriptedEchoRuntime({
@@ -320,20 +322,20 @@ describe("createAgentRuntime lifecycle", () => {
           {
             name: "PATH",
             source: { plugin: "env-test" },
-            value: "/plugin/bin",
             reason: "Use the plugin toolchain",
           },
           {
             name: "AUTH_PROXY_URL",
             source: { plugin: "env-test" },
-            value: "http://127.0.0.1:3334/plugins/env-test/auth",
             reason: "Use the authenticated server proxy",
           },
         ]),
       });
-      expect(JSON.stringify(events)).toContain("/plugins/env-test/auth");
+      expect(JSON.stringify(events)).not.toContain("/plugins/env-test/auth");
 
       await runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         clientRequestId: "creq_222222224c",
         threadId: "t1",
         input: [promptTextInput({ text: "follow up" })],
@@ -363,6 +365,7 @@ describe("createAgentRuntime lifecycle", () => {
           value,
           source: { core: "machine-git" as const },
           reason: "Server gh login",
+          recordValue: false,
         },
       ];
       try {
@@ -375,6 +378,8 @@ describe("createAgentRuntime lifecycle", () => {
           options: fullRuntimeOptions,
         });
         await runtime.runTurn({
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
           clientRequestId: "creq_222222224c",
           threadId: "git-thread",
           input: [promptTextInput({ text: "rotated-git-token" })],
@@ -418,10 +423,11 @@ describe("createAgentRuntime lifecycle", () => {
           expect.arrayContaining([
             expect.objectContaining({
               entries: expect.arrayContaining([
-                expect.objectContaining({
+                {
                   name: "GH_TOKEN",
-                  value: { masked: true },
-                }),
+                  source: { core: "machine-git" },
+                  reason: "Server gh login",
+                },
               ]),
             }),
           ]),
@@ -454,6 +460,7 @@ describe("createAgentRuntime lifecycle", () => {
               value: "project-private",
               reason: "Project",
               source: { core: "project-environment" },
+              recordValue: false,
             },
           ],
         });
@@ -461,6 +468,8 @@ describe("createAgentRuntime lifecycle", () => {
           options: { envVars: { PROJECT_SECRET: "project-private" } },
         });
         await runtime.runTurn({
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
           threadId: "project-thread",
           clientRequestId: "creq_222222224d",
           input: [promptTextInput({ text: "removed" })],
@@ -503,6 +512,7 @@ describe("createAgentRuntime lifecycle", () => {
             value: { serverPath: "/plugins/env-test/auth" },
             source: { plugin: "env-test" },
             reason: "Use the authenticated server proxy",
+            recordValue: false,
           },
         ],
         options: fullRuntimeOptions,
@@ -526,7 +536,6 @@ describe("createAgentRuntime lifecycle", () => {
           {
             name: "AUTH_PROXY_URL",
             source: { plugin: "env-test" },
-            value: { masked: true },
             reason:
               "Use the authenticated server proxy (dropped: no BB_SERVER_URL)",
           },
@@ -644,6 +653,8 @@ describe("createAgentRuntime lifecycle", () => {
       const methodsBeforeTurn = recordedMethods(record).length;
 
       await runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         clientRequestId: "creq_222222224h",
         threadId: "t1",
         input: [promptTextInput({ text: "follow up" })],
@@ -778,6 +789,8 @@ describe("createAgentRuntime lifecycle", () => {
         options: fullRuntimeOptions,
       });
       await runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         clientRequestId: "creq_222222223m",
         threadId: "t1",
         input: [promptTextInput({ text: "hello" })],
@@ -859,6 +872,8 @@ describe("createAgentRuntime lifecycle", () => {
         options: fullRuntimeOptions,
       });
       await runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         clientRequestId: "creq_222222223q",
         threadId: "t1",
         input: [promptTextInput({ text: "delay:500" })],
@@ -878,6 +893,9 @@ describe("createAgentRuntime lifecycle", () => {
 
       await expect(
         runtime.steerTurn({
+          interrupt: true,
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
           clientRequestId: "creq_222222223r",
           threadId: "t1",
           expectedTurnId: turnId,
@@ -914,6 +932,8 @@ describe("createAgentRuntime lifecycle", () => {
       expect(runtime.getActiveTurnId("t1")).toBeNull();
 
       await runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         clientRequestId: "creq_222222223t",
         threadId: "t1",
         input: [promptTextInput({ text: "delay:500" })],
@@ -934,6 +954,8 @@ describe("createAgentRuntime lifecycle", () => {
       expect(runtime.getLiveThreadIds()).toEqual(["t1"]);
       await expect(
         runtime.runTurn({
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
           clientRequestId: "creq_222222224a",
           threadId: "t1",
           input: [promptTextInput({ text: "competing active turn" })],
@@ -992,6 +1014,8 @@ describe("createAgentRuntime lifecycle", () => {
           options: fullRuntimeOptions,
         });
         const run = runtime.runTurn({
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
           clientRequestId: "creq_222222224e",
           threadId: "t1",
           input: [promptTextInput({ text: "delay:500" })],
@@ -1061,6 +1085,8 @@ describe("createAgentRuntime lifecycle", () => {
           options: fullRuntimeOptions,
         });
         await runtime.runTurn({
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
           clientRequestId: "creq_222222224c",
           threadId: "t1",
           input: [promptTextInput({ text: "wait for first event" })],
@@ -1097,6 +1123,8 @@ describe("createAgentRuntime lifecycle", () => {
           options: fullRuntimeOptions,
         });
         await runtime.runTurn({
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
           clientRequestId: "creq_222222223u",
           threadId: "t1",
           input: [promptTextInput({ text: "wait for first event" })],
@@ -1107,6 +1135,8 @@ describe("createAgentRuntime lifecycle", () => {
         expect(runtime.getLiveThreadIds()).toEqual(["t1"]);
         await expect(
           runtime.runTurn({
+            additionalDirectories: [],
+            additionalWorkspaceWriteRoots: [],
             clientRequestId: "creq_222222224b",
             threadId: "t1",
             input: [promptTextInput({ text: "competing pending turn" })],
@@ -1140,6 +1170,8 @@ describe("createAgentRuntime lifecycle", () => {
         options: fullRuntimeOptions,
       });
       await runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         clientRequestId: "creq_222222224d",
         threadId: "t1",
         input: [promptTextInput({ text: "never starts" })],
@@ -1175,6 +1207,8 @@ describe("createAgentRuntime lifecycle", () => {
         instructions: "Initial instructions",
       });
       await runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         clientRequestId: "creq_222222223w",
         threadId: "t1",
         input: [promptTextInput({ text: "delay:500" })],
@@ -1190,6 +1224,9 @@ describe("createAgentRuntime lifecycle", () => {
       const methodsBeforeSteer = recordedMethods(record).length;
 
       await runtime.steerTurn({
+        interrupt: true,
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         clientRequestId: "creq_222222223x",
         threadId: "t1",
         expectedTurnId: turnId,
@@ -1215,23 +1252,6 @@ describe("createAgentRuntime lifecycle", () => {
     });
   });
 
-  describe("models", () => {
-    it("lists models", async () => {
-      const runtime = createScriptedEchoRuntime({
-        runtime: {
-          workspacePath: tmpDir,
-          onEvent: () => {},
-        },
-      });
-
-      const { models } = await runtime.listModels({ providerId: "fake" });
-      expect(models).toHaveLength(1);
-      expect(models[0]?.id).toBe("fake-model");
-      expect(models[0]?.isDefault).toBe(true);
-      await runtime.shutdown();
-    });
-  });
-
   describe("errors", () => {
     it("rejects runTurn for unknown thread", async () => {
       const runtime = createScriptedEchoRuntime({
@@ -1243,6 +1263,8 @@ describe("createAgentRuntime lifecycle", () => {
 
       await expect(
         runtime.runTurn({
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
           clientRequestId: "creq_222222223y",
           threadId: "nonexistent",
           input: [promptTextInput({ text: "hi" })],

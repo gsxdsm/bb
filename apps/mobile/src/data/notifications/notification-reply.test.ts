@@ -15,6 +15,7 @@ function setup() {
       label: "First",
       createdAt: 1,
       mode: "direct" as const,
+      access: null,
     },
     {
       id: "second",
@@ -22,6 +23,7 @@ function setup() {
       label: "Second",
       createdAt: 1,
       mode: "direct" as const,
+      access: null,
     },
   ];
   const deps = {

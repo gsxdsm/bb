@@ -122,6 +122,22 @@ describe("message handling", () => {
     ]);
   });
 
+  it("keeps Unicode line separators inside agent JSON strings", async () => {
+    const peer = scriptedPeer();
+    const update = {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "first\u2028second\u2029third" },
+    };
+    peer.feed({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: { sessionId: "s1", update },
+    });
+    await expect.poll(() => peer.updates.length).toBe(1);
+    expect(peer.updates).toEqual([{ sessionId: "s1", update }]);
+    expect(peer.discarded).toEqual([]);
+  });
+
   it("drops stdout noise and stray responses without answering the agent", async () => {
     const peer = scriptedPeer();
     peer.feed("warning: this agent logs to stdout");
@@ -162,7 +178,7 @@ describe("message handling", () => {
     const wakes: unknown[] = [];
     const peer = scriptedPeer({
       requests: {
-        "cursor/task": (params) => ({ accepted: params }),
+        "_vendor/task": (params) => ({ accepted: params }),
       },
       notifications: {
         "_x.ai/sessions/changed": (params) => wakes.push(params),
@@ -176,7 +192,7 @@ describe("message handling", () => {
     peer.feed({
       jsonrpc: "2.0",
       id: 9,
-      method: "cursor/task",
+      method: "_vendor/task",
       params: { agentId: "a1" },
     });
     await peer.nextWritten(1);
@@ -305,6 +321,45 @@ describe("requests", () => {
     await expect(prompt).resolves.toEqual({ stopReason: "paused_by_vendor" });
   });
 
+  it("finishes a prompt between updates on either side of its response in one read", async () => {
+    const order: Array<AcpSessionUpdateNotification | "completed"> = [];
+    const peer = scriptedPeer({
+      sessionUpdate: (notification) => order.push(notification),
+    });
+    const prompt = peer.client
+      .request("session/prompt", { sessionId: "s1", prompt: [] })
+      .then(() => order.push("completed"));
+    await peer.nextWritten(1);
+    const chunk = {
+      sessionId: "s1",
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "ready" },
+      },
+    };
+    const title = {
+      sessionId: "s1",
+      update: { sessionUpdate: "session_info_update", title: "Ready" },
+    };
+    peer.feed(
+      [
+        { jsonrpc: "2.0", method: "session/update", params: chunk },
+        {
+          jsonrpc: "2.0",
+          id: peer.written[0]?.["id"],
+          result: { stopReason: "end_turn" },
+        },
+        { jsonrpc: "2.0", method: "session/update", params: title },
+      ]
+        .map((message) => JSON.stringify(message))
+        .join("\n"),
+    );
+    peer.endInput();
+    await prompt;
+    await peer.client.closed;
+    expect(order).toEqual([chunk, "completed", title]);
+  });
+
   it("rejects everything in flight when the agent's output ends", async () => {
     const peer = scriptedPeer();
     const pending = peer.client.request(
@@ -381,8 +436,10 @@ describe("agent capabilities", () => {
         delete: false,
         fork: false,
         additionalDirectories: false,
+        systemPrompt: false,
       },
       logout: false,
+      steering: false,
       authMethods: [
         {
           id: "cached_token",
@@ -401,6 +458,20 @@ describe("agent capabilities", () => {
       ],
       meta: { "x.ai/fs_notify": true },
     });
+  });
+
+  it("reads steering support from the top-level _meta, not the agent's", () => {
+    const advertised = {
+      protocolVersion: 1,
+      agentCapabilities: { _meta: { steering: { supported: true } } },
+    };
+    expect(readAcpAgentCapabilities(advertised).steering).toBe(false);
+    expect(
+      readAcpAgentCapabilities({
+        ...advertised,
+        _meta: { steering: { supported: true } },
+      }).steering,
+    ).toBe(true);
   });
 
   it("refuses an agent that answers in another protocol generation", () => {

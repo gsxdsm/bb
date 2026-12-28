@@ -13,7 +13,6 @@ import type {
 import {
   BB_DESKTOP_CHECK_FOR_UPDATES_CHANNEL,
   BB_DESKTOP_GET_INFO_CHANNEL,
-  BB_DESKTOP_INFO_CHANGED_CHANNEL,
   BB_DESKTOP_INSTALL_UPDATE_CHANNEL,
   BB_DESKTOP_SET_THEME_CHANNEL,
 } from "../src/desktop-update-ipc.js";
@@ -46,7 +45,6 @@ import {
   BB_DESKTOP_FOCUS_WINDOW_CHANNEL,
   BB_DESKTOP_GET_WINDOW_STATE_CHANNEL,
   BB_DESKTOP_OPEN_NEW_TAB_CHANNEL,
-  BB_DESKTOP_OPEN_SERVER_DAEMON_LOGS_CHANNEL,
   BB_DESKTOP_WINDOW_STATE_CHANGED_CHANNEL,
 } from "../src/desktop-window-command-ipc.js";
 const electronMock = vi.hoisted(() => {
@@ -122,7 +120,10 @@ const electronMock = vi.hoisted(() => {
       invoke(channel: string): Promise<unknown> {
         invokeCalls.push(channel);
         if (channel === "bb-desktop:get-server-choices")
-          return Promise.resolve(serverChoices);
+          return Promise.resolve({
+            servers: serverChoices,
+            connectServersSkipReason: "no-credential",
+          });
         if (channel === "bb-desktop:browser:list-threads-with-tabs") {
           return Promise.resolve(["thread-1", "thread-2"]);
         }
@@ -187,12 +188,6 @@ describe("desktop preload browser API", () => {
     api = await loadPreload();
   }, 30_000);
 
-  it("lists the same servers for current and older pages", async () => {
-    const local = await api.listServerChoices?.();
-    expect(local).toHaveLength(1);
-    expect(await api.getServerChoices?.()).toEqual(local);
-  });
-
   it("validates server updates and unsubscribes while sending only opaque selection IDs", async () => {
     const remote = {
       id: "remote",
@@ -202,28 +197,43 @@ describe("desktop preload browser API", () => {
       active: false,
     };
     const updates = vi.fn();
+    const listUpdates = vi.fn();
     const stop = api.onServerChoicesChange?.(updates);
+    const stopList = api.onServerListChange?.(listUpdates);
     emitIpcPayload({
       channel: "bb-desktop:server-choices-changed",
-      payload: [{ ...remote, url: "https://user:password@remote.example" }],
+      payload: {
+        servers: [{ ...remote, url: "https://user:password@remote.example" }],
+        connectServersSkipReason: null,
+      },
     });
     expect(updates).not.toHaveBeenCalled();
+    expect(listUpdates).not.toHaveBeenCalled();
+    const list = { servers: [remote], connectServersSkipReason: null };
     emitIpcPayload({
       channel: "bb-desktop:server-choices-changed",
-      payload: [remote],
+      payload: list,
     });
     expect(updates).toHaveBeenCalledWith([remote]);
+    expect(listUpdates).toHaveBeenCalledWith(list);
     stop?.();
+    stopList?.();
     emitIpcPayload({
       channel: "bb-desktop:server-choices-changed",
-      payload: [],
+      payload: { servers: [], connectServersSkipReason: null },
     });
     expect(updates).toHaveBeenCalledTimes(1);
+    expect(listUpdates).toHaveBeenCalledTimes(1);
     api.selectServer?.("remote");
-    expect(electronMock.sendCalls).toContainEqual({
-      channel: "bb-desktop:select-server",
-      payload: "remote",
-    });
+    api.addServer?.();
+    api.signInToConnect?.();
+    expect(electronMock.sendCalls).toEqual(
+      expect.arrayContaining([
+        { channel: "bb-desktop:select-server", payload: "remote" },
+        { channel: "bb-desktop:add-server", payload: undefined },
+        { channel: "bb-desktop:sign-in-to-connect", payload: undefined },
+      ]),
+    );
   });
 
   it("exposes only the typed browser commands and forwards them over fixed channels", async () => {
@@ -635,29 +645,6 @@ describe("desktop preload browser API", () => {
       channel: BB_DESKTOP_CLOSE_WINDOW_RESPONSE_CHANNEL,
       payload: true,
     });
-  });
-
-  it("routes the log viewer request to main and mirrors its availability", async () => {
-    await api.openServerDaemonLogs?.();
-    expect(electronMock.invokeCalls).toContain(
-      BB_DESKTOP_OPEN_SERVER_DAEMON_LOGS_CHANNEL,
-    );
-
-    expect(api.serverDaemonLogsAvailable).toBeUndefined();
-    emitIpcPayload({
-      channel: BB_DESKTOP_INFO_CHANGED_CHANNEL,
-      payload: {
-        lastCheckedAt: null,
-        latestVersion: null,
-        pendingVersion: null,
-        platform: "macos",
-        serverDaemonLogsAvailable: true,
-        updateAvailable: false,
-        updateDownloaded: false,
-        version: "0.0.0-test",
-      },
-    });
-    expect(api.serverDaemonLogsAvailable).toBe(true);
   });
 
   it("answers unhandled close-window requests so main closes the window", () => {

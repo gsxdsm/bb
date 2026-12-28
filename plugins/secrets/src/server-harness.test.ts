@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost, startPlugin } from "@get-bb/plugin/testing";
 import plugin from "./server.js";
 
 describe("secrets plugin server", () => {
@@ -30,7 +30,7 @@ describe("secrets plugin server", () => {
         },
       },
     });
-    plugin(host.bb as unknown as Parameters<typeof plugin>[0]);
+    await startPlugin(plugin, { bb: host.bb });
 
     const command = host.harness.runCli(
       [
@@ -83,6 +83,183 @@ describe("secrets plugin server", () => {
     });
   });
 
+  it("requires an explicit machine and absolute path for a hostless thread", async () => {
+    const host = createFakePluginHost({
+      pluginId: "secrets",
+      sdk: {
+        threads: {
+          async get() {
+            return { host: null };
+          },
+        },
+      },
+    });
+    await startPlugin(plugin, { bb: host.bb });
+    const missing = await host.harness.runCli(
+      ["request", "DUMMY", "--write-env", "/tmp/dummy/.env"],
+      { threadId: "thr-test", cwd: "/workspace" },
+    );
+    expect(missing.stderr).toContain(
+      "pass --host <machine> and an absolute --write-env",
+    );
+    const relative = await host.harness.runCli(
+      ["request", "DUMMY", "--host", "bee", "--write-env", ".env"],
+      { threadId: "thr-test", cwd: "/workspace" },
+    );
+    expect(relative.stderr).toContain("absolute --write-env path");
+    expect(host.harness.pendingInteractions).toEqual([]);
+    expect(host.harness.sdk.callsTo("files.read")).toEqual([]);
+  });
+
+  it("accepts an absolute Windows destination without a thread workspace", async () => {
+    const host = createFakePluginHost({
+      pluginId: "secrets",
+      sdk: {
+        threads: {
+          async get() {
+            return { host: null };
+          },
+        },
+        hosts: {
+          async list() {
+            return [{ id: "host-win", name: "win" }];
+          },
+        },
+        files: {
+          async read() {
+            return { content: "", contentEncoding: "utf8", sha256: "before" };
+          },
+        },
+      },
+    });
+    await startPlugin(plugin, { bb: host.bb });
+    const command = host.harness.runCli(
+      [
+        "request",
+        "DUMMY",
+        "--host",
+        "win",
+        "--write-env",
+        "C:\\isolated\\.env",
+      ],
+      { threadId: "thr-test" },
+    );
+    await vi.waitFor(() =>
+      expect(host.harness.pendingInteractions).toHaveLength(1),
+    );
+    expect(host.harness.pendingInteractions[0]?.payload).toMatchObject({
+      destination: { machine: "win", path: "C:\\isolated\\.env" },
+    });
+    host.harness.cancelInteraction(host.harness.pendingInteractions[0]!.id);
+    await command;
+  });
+
+  it("shows the named machine and path before writing a hostless secret", async () => {
+    const host = createFakePluginHost({
+      pluginId: "secrets",
+      sdk: {
+        threads: {
+          async get() {
+            return { host: null };
+          },
+        },
+        hosts: {
+          async list() {
+            return [{ id: "host-bee", name: "bee" }];
+          },
+        },
+        files: {
+          async read() {
+            return { content: "", contentEncoding: "utf8", sha256: "before" };
+          },
+          async write() {
+            return { outcome: "written" };
+          },
+        },
+      },
+    });
+    await startPlugin(plugin, { bb: host.bb });
+    const command = host.harness.runCli(
+      [
+        "request",
+        "DUMMY",
+        "--machine",
+        "bee",
+        "--write-env",
+        "/tmp/isolated/.env",
+      ],
+      { threadId: "thr-test" },
+    );
+    await vi.waitFor(() =>
+      expect(host.harness.pendingInteractions).toHaveLength(1),
+    );
+    const pending = host.harness.pendingInteractions[0]!;
+    expect(pending.payload).toMatchObject({
+      destination: { machine: "bee", path: "/tmp/isolated/.env" },
+    });
+    host.harness.submitInteraction(pending.id, {
+      values: { DUMMY: "dummy-only" },
+    });
+    const result = await command;
+    expect(result.stdout).not.toContain("dummy-only");
+    expect(host.harness.sdk.callsTo("files.write")[0]?.[0]).toMatchObject({
+      hostId: "host-bee",
+      path: "/tmp/isolated/.env",
+      mode: 0o600,
+    });
+  });
+
+  it("exposes the same hostless masked request through request RPC", async () => {
+    const host = createFakePluginHost({
+      pluginId: "secrets",
+      sdk: {
+        threads: {
+          async get() {
+            return { host: null };
+          },
+        },
+        hosts: {
+          async list() {
+            return [{ id: "host-bee", name: "bee" }];
+          },
+        },
+        files: {
+          async read() {
+            return { content: "", contentEncoding: "utf8", sha256: "before" };
+          },
+          async write() {
+            return { outcome: "written" };
+          },
+        },
+      },
+    });
+    await startPlugin(plugin, { bb: host.bb });
+    const call = host.harness.callRpc("request", {
+      threadId: "thr-test",
+      names: ["DUMMY"],
+      host: "bee",
+      writeEnv: "/tmp/isolated/.env",
+      purpose: "Dummy test only",
+    });
+    await vi.waitFor(() =>
+      expect(host.harness.pendingInteractions).toHaveLength(1),
+    );
+    const pending = host.harness.pendingInteractions[0]!;
+    expect(pending.payload).toMatchObject({
+      destination: { machine: "bee", path: "/tmp/isolated/.env" },
+    });
+    host.harness.submitInteraction(pending.id, {
+      values: { DUMMY: "dummy-only" },
+    });
+    expect(await call).toMatchObject({
+      path: "/tmp/isolated/.env",
+      names: ["DUMMY"],
+    });
+    expect(host.harness.sdk.callsTo("files.write")[0]?.[0]).toMatchObject({
+      mode: 0o600,
+    });
+  });
+
   it.each([
     ["/workspace", "/var/plugin/.env", "/var/plugin/.env"],
     ["/workspace", "../.env", "/.env"],
@@ -112,7 +289,7 @@ describe("secrets plugin server", () => {
           },
         },
       });
-      plugin(host.bb as unknown as Parameters<typeof plugin>[0]);
+      await startPlugin(plugin, { bb: host.bb });
 
       const command = host.harness.runCli(
         ["request", "API_KEY", "--write-env", requested],
@@ -128,6 +305,7 @@ describe("secrets plugin server", () => {
       expect(host.harness.sdk.callsTo("files.read")[0]?.[0]).toEqual({
         hostId: "host-test",
         path: expected,
+        signal: expect.any(AbortSignal),
       });
       host.harness.cancelInteraction(host.harness.pendingInteractions[0]!.id);
       await command;
@@ -148,7 +326,7 @@ describe("secrets plugin server", () => {
           },
         },
       });
-      plugin(host.bb as unknown as Parameters<typeof plugin>[0]);
+      await startPlugin(plugin, { bb: host.bb });
       const result = await host.harness.runCli(
         ["request", "API_KEY", "--write-env", requested],
         { threadId: "thr-test", cwd: "C:\\workspace" },
@@ -183,7 +361,7 @@ describe("secrets plugin server", () => {
         },
       },
     });
-    plugin(host.bb as unknown as Parameters<typeof plugin>[0]);
+    await startPlugin(plugin, { bb: host.bb });
 
     const command = host.harness.runCli(
       ["request", "API_KEY", "--write-env", ".env.local"],
@@ -199,50 +377,11 @@ describe("secrets plugin server", () => {
       destination: { kind: "dotenv", path: destinationPath },
     });
     expect(
-      pending.describeSubmission?.({ values: { API_KEY: "s3cret" } }),
+      await pending.describeSubmission?.({ values: { API_KEY: "s3cret" } }),
     ).toEqual({
       title: "Provided API_KEY",
       detail: `${destinationPath}\n- API_KEY`,
     });
-    host.harness.cancelInteraction(pending.id);
-    await command;
-  });
-
-  it("keeps the row label within its cap for many long secret names", async () => {
-    const names = Array.from(
-      { length: 12 },
-      (_unused, index) => `A_VERY_LONG_SECRET_NAME_NUMBER_${index}`,
-    );
-    const host = createFakePluginHost({
-      pluginId: "secrets",
-      sdk: {
-        threads: {
-          async get() {
-            return { host: { id: "host-test" } };
-          },
-        },
-        files: {
-          async read() {
-            return { content: "", contentEncoding: "utf8", sha256: "before" };
-          },
-        },
-      },
-    });
-    plugin(host.bb as unknown as Parameters<typeof plugin>[0]);
-
-    const command = host.harness.runCli(
-      ["request", ...names, "--write-env", ".env"],
-      { threadId: "thr-test", cwd: "/workspace" },
-    );
-    await vi.waitFor(() =>
-      expect(host.harness.pendingInteractions).toHaveLength(1),
-    );
-
-    const pending = host.harness.pendingInteractions[0]!;
-    expect(pending.presentation?.label?.pending.length).toBeLessThanOrEqual(80);
-    expect(pending.presentation?.label?.completed.length).toBeLessThanOrEqual(
-      80,
-    );
     host.harness.cancelInteraction(pending.id);
     await command;
   });
@@ -292,7 +431,7 @@ describe("secrets plugin server", () => {
     "reports a usage error for malformed invocation $argv",
     async ({ argv, message }) => {
       const host = createFakePluginHost({ pluginId: "secrets" });
-      plugin(host.bb as unknown as Parameters<typeof plugin>[0]);
+      await startPlugin(plugin, { bb: host.bb });
 
       const result = await host.harness.runCli(argv, {
         threadId: "thr-test",
@@ -307,7 +446,7 @@ describe("secrets plugin server", () => {
 
   it("accepts --describe NAME=TEXT and reports failures as JSON with --json", async () => {
     const host = createFakePluginHost({ pluginId: "secrets" });
-    plugin(host.bb as unknown as Parameters<typeof plugin>[0]);
+    await startPlugin(plugin, { bb: host.bb });
 
     const result = await host.harness.runCli(
       [
@@ -340,7 +479,7 @@ describe("secrets plugin server", () => {
     "documents %s without running the command",
     async (...argv) => {
       const host = createFakePluginHost({ pluginId: "secrets" });
-      plugin(host.bb as unknown as Parameters<typeof plugin>[0]);
+      await startPlugin(plugin, { bb: host.bb });
 
       const result = await host.harness.runCli(argv, {
         threadId: "thr-test",

@@ -1,7 +1,15 @@
 import { chmod, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { experimental_createDescendantPipe } from "@get-bb/plugin/testing";
+import {
+  afterEach,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  onTestFinished,
+} from "vitest";
 import {
   CliUnavailableError,
   cliEnvironment,
@@ -9,15 +17,6 @@ import {
 } from "./cli-runner.js";
 
 const posix = process.platform !== "win32";
-
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 describe.runIf(posix)("createCliRunner", () => {
   let directory: string;
@@ -44,7 +43,7 @@ describe.runIf(posix)("createCliRunner", () => {
         BB_THREAD_ID: "thr_parent",
         BB_SERVER_HEADERS: '{"x":"y"}',
       },
-      serverUrl: () => "http://127.0.0.1:1",
+      server: () => ({ url: "http://127.0.0.1:1", dataDir: "/tmp/bb-data" }),
       resolveBinary: async () => binary,
       ...(maxConcurrent === undefined ? {} : { maxConcurrent }),
     });
@@ -72,15 +71,15 @@ describe.runIf(posix)("createCliRunner", () => {
   });
 
   it("kills a command that outlives its timeout, along with its children", async () => {
-    const pidFile = join(directory, "child.pid");
-    await script(`sleep 60 &\necho $! > ${pidFile}\nwait`);
+    const child = await experimental_createDescendantPipe();
+    onTestFinished(() => child.dispose());
+    await script(`sleep 60 > "${child.path}" &\nwait`);
     const startedAt = Date.now();
     const result = await runner()(["hang"], options({ timeoutMs: 300 }));
     expect(Date.now() - startedAt).toBeLessThan(5_000);
     expect(result.timedOut).toBe(true);
-    const childPid = Number((await readFile(pidFile, "utf8")).trim());
-    await new Promise((resolve) => setTimeout(resolve, 200));
-    expect(alive(childPid)).toBe(false);
+    await child.opened;
+    await child.closed;
   });
 
   it("returns when the command exits even if a child keeps its output open", async () => {
@@ -132,7 +131,7 @@ describe.runIf(posix)("createCliRunner", () => {
     let found: string | null = null;
     const run = createCliRunner({
       env: {},
-      serverUrl: () => "http://127.0.0.1:1",
+      server: () => ({ url: "http://127.0.0.1:1", dataDir: "/tmp/bb-data" }),
       resolveBinary: async () => found,
     });
     await expect(run(["status"], options())).rejects.toBeInstanceOf(
@@ -154,11 +153,12 @@ describe("cliEnvironment", () => {
         BB_ENVIRONMENT_ID: "env",
         BB_THREAD_STORAGE: "/tmp/x",
       },
-      "http://127.0.0.1:9",
+      { url: "http://127.0.0.1:9", dataDir: "/tmp/bb-data" },
     );
     expect(env).toMatchObject({
       HOME: "/home/me",
       BB_SERVER_URL: "http://127.0.0.1:9",
+      BB_DATA_DIR: "/tmp/bb-data",
       NO_COLOR: "1",
     });
     expect(env.BB_PROJECT_ID).toBeUndefined();

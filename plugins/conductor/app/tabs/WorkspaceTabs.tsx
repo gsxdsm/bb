@@ -1,15 +1,22 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  experimental_resolveThreadStatus as resolveThreadStatus,
-  experimental_ThreadStatusGlyph as ThreadStatusGlyph,
-  experimental_useAppPanel as useAppPanel,
-  experimental_usePanelTabs as usePanelTabs,
-  experimental_useSidebarThreads as useSidebarThreads,
-  experimental_useThreadActions as useThreadActions,
-  ThreadTitle,
-  useBbNavigate,
-  type PluginSidebarThread,
-} from "@get-bb/plugin-sdk/app";
+  resolveThreadStatus,
+  ThreadStatusGlyph,
+  useAppPanel,
+  useCommandShortcut,
+  usePanelTabs,
+  useSidebarThreads,
+  useThreadActions,
+} from "@get-bb/plugin/experimental-ui";
+import { ThreadTitle, type SidebarThread } from "@get-bb/plugin/ui";
+import {
+  Environments,
+  Files,
+  Navigate,
+  Terminals,
+  Threads,
+} from "@get-bb/plugin";
+import { useService } from "@get-bb/plugin/app";
 import { toast } from "sonner";
 import { Icon } from "@/components/ui/icon";
 import {
@@ -18,11 +25,10 @@ import {
   TooltipTrigger,
 } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
-import { useThreadSurfaceRegistration } from "../bridge.js";
+import { NEW_CHAT_PANEL_PATH } from "../new-chat/route.js";
 import { runWorkspaceScript } from "../scripts/run.js";
 import { formatLineCount } from "../sidebar/model.js";
 import { useWorkspaceChanges } from "../sidebar/reads.js";
-import { toActionTarget } from "../thread-target.js";
 import { findDiffTabKey, tabAfterClose, workspaceChats } from "./model.js";
 import { deferCloseUntilOpen, takePendingClose } from "./pending-close.js";
 
@@ -41,7 +47,7 @@ const IDLE_TAB_CLASS = "text-muted-foreground hover:text-foreground";
 const CLOSE_BUTTON_CLASS =
   "relative z-10 -mr-1 inline-flex size-4 shrink-0 items-center justify-center rounded-sm text-subtle-foreground opacity-0 hover:bg-state-hover hover:text-foreground focus-visible:opacity-100 group-hover/tab:opacity-100";
 
-function TabStatus({ thread }: { thread: PluginSidebarThread }) {
+function TabStatus({ thread }: { thread: SidebarThread }) {
   const status = resolveThreadStatus({
     thread,
     hiddenThreads: [],
@@ -63,12 +69,12 @@ function CloseTab({
   activeThreadId,
   nextThreadId,
 }: {
-  thread: PluginSidebarThread;
+  thread: SidebarThread;
   activeThreadId: string | null;
   nextThreadId: string | null;
 }) {
-  const navigate = useBbNavigate();
-  const actions = useThreadActions(toActionTarget(thread), {
+  const navigate = useService(Navigate);
+  const actions = useThreadActions(thread, {
     keys: [ARCHIVE_ACTION_KEY],
   });
   const archive = actions.find((entry) => entry.key === ARCHIVE_ACTION_KEY);
@@ -136,10 +142,8 @@ function ToolbarButton({
   );
 }
 
-export const NEW_CHAT_PANEL_PATH = "new";
-
 export function useOpenNewChat(): (environmentId: string) => void {
-  const navigate = useBbNavigate();
+  const navigate = useService(Navigate);
   return (environmentId) =>
     navigate.toPluginPanel(NEW_CHAT_PANEL_PATH, { subPath: environmentId });
 }
@@ -152,7 +156,7 @@ export function TabStrip({
   onCloseUntitled,
   trailing,
 }: {
-  chats: readonly PluginSidebarThread[];
+  chats: readonly SidebarThread[];
   activeThreadId: string | null;
   untitled: boolean;
   onNewChat(): void;
@@ -242,7 +246,11 @@ export function TabStrip({
 }
 
 export function WorkspaceTabs({ threadId, environment }: WorkspaceTabsProps) {
-  useThreadSurfaceRegistration(threadId);
+  const environments = useService(Environments);
+  const files = useService(Files);
+  const terminals = useService(Terminals);
+  const service = useService(Threads);
+  const navigate = useService(Navigate);
   const openNewChat = useOpenNewChat();
   const panel = useAppPanel();
   const panelTabs = usePanelTabs();
@@ -259,6 +267,7 @@ export function WorkspaceTabs({ threadId, environment }: WorkspaceTabsProps) {
     environmentId === null ? undefined : changes.get(environmentId);
   const diffTabKey = findDiffTabKey(panelTabs.tabs);
   const [running, setRunning] = useState(false);
+  const runShortcut = useCommandShortcut("run");
 
   if (environmentId === null || chats.length === 0) return null;
 
@@ -295,11 +304,12 @@ export function WorkspaceTabs({ threadId, environment }: WorkspaceTabsProps) {
           <ToolbarButton
             label={running ? "Starting…" : "Run"}
             icon="Play"
-            shortcut="⌘R"
+            shortcut={runShortcut?.label}
             onClick={() => {
               if (running) return;
               setRunning(true);
               void runWorkspaceScript(
+                { environments, files, navigate, terminals, threads: service },
                 threadId,
                 chats.map((chat) => chat.id),
               )

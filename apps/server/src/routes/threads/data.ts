@@ -1,3 +1,4 @@
+import type { PromptHistoryEntry } from "@bb/domain";
 import {
   getAppSettings,
   getDatabaseDataVersion,
@@ -12,11 +13,13 @@ import {
   PROMPT_HISTORY_ENTRY_LIMIT,
   threadEventTypeSchema,
   type Thread,
+  type ThreadChangeKind,
   type ThreadEventType,
 } from "@bb/domain";
 import {
   publicApiRoutes,
   THREAD_EVENT_LIST_PAGE_SIZE,
+  THREAD_TIMELINE_ANCHOR_PAIR_MESSAGE,
   typedRoutes,
   type PublicApiSchema,
   type ThreadConversationOutlineResponse,
@@ -43,6 +46,12 @@ import {
   THREAD_TIMELINE_DEFAULT_SEGMENT_LIMIT,
   THREAD_TIMELINE_SEGMENT_LIMIT_MAX,
 } from "../../services/threads/timeline.js";
+import {
+  listStoredConversationOutline,
+  readStoredThreadMessage,
+} from "../../services/threads/stored-timeline-messages.js";
+import { readKeptTurnDetails } from "../../services/threads/stored-timeline-turn-details.js";
+import type { TimelineRowSource } from "../../services/threads/timeline-row-source.js";
 import type {
   ThreadTimelinePageKind,
   ThreadTimelinePageRequest,
@@ -57,7 +66,6 @@ import {
   getLatestTurnFinalOutput,
   listThreadEventRows,
 } from "../../services/threads/thread-data.js";
-import { listThreadPromptHistory } from "../../services/prompt-history.js";
 import { tryResolveExistingThreadExecutionPlan } from "../../services/threads/thread-execution-plan.js";
 import {
   parseBoundedPositiveOptionalInteger,
@@ -70,6 +78,10 @@ import {
   THREAD_STORAGE_PATH_LIST_INCLUDE_HIDDEN,
 } from "../path-list-policy.js";
 import { parseFileListLimit } from "../file-list-query.js";
+import { createThreadDerivedCache } from "../../services/threads/thread-derived-cache.js";
+import { toThreadResponseFromThread } from "../../services/threads/thread-runtime-display.js";
+
+const THREAD_WAIT_MAX_MS = 60_000;
 
 function parseThreadEventTypes(
   value: string | undefined,
@@ -130,7 +142,7 @@ function parseThreadTimelinePage(
     throw new ApiError(
       400,
       "invalid_request",
-      "beforeAnchorSeq and beforeAnchorId must be provided together",
+      THREAD_TIMELINE_ANCHOR_PAIR_MESSAGE,
     );
   }
 
@@ -150,11 +162,9 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
   });
   const routes = publicApiRoutes.threads;
   const timelineWindows = createThreadTimelineWindows(deps);
-  const conversationOutlineCache = new Map<
-    string,
-    { key: string; items: ThreadConversationOutlineResponse["items"] }
-  >();
-  const CONVERSATION_OUTLINE_CACHE_MAX_ENTRIES = 128;
+  const conversationOutlineCache = createThreadDerivedCache<
+    ThreadConversationOutlineResponse["items"]
+  >({ maxEntries: 128, bytes: null });
   const resolveConversationRowsOptions = (thread: Thread) => {
     const providerDisplayName = resolveThreadProviderDisplayName(
       deps,
@@ -172,6 +182,14 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
       ...(providerDisplayName === undefined ? {} : { providerDisplayName }),
     };
   };
+
+  const answerFromKeptRows = <T>(
+    thread: Thread,
+    answerFrom: (rows: TimelineRowSource) => T,
+  ): T | null =>
+    getAppSettings(deps.db).showDiagnosticEvents
+      ? null
+      : deps.storedTimelines.answer(thread, answerFrom);
 
   get(routes.pluginMetadata.get, (context, query) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
@@ -257,46 +275,49 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
         ? items
         : items.filter((item) => item.role === query.role);
 
-    const outlineSequence = getLatestStoredConversationOutlineSequence(
-      deps.db,
-      { threadId: thread.id },
-    );
     const outlineOptions = resolveConversationRowsOptions(thread);
     const { maxSeq } = outlineOptions;
-    const cacheKey = JSON.stringify([
-      thread.id,
-      getDatabaseDataVersion(deps.db),
-      buildThreadConversationOutlineProjectionKey(
-        thread,
+    const readOutline = (
+      from: "events" | "kept-rows",
+      sequence: number,
+      build: () => ThreadConversationOutlineResponse["items"],
+    ) =>
+      conversationOutlineCache.getOrBuild({
+        slot: thread.id,
+        threadId: thread.id,
+        revision: JSON.stringify([
+          getDatabaseDataVersion(deps.db),
+          from,
+          buildThreadConversationOutlineProjectionKey(
+            thread,
+            sequence,
+            outlineOptions,
+          ),
+        ]),
+        build: () => ({ expiresAt: null, value: build() }),
+      });
+    const readOutlineFromEvents = () => {
+      const outlineSequence = getLatestStoredConversationOutlineSequence(
+        deps.db,
+        { threadId: thread.id },
+      );
+      return readOutline(
+        "events",
         outlineSequence,
-        outlineOptions,
-      ),
-    ]);
-    const cached = conversationOutlineCache.get(thread.id);
-    if (cached !== undefined && cached.key === cacheKey) {
-      conversationOutlineCache.delete(thread.id);
-      conversationOutlineCache.set(thread.id, cached);
-      return context.json({ items: selectItems(cached.items), maxSeq });
-    }
-    const response = loadThreadConversationOutline(deps.db, thread, {
-      ...outlineOptions,
-      outlineSequence,
-    });
-    conversationOutlineCache.delete(thread.id);
-    conversationOutlineCache.set(thread.id, {
-      key: cacheKey,
-      items: response.items,
-    });
-    while (
-      conversationOutlineCache.size > CONVERSATION_OUTLINE_CACHE_MAX_ENTRIES
-    ) {
-      const oldest = conversationOutlineCache.keys().next().value;
-      if (oldest === undefined) {
-        break;
-      }
-      conversationOutlineCache.delete(oldest);
-    }
-    return context.json({ ...response, items: selectItems(response.items) });
+        () =>
+          loadThreadConversationOutline(deps.db, thread, {
+            ...outlineOptions,
+            outlineSequence,
+          }).items,
+      );
+    };
+    const items =
+      answerFromKeptRows(thread, (rows) =>
+        readOutline("kept-rows", rows.maxSequence, () =>
+          listStoredConversationOutline(rows),
+        ),
+      ) ?? readOutlineFromEvents();
+    return context.json({ items: selectItems(items), maxSeq });
   });
 
   get(routes.message, (context, query) => {
@@ -309,24 +330,43 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
         "Message seq must be a non-negative integer",
       );
     }
+    const selection = {
+      seq: parseInteger(seq, "seq"),
+      before: parseOptionalInteger(query.before, "before") ?? 0,
+      after: parseOptionalInteger(query.after, "after") ?? 0,
+    };
     return context.json(
-      getThreadMessage(deps.db, thread, {
-        ...resolveConversationRowsOptions(thread),
-        seq: parseInteger(seq, "seq"),
-        before: parseOptionalInteger(query.before, "before") ?? 0,
-        after: parseOptionalInteger(query.after, "after") ?? 0,
-      }),
+      answerFromKeptRows(thread, (rows) =>
+        readStoredThreadMessage(rows, thread.id, selection),
+      ) ??
+        getThreadMessage(deps.db, thread, {
+          ...resolveConversationRowsOptions(thread),
+          ...selection,
+        }),
     );
   });
 
   get(routes.timelineTurnSummaryDetails, (context, query) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
     const settings = getAppSettings(deps.db);
+    const deferContent = query.deferContent === "true";
+    const selection = {
+      itemId: query.itemId ?? null,
+      sourceSeqEnd: parseInteger(query.sourceSeqEnd, "sourceSeqEnd"),
+      sourceSeqStart: parseInteger(query.sourceSeqStart, "sourceSeqStart"),
+      turnId: query.turnId,
+    };
     return context.json(
       buildTimelineTurnSummaryDetails(deps.db, thread, {
+        ...selection,
         beforeCursor: query.beforeCursor,
-        deferContent: query.deferContent === "true",
-        itemId: query.itemId ?? null,
+        deferContent,
+        readKeptRows: () =>
+          deferContent
+            ? deps.storedTimelines.answer(thread, (rows) =>
+                readKeptTurnDetails(deps.db, thread, selection, rows),
+              )
+            : null,
         completedTurnDisplay: resolveThreadCompletedTurnDisplay(
           deps,
           settings,
@@ -338,9 +378,6 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
           deps,
           thread.providerId,
         ),
-        turnId: query.turnId,
-        sourceSeqStart: parseInteger(query.sourceSeqStart, "sourceSeqStart"),
-        sourceSeqEnd: parseInteger(query.sourceSeqEnd, "sourceSeqEnd"),
       }),
     );
   });
@@ -360,7 +397,7 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
     );
   });
 
-  get(routes.promptHistory, (context, query) => {
+  get(routes.promptHistory, async (context, query) => {
     const threadId = context.req.param("id");
     requirePublicThread(deps.db, threadId);
     const limit = parseBoundedPositiveOptionalInteger({
@@ -371,10 +408,10 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
     });
 
     return context.json(
-      listThreadPromptHistory(deps, {
-        threadId,
-        limit,
-      }),
+      await deps.promptHistory.use<PromptHistoryEntry[]>(
+        (history) => history.ofThread(threadId, { limit }),
+        () => [],
+      ),
     );
   });
 
@@ -404,7 +441,7 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
     const afterSeq = parseOptionalInteger(query.afterSeq, "afterSeq");
     const waitMs = Math.min(
       parseOptionalInteger(query.waitMs, "waitMs") ?? 30_000,
-      60_000,
+      THREAD_WAIT_MAX_MS,
     );
     const parsedEventType = threadEventTypeSchema.safeParse(query.type);
     if (!parsedEventType.success) {
@@ -435,6 +472,33 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
     }
 
     return context.json(match);
+  });
+
+  get(routes.statusWait, async (context, query) => {
+    const threadId = context.req.param("id");
+    const deadline =
+      Date.now() +
+      Math.min(parseInteger(query.waitMs, "waitMs"), THREAD_WAIT_MAX_MS);
+    let changes: readonly ThreadChangeKind[] | null = null;
+    while (true) {
+      const remaining = Math.max(0, deadline - Date.now());
+      const waiter = deps.hub.registerThreadEventWaiter(threadId, remaining);
+      try {
+        const thread = requirePublicThread(deps.db, threadId);
+        if (
+          thread.status !== query.notStatus ||
+          changes?.includes("queue-changed")
+        ) {
+          return context.json(toThreadResponseFromThread(deps, { thread }));
+        }
+        if (remaining === 0) {
+          return new Response(null, { status: 204 });
+        }
+        changes = await waiter.promise;
+      } finally {
+        waiter.cancel();
+      }
+    }
   });
 
   get(routes.defaultExecutionOptions, async (context) => {
@@ -520,7 +584,8 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
         timeoutMs: COMMAND_TIMEOUT_MS,
         command: {
           type: "host.list_paths",
-          path: target.storagePath,
+          rootPaths: [target.storagePath],
+          followRootSymlink: false,
           ...(query.query ? { query: query.query } : {}),
           limit,
           includeFiles: inclusion.includeFiles,
@@ -531,7 +596,7 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
         },
       });
       return context.json({
-        paths: result.paths,
+        paths: result.paths.map(({ rootPath: _rootPath, ...entry }) => entry),
         truncated: result.truncated,
         storageRootPath: target.storagePath,
       });

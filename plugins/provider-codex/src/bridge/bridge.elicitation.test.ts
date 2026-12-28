@@ -9,11 +9,11 @@ import {
   BRIDGE_JSON_RPC_ERRORS,
   interactionRequestPayloadSchema,
   type JsonValue,
-} from "@get-bb/plugin-sdk/provider-bridge";
-import { experimental_createBridgeJsonRpcTestHarness as createBridgeJsonRpcTestHarness } from "@get-bb/plugin-sdk/provider-bridge/testing";
+} from "@get-bb/plugin/provider-bridge";
+import { createBridgeJsonRpcTestHarness } from "@get-bb/plugin/provider-bridge/testing";
 import computerUseElicitation from "../fixtures/computer-use-elicitation.json";
 import mcpToolApprovalElicitation from "../fixtures/mcp-tool-approval-elicitation.json";
-import { CODEX_MCP_ELICITATION_KIND } from "../mcp-elicitation.js";
+import { CODEX_MCP_ELICITATION_KIND } from "../mcp-elicitation-permission.js";
 import { handleLine } from "./bridge.js";
 
 vi.mock("../native-application-icon.js", () => ({
@@ -281,7 +281,7 @@ async function runElicitation(args: {
   }
 }
 
-it.sequential.each(validCases)(
+it.each(validCases)(
   "round-trips a Computer Use answer that $name",
   async (testCase) => {
     const { interaction, nativeResponse } = await runElicitation({
@@ -317,7 +317,7 @@ it.sequential.each(validCases)(
   30_000,
 );
 
-it.sequential("rejects an invalid Computer Use answer without granting access", async () => {
+it("rejects an invalid Computer Use answer without granting access", async () => {
   const { nativeResponse: response } = await runElicitation({
     request: computerUseElicitation,
     answer: { action: "accept" },
@@ -333,7 +333,7 @@ it.sequential("rejects an invalid Computer Use answer without granting access", 
   });
 }, 30_000);
 
-it.sequential("round-trips a validated generic form response", async () => {
+it("round-trips a validated generic form response", async () => {
   const { interaction, nativeResponse } = await runElicitation({
     request: formElicitation,
     answer: {
@@ -392,7 +392,7 @@ it.sequential("round-trips a validated generic form response", async () => {
   });
 }, 30_000);
 
-it.sequential("rejects generic form values outside the native constraints", async () => {
+it("rejects generic form values outside the native constraints", async () => {
   const { nativeResponse } = await runElicitation({
     request: formElicitation,
     answer: {
@@ -410,7 +410,7 @@ it.sequential("rejects generic form values outside the native constraints", asyn
   });
 }, 30_000);
 
-it.sequential("round-trips URL acceptance without form content", async () => {
+it("round-trips URL acceptance without form content", async () => {
   const { interaction, nativeResponse } = await runElicitation({
     request: urlElicitation,
     answer: { action: "accept" },
@@ -433,7 +433,7 @@ it.sequential("round-trips URL acceptance without form content", async () => {
   });
 }, 30_000);
 
-it.sequential("lets the user decline an unsupported elicitation", async () => {
+it("lets the user decline an unsupported elicitation", async () => {
   const { interaction, nativeResponse } = await runElicitation({
     request: unsupportedElicitation,
     answer: { action: "decline" },
@@ -456,7 +456,7 @@ it.sequential("lets the user decline an unsupported elicitation", async () => {
   });
 }, 30_000);
 
-it.sequential.each([
+it.each([
   ["a stopped turn", "Thread interrupted"],
   ["a disconnected runtime", "Runtime connection closed"],
 ])(
@@ -476,7 +476,7 @@ it.sequential.each([
   30_000,
 );
 
-it.sequential.each([
+it.each([
   [{ action: "accept" }, { action: "accept", content: {}, _meta: null }],
   [
     { action: "accept", persist: "session" },

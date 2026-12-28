@@ -1,9 +1,11 @@
 import {
   getEnvironment,
   getSessionById,
+  getThreadFailureKind,
   listActiveBackgroundTaskCountsByThreadIds,
   listLatestClosedSessionsForHosts,
   listLatestThreadStateEventRowsByThreadIds,
+  listWorkEnvironmentIdsByThreadIds,
   type DbConnection,
   type HostDaemonSessionRow,
   type StoredEventRow,
@@ -13,6 +15,7 @@ import { LEGACY_CODEX_GOAL_EXTENSION_KIND } from "@bb/domain";
 import type {
   Thread,
   ThreadActivityState,
+  ThreadFailureKind,
   ThreadChangeMetadata,
   ThreadListEntry,
   ThreadQueuedWork,
@@ -40,6 +43,7 @@ import {
 import { listOpenTurnRequestRows } from "./thread-head-state.js";
 import { toThreadEventWithMeta } from "./timeline.js";
 import { intendedThreadHostId } from "./dispatch-attempt.js";
+import { loadThreadFailedTurn } from "./turn-retry.js";
 
 type ThreadRuntimeDisplayHub = Pick<
   NotificationHub,
@@ -57,12 +61,14 @@ interface ThreadPromptBannerDeps extends ThreadRuntimeDisplayDeps {
 
 interface ResolveThreadRuntimeStateArgs {
   environmentHostId: string | null;
+  failure: ThreadFailureKind | null;
   now?: number;
   status: ThreadStatus;
 }
 
 interface ResolveThreadRuntimeStateFromLatestSessionArgs {
   environmentHostId: string | null;
+  failure: ThreadFailureKind | null;
   hostConnected: boolean;
   latestClosedSession: HostDaemonSessionRow | null;
   now?: number;
@@ -90,17 +96,23 @@ interface ToThreadListEntryResponseFromLatestSessionArgs {
   now?: number;
   queuedWork: ThreadQueuedWork;
   thread: ThreadWithPendingInteractionState;
+  workEnvironmentIds: string[];
 }
+
+type ThreadWithStatusChangedAt = Thread &
+  Pick<ThreadListEntry, "statusChangedAt"> & {
+    failureKind: ThreadFailureKind | null;
+  };
 
 interface BuildThreadStatusChangeMetadataByThreadIdArgs {
   environmentHostId: string;
-  threads: readonly Thread[];
+  threads: readonly ThreadWithStatusChangedAt[];
 }
 
 interface ToThreadStatusChangeMetadataArgs {
   activity: ThreadActivityState;
   runtime: ThreadRuntimeState;
-  thread: Thread;
+  thread: ThreadWithStatusChangedAt;
 }
 
 interface PromptBannerActivityState extends Pick<
@@ -117,7 +129,10 @@ const EMPTY_THREAD_ACTIVITY: ThreadActivityState = {
   activeWorkflowCount: 0,
 };
 
-function threadStatusRuntimeState(status: ThreadStatus): ThreadRuntimeState {
+function threadStatusRuntimeState(
+  status: ThreadStatus,
+  failure: ThreadFailureKind | null,
+): ThreadRuntimeState {
   switch (status) {
     case "pending":
     case "starting":
@@ -125,7 +140,7 @@ function threadStatusRuntimeState(status: ThreadStatus): ThreadRuntimeState {
     case "active":
     case "stopping":
     case "error":
-      return { displayStatus: status };
+      return { displayStatus: status, failure };
   }
 }
 
@@ -175,6 +190,7 @@ export function resolveThreadRuntimeState(
   if (args.status !== "active" || args.environmentHostId === null) {
     return resolveThreadRuntimeStateFromLatestSession({
       environmentHostId: args.environmentHostId,
+      failure: args.failure,
       hostConnected: false,
       latestClosedSession: null,
       now: args.now,
@@ -188,6 +204,7 @@ export function resolveThreadRuntimeState(
   );
   return resolveThreadRuntimeStateFromLatestSession({
     environmentHostId: args.environmentHostId,
+    failure: args.failure,
     hostConnected,
     latestClosedSession: getLatestClosedSessionForHost(deps, {
       hostConnected,
@@ -207,16 +224,16 @@ function resolveThreadRuntimeStateFromLatestSession(
   // derived from live dispatch holds — the holds are gone and `pending` is the
   // status, so the derivation and its second vocabulary went with them.
   if (args.status !== "active" || args.environmentHostId === null) {
-    return threadStatusRuntimeState(args.status);
+    return threadStatusRuntimeState(args.status, args.failure);
   }
 
   if (
     args.hostConnected ||
     isHostDisconnectHidden(args.latestClosedSession, args.now ?? Date.now())
   ) {
-    return threadStatusRuntimeState("active");
+    return threadStatusRuntimeState("active", args.failure);
   }
-  return { displayStatus: "waiting-for-host" };
+  return { displayStatus: "waiting-for-host", failure: args.failure };
 }
 
 function getLatestClosedSessionForHost(
@@ -244,7 +261,7 @@ function resolveThreadEnvironmentHostId(
 
 export function buildThreadStatusChangeMetadata(
   deps: ThreadPromptBannerDeps,
-  thread: Thread,
+  thread: ThreadWithStatusChangedAt,
 ): ThreadChangeMetadata {
   return toThreadStatusChangeMetadata({
     activity:
@@ -252,6 +269,7 @@ export function buildThreadStatusChangeMetadata(
       EMPTY_THREAD_ACTIVITY,
     runtime: resolveThreadRuntimeState(deps, {
       environmentHostId: resolveThreadEnvironmentHostId(deps, thread),
+      failure: thread.failureKind,
       status: thread.status,
     }),
     thread,
@@ -284,6 +302,7 @@ export function buildThreadStatusChangeMetadataByThreadId(
         activity: activityByThreadId.get(thread.id) ?? EMPTY_THREAD_ACTIVITY,
         runtime: resolveThreadRuntimeStateFromLatestSession({
           environmentHostId: args.environmentHostId,
+          failure: thread.failureKind,
           hostConnected,
           latestClosedSession,
           status: thread.status,
@@ -304,6 +323,7 @@ function toThreadStatusChangeMetadata(
       runtime: args.runtime,
       activity: args.activity,
       latestAttentionAt: args.thread.latestAttentionAt,
+      statusChangedAt: args.thread.statusChangedAt,
       updatedAt: args.thread.updatedAt,
     },
   };
@@ -318,6 +338,7 @@ function toThreadResponseWithHost(
     ...thread,
     runtime: resolveThreadRuntimeState(deps, {
       environmentHostId: args.environmentHostId,
+      failure: getThreadFailureKind(deps.db, thread.id),
       now: args.now,
       status: thread.status,
     }),
@@ -343,10 +364,15 @@ export function toThreadResponseFromThread(
     }),
     canEditMessages: canThreadEditMessages(deps, args.thread),
     canSpawnChild: canThreadSpawnChild(deps, { thread: args.thread }),
+    failedTurn: loadThreadFailedTurn(deps, args.thread),
     queuedMessageCount:
       listQueuedThreadMessageCountsByThreadIds(deps.db, {
         threadIds: [args.thread.id],
       })[0]?.queuedMessageCount ?? 0,
+    workEnvironmentIds:
+      listWorkEnvironmentIdsByThreadIds(deps.db, {
+        threadIds: [args.thread.id],
+      }).get(args.thread.id) ?? [],
   };
 }
 
@@ -545,10 +571,15 @@ export function toThreadListEntryResponses(
     deps,
     args.threads,
   );
+  const workEnvironmentIdsByThreadId = listWorkEnvironmentIdsByThreadIds(
+    deps.db,
+    { threadIds: args.threads.map((thread) => thread.id) },
+  );
   return args.threads.map((thread) => {
     const entry = toThreadListEntryResponseFromLatestSession({
       activity: activityByThreadId.get(thread.id) ?? EMPTY_THREAD_ACTIVITY,
       queuedWork: queuedWorkByThreadId.get(thread.id) ?? "none",
+      workEnvironmentIds: workEnvironmentIdsByThreadId.get(thread.id) ?? [],
       hostConnected:
         thread.environmentHostId !== null &&
         connectedActiveHostIds.has(thread.environmentHostId),
@@ -578,10 +609,13 @@ function toThreadListEntryResponseFromLatestSession(
     activity: args.activity,
     queuedWork: args.queuedWork,
     pinSortKey: args.thread.pinSortKey,
+    statusChangedAt: args.thread.statusChangedAt,
     environmentBranchName: args.thread.environmentBranchName,
     environmentHostId: args.thread.environmentHostId,
     environmentName: args.thread.environmentName,
     environmentPath: args.thread.environmentPath,
+    environmentStatus: args.thread.environmentStatus,
+    environmentHostLifecycle: args.thread.environmentHostLifecycle,
     environmentProviderId: args.thread.environmentProviderId,
     environmentIsWorktree: args.thread.environmentIsWorktree,
     environmentWorkspaceDisplayKind: resolveEnvironmentWorkspaceDisplayKind({
@@ -589,8 +623,10 @@ function toThreadListEntryResponseFromLatestSession(
       isWorktree: args.thread.environmentIsWorktree,
     }),
     hasPendingInteraction: args.thread.hasPendingInteraction,
+    workEnvironmentIds: args.workEnvironmentIds,
     runtime: resolveThreadRuntimeStateFromLatestSession({
       environmentHostId: args.thread.environmentHostId,
+      failure: args.thread.failureKind,
       hostConnected: args.hostConnected,
       latestClosedSession: args.latestClosedSession,
       now: args.now,

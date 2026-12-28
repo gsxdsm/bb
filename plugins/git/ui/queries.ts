@@ -1,30 +1,55 @@
+import { useSettings } from "@get-bb/plugin/ui";
+import { Environments, type Live } from "@get-bb/plugin";
 import {
-  experimental_useRpcKeyedQuery as useRpcKeyedQuery,
-  experimental_useRpcMutation as useRpcMutation,
-  experimental_useRpcQuery as useRpcQuery,
-  useSdk,
-  useSettings,
-} from "@get-bb/plugin-sdk/app";
-import { useEffect, useState } from "react";
+  useObserve,
+  useObserveKeys,
+  useRefresh,
+  useService,
+} from "@get-bb/plugin/app";
+import { useCallback, useEffect, useState } from "react";
 import { useDebounceValue } from "usehooks-ts";
 import {
   createGitStatusHook,
   createGitWorkspacesHook,
   type GitStatusKeyedQuery,
 } from "../status-state.js";
-import { gitRpcContract } from "../rpc-contract.js";
+import { Git } from "../rpc-contract.js";
 import {
   GIT_SHOW_CHANGES_SETTING,
   GIT_SHOW_COMMIT_BUTTON_SETTING,
   type WorkspaceDiffTarget,
 } from "../contract.js";
 
-const useGitStatusQuery: GitStatusKeyedQuery = (args) =>
-  useRpcKeyedQuery({ contract: gitRpcContract, method: "status", ...args });
+const NO_KEYS: readonly string[] = [];
+
+const useGitStatusQuery: GitStatusKeyedQuery = ({ keys, enabled }) => {
+  const { status } = useService(Git);
+  const { data, error, loading } = useObserveKeys(
+    status,
+    enabled ? keys : NO_KEYS,
+  );
+  const { refresh } = useRefresh(status({ keys }));
+  const refetchKeys = useCallback(
+    (keys: readonly string[]) => refresh(status({ keys: [...keys] })),
+    [refresh, status],
+  );
+  return { data, error, isLoading: loading, refetchKeys };
+};
 
 export const useGitStatus = createGitStatusHook(useGitStatusQuery);
 
 export const useGitWorkspaces = createGitWorkspacesHook(useGitStatusQuery);
+
+export function useGitStatusRows(environmentIds: readonly string[]) {
+  return useGitStatusQuery({
+    keys: [...environmentIds],
+    enabled: environmentIds.length > 0,
+  }).data;
+}
+
+export function useGitOtherRepoChanges(environmentIds: readonly string[]) {
+  return useObserveKeys(useService(Git).otherRepoChanges, environmentIds).data;
+}
 
 export function useShowGitChanges(): boolean {
   return useSettings().values?.[GIT_SHOW_CHANGES_SETTING] === true;
@@ -34,31 +59,62 @@ export function useShowCommitButton(): boolean {
   return useSettings().values?.[GIT_SHOW_COMMIT_BUTTON_SETTING] === true;
 }
 
-const workspacePaths = new Map<string, string | null>();
+export interface GitEnvironmentDetails {
+  path: string;
+  hostId: string;
+}
 
-export function useWorkspacePath(environmentId: string): string | null {
-  const sdk = useSdk();
-  const [loaded, setLoaded] = useState(() => ({
-    environmentId,
-    path: workspacePaths.get(environmentId) ?? null,
-  }));
+export function useEnvironmentDetails(
+  environmentId: string,
+): GitEnvironmentDetails | null {
+  const environments = useService(Environments);
+  const current = useObserve(
+    environmentId ? environments.observe(environmentId) : undefined,
+  )?.data;
+  return current?.path == null
+    ? null
+    : { path: current.path, hostId: current.hostId };
+}
+
+export function useGitRead<T>(read: Live<T> | undefined): {
+  data: T | undefined;
+  error: Error | null;
+  isLoading: boolean;
+  isFetching: boolean;
+} {
+  const current = useObserve(read);
+  const { refreshing } = useRefresh(read);
+  const isReading =
+    read !== undefined && (refreshing || current?.status === "loading");
+  const [settled, setSettled] = useState<typeof current>(undefined);
   useEffect(() => {
-    if (workspacePaths.has(environmentId)) return;
-    let cancelled = false;
-    sdk.environments.get({ environmentId }).then(
-      (environment) => {
-        workspacePaths.set(environmentId, environment.path);
-        if (!cancelled) setLoaded({ environmentId, path: environment.path });
-      },
-      () => undefined,
-    );
+    if (isReading) return;
+    const timer = setTimeout(() => setSettled(current), 0);
     return () => {
-      cancelled = true;
+      clearTimeout(timer);
+      setSettled(undefined);
     };
-  }, [environmentId, sdk]);
-  return loaded.environmentId === environmentId
-    ? loaded.path
-    : (workspacePaths.get(environmentId) ?? null);
+  }, [current, isReading]);
+  return {
+    data: current && "data" in current ? current.data : undefined,
+    error: current?.status === "error" ? current.error : null,
+    isLoading: current?.status === "loading",
+    isFetching: isReading || current !== settled,
+  };
+}
+
+export function useGitRepos(environmentId: string | null, enabled = true) {
+  const { repos } = useService(Git);
+  return useGitRead(
+    enabled && environmentId !== null ? repos({ environmentId }) : undefined,
+  ).data?.repos;
+}
+
+export function useGitRepoCount(
+  environmentId: string | null,
+  enabled: boolean,
+): number | undefined {
+  return useGitRepos(environmentId, enabled)?.length;
 }
 
 export function useGitViewed(args: {
@@ -67,17 +123,13 @@ export function useGitViewed(args: {
   paths: readonly string[];
   enabled: boolean;
 }) {
-  return useRpcQuery({
-    contract: gitRpcContract,
-    method: "viewed",
-    input: {
-      environmentId: args.environmentId ?? "",
-      target: args.target ?? { type: "uncommitted" },
-      paths: [...args.paths].sort(),
-    },
-    enabled:
-      args.enabled && args.environmentId !== null && args.target !== undefined,
-  });
+  const { environmentId, target, paths, enabled } = args;
+  const { viewed } = useService(Git);
+  return useGitRead(
+    enabled && environmentId !== null && target !== undefined
+      ? viewed({ environmentId, target, paths: [...paths].sort() })
+      : undefined,
+  );
 }
 
 const BRANCH_SEARCH_DEBOUNCE_MS = 120;
@@ -92,18 +144,18 @@ export function useGitBranches(args: {
     args.query.trim(),
     BRANCH_SEARCH_DEBOUNCE_MS,
   );
-  const branches = useRpcQuery({
-    contract: gitRpcContract,
-    method: "branches",
-    input: {
-      environmentId: args.environmentId ?? "",
-      ...(trimmed === "" ? {} : { query: trimmed }),
-      ...(args.selectedBranch === undefined
-        ? {}
-        : { selectedBranch: args.selectedBranch }),
-    },
-    enabled: args.enabled && args.environmentId !== null,
-  });
+  const git = useService(Git);
+  const branches = useGitRead(
+    args.enabled && args.environmentId !== null
+      ? git.branches({
+          environmentId: args.environmentId,
+          ...(trimmed === "" ? {} : { query: trimmed }),
+          ...(args.selectedBranch === undefined
+            ? {}
+            : { selectedBranch: args.selectedBranch }),
+        })
+      : undefined,
+  );
   const scope = `${args.environmentId ?? ""}\0${args.selectedBranch ?? ""}`;
   const [lastLoaded, setLastLoaded] = useState<{
     scope: string;
@@ -116,18 +168,4 @@ export function useGitBranches(args: {
     branches.data ??
     (lastLoaded?.scope === scope ? lastLoaded.data : undefined);
   return { ...branches, data };
-}
-
-export function useFetchRemoteBranches() {
-  return useRpcMutation({
-    contract: gitRpcContract,
-    method: "fetchRemoteBranches",
-  });
-}
-
-export function useSetMergeBase() {
-  return useRpcMutation({
-    contract: gitRpcContract,
-    method: "setMergeBase",
-  });
 }

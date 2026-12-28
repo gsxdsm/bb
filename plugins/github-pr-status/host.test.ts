@@ -3,8 +3,8 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { tmpdir } from "node:os";
 import { promisify } from "node:util";
-import { experimental_hostToolchain as hostToolchain } from "@get-bb/plugin-sdk/process";
-import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
+import { hostToolchain } from "@get-bb/plugin/process";
+import { startHost } from "@get-bb/plugin/testing/host";
 import { runGit } from "bb-environment-provider-host/git";
 import {
   afterAll,
@@ -15,6 +15,7 @@ import {
   it,
   vi,
 } from "vitest";
+import { PullRequestHost } from "./contract.js";
 import hostEntry from "./host.js";
 import { installFakeGh, makeTempDir } from "./test/fake-gh.js";
 
@@ -151,24 +152,36 @@ async function createManagedBaseTrackedWorkspace(): Promise<string> {
 }
 
 function branchLookup(
-  nodes: Record<string, unknown>[],
+  nodes: ({ number: number } & Record<string, unknown>)[],
   defaultBranch = "main",
 ) {
+  const pullRequests = nodes.map((node) => ({
+    ...JSON.parse(pullRequestJson()),
+    url: `https://github.com/acme/bb/pull/${node.number}`,
+    ...node,
+  }));
   return {
     "api graphql": {
-      stdout: JSON.stringify({
-        data: {
-          p0: {
-            defaultBranchRef: { name: defaultBranch },
-            pullRequests: {
-              nodes: nodes.map((node) => ({
-                ...JSON.parse(pullRequestJson()),
-                ...node,
-              })),
+      resources: Object.fromEntries(
+        pullRequests.map((pullRequest) => [
+          pullRequest.url,
+          { data: pullRequest },
+        ]),
+      ),
+      whenQueryIncludes: {
+        text: "pullRequests(headRefName:",
+        response: {
+          stdout: JSON.stringify({
+            data: {
+              p0: {
+                defaultBranchRef: { name: defaultBranch },
+                pullRequests: { nodes: pullRequests },
+                newest: { nodes: pullRequests.slice(0, 1) },
+              },
             },
-          },
+          }),
         },
-      }),
+      },
     },
   };
 }
@@ -197,10 +210,10 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-const harness = experimental_createHostEntryHarness(hostEntry);
+const host = startHost(hostEntry).service(PullRequestHost);
 
 async function view(read: { path: string; refresh: boolean }) {
-  const [result] = await harness.experimental_call("views", {
+  const [result] = await host.views({
     reads: [{ ...read, known: null }],
   });
   return result?.lookup;
@@ -229,7 +242,7 @@ describe("pull request lookup for differently named upstream branches", () => {
         pullRequest: { number: 1236 },
       });
 
-      expect(await gh.readCalls()).toHaveLength(1);
+      expect(await gh.readCalls()).toHaveLength(2);
       expect((await gh.readQueries())[0]).toContain(
         `headRefName: "${localBranch}"`,
       );
@@ -240,25 +253,23 @@ describe("pull request lookup for differently named upstream branches", () => {
     const workspacePath = await createManagedBaseTrackedWorkspace();
     const gh = await installFakeGh(sameRepository);
     const url = "https://github.com/acme/bb/pull/1236";
-    const read = async (branchName: string) =>
-      (
-        await harness.experimental_call("views", {
-          reads: [
-            { path: workspacePath, known: { url, branchName }, refresh: true },
-          ],
-        })
-      )[0]?.refs;
     const head = await runGit(["rev-parse", "HEAD"], { cwd: workspacePath });
     const refs = { oid: head.stdout.trim(), branchName: localBranch };
 
-    await expect(read(localBranch)).resolves.toEqual(refs);
-    await expect(read("bb/previous-branch")).resolves.toEqual(refs);
+    const views = await host.views({
+      reads: [localBranch, "bb/previous-branch"].map((branchName) => ({
+        path: workspacePath,
+        known: { url, branchName },
+        refresh: true,
+      })),
+    });
 
+    expect(views.map((view) => view.refs)).toEqual([refs, refs]);
     const queries = await gh.readQueries();
-    expect(queries).toHaveLength(2);
-    expect(queries[0]).toContain(`resource(url: ${JSON.stringify(url)})`);
-    expect(queries[1]).not.toContain("resource(url:");
-    expect(queries[1]).toContain(`headRefName: "${localBranch}"`);
+    expect(queries).toHaveLength(1);
+    expect(queries[0]!.match(/resource\(url: /g)).toEqual(["resource(url: "]);
+    expect(queries[0]).toContain(`p0: resource(url: ${JSON.stringify(url)})`);
+    expect(queries[0]).toContain(`headRefName: "${localBranch}"`);
   });
 
   it("uses the local branch when a differently named remote aliases origin", async () => {
@@ -278,7 +289,7 @@ describe("pull request lookup for differently named upstream branches", () => {
     });
 
     const calls = await gh.readCalls();
-    expect(calls).toHaveLength(1);
+    expect(calls).toHaveLength(2);
     expect((await gh.readQueries())[0]).toContain(
       `headRefName: "${localBranch}"`,
     );
@@ -333,6 +344,41 @@ describe("pull request lookup for differently named upstream branches", () => {
         refresh: true,
       }),
     ).resolves.toEqual({ outcome: "none" });
+  });
+
+  it("finds the branch's PR behind many newer PRs from other forks with the same head name", async () => {
+    const workspacePath = await createTrackedForkWorkspace();
+    const gh = await installFakeGh(
+      branchLookup([
+        ...Array.from({ length: 60 }, (_, index) => ({
+          number: 2000 - index,
+          isCrossRepository: true,
+          headRepositoryOwner: { login: `stranger-${index}` },
+        })),
+        {
+          number: 1236,
+          state: "MERGED",
+          isCrossRepository: true,
+          headRepositoryOwner: { login: "fork-owner" },
+        },
+      ]),
+    );
+
+    await expect(
+      view({ path: workspacePath, refresh: true }),
+    ).resolves.toMatchObject({
+      outcome: "found",
+      pullRequest: { number: 1236, state: "MERGED" },
+    });
+    const [scan, details] = await gh.readQueries();
+    expect(
+      Number(
+        scan?.match(/pullRequests\(headRefName: "[^"]+", first: (\d+)/)?.[1],
+      ),
+    ).toBeGreaterThanOrEqual(61);
+    expect(details).toContain(
+      'resource(url: "https://github.com/acme/bb/pull/1236")',
+    );
   });
 
   it("looks up a fork clone's branch in the upstream repository, as gh does", async () => {
@@ -426,7 +472,7 @@ describe("pull request lookup for differently named upstream branches", () => {
       outcome: "found",
       pullRequest: { number: 1237 },
     });
-    expect(await gh.readCalls()).toHaveLength(2);
+    expect(await gh.readCalls()).toHaveLength(3);
   });
 
   it.each([
@@ -446,7 +492,7 @@ describe("pull request lookup for differently named upstream branches", () => {
       const url = "https://github.com/upstream-owner/bb/pull/1236";
 
       await expect(
-        harness.experimental_call("act", { path: workspacePath, url, action }),
+        host.act({ path: workspacePath, url, action }),
       ).resolves.toEqual({ ok: true });
 
       expect(await gh.readCalls()).toEqual([[...command, url, ...flags]]);
@@ -521,9 +567,10 @@ describe("workspace state", () => {
     await runGit(["commit", "--allow-empty", "-m", "Local only"], {
       cwd: workspacePath,
     });
-    await expect(
-      harness.experimental_call("upstream", { path: workspacePath }),
-    ).resolves.toEqual({ oid, branchName: localBranch });
+    await expect(host.upstream({ path: workspacePath })).resolves.toEqual({
+      oid,
+      branchName: localBranch,
+    });
     expect(await gh.readCalls()).toEqual([]);
   });
 
@@ -536,7 +583,7 @@ describe("workspace state", () => {
       }),
     ).resolves.toEqual({
       outcome: "unavailable",
-      message: `Workspace path no longer exists: ${missing}`,
+      message: `Folder path no longer exists: ${missing}`,
     });
   });
 

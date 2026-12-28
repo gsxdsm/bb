@@ -21,6 +21,7 @@ import {
 } from "./thread-event-scope.js";
 import { clientTurnRequestIdSchema } from "./protocol-ids.js";
 import {
+  backgroundScriptSnapshotSchema,
   backgroundTaskStatusSchema,
   backgroundTaskUsageSchema,
   workflowProgressSnapshotSchema,
@@ -120,11 +121,23 @@ export type ProviderRateLimitState = z.infer<
 
 const threadEventFileChangeKindSchema = z.enum(["add", "delete", "update"]);
 
+const threadEventFileChangeTruncationSchema = z.object({
+  originalLength: z.number().int().nonnegative(),
+  diffStats: z.object({
+    added: z.number().int().nonnegative(),
+    removed: z.number().int().nonnegative(),
+  }),
+});
+export type ThreadEventFileChangeTruncation = z.infer<
+  typeof threadEventFileChangeTruncationSchema
+>;
+
 const threadEventFileChangeSchema = z.object({
   path: z.string(),
   kind: threadEventFileChangeKindSchema,
   movePath: z.string().optional(),
   diff: z.string().optional(),
+  truncation: threadEventFileChangeTruncationSchema.optional(),
 });
 export type ThreadEventFileChange = z.infer<typeof threadEventFileChangeSchema>;
 
@@ -331,6 +344,13 @@ export type ThreadEventWarningCategory = z.infer<
   typeof threadEventWarningCategorySchema
 >;
 
+export const threadEventMcpSignInSchema = z
+  .object({
+    server: z.string().trim().min(1).max(256),
+  })
+  .strict();
+export type ThreadEventMcpSignIn = z.infer<typeof threadEventMcpSignInSchema>;
+
 export const providerRawEventSchema = z.object({
   jsonrpc: z.literal("2.0"),
   id: z.union([z.string(), z.number()]).optional(),
@@ -374,6 +394,8 @@ export const threadEventBackgroundTaskItemSchema = z.object({
   summary: z.string().optional(),
   error: z.string().optional(),
   outputFile: z.string().optional(),
+  script: backgroundScriptSnapshotSchema.optional(),
+  stoppable: z.literal(true).optional(),
   ownerStopped: z.literal(true).optional(),
   ...itemPresentationField,
   parentToolCallId: z.string().optional(),
@@ -484,7 +506,7 @@ function itemTextDeltaEventSchema<TType extends string>(type: TType) {
   });
 }
 
-const unscopedProviderEventSchema = z.discriminatedUnion("type", [
+const providerEventOptions = [
   z.object({
     type: z.literal("thread/started"),
     threadId: z.string(),
@@ -671,14 +693,12 @@ const unscopedProviderEventSchema = z.discriminatedUnion("type", [
                   "machine-git",
                   "machine-environment",
                   "project-environment",
+                  "thread-token",
                 ]),
               })
               .strict(),
           ]),
-          value: z.union([
-            z.string(),
-            z.object({ masked: z.literal(true) }).strict(),
-          ]),
+          value: z.string().optional(),
           reason: z.string().optional(),
         })
         .strict(),
@@ -698,6 +718,7 @@ const unscopedProviderEventSchema = z.discriminatedUnion("type", [
     category: threadEventWarningCategorySchema,
     summary: z.string().optional(),
     details: z.string().optional(),
+    mcpSignIn: threadEventMcpSignInSchema.optional(),
   }),
   z.object({
     type: z.literal("provider/modelFallback"),
@@ -709,20 +730,9 @@ const unscopedProviderEventSchema = z.discriminatedUnion("type", [
     message: z.string(),
   }),
   providerUnhandledEventSchema,
-]);
-const scopedEventDataSchema = z.object({
-  scope: threadEventScopeSchema,
-});
-const providerEventSchema = unscopedProviderEventSchema.and(
-  scopedEventDataSchema,
-);
-type ProviderEvent = z.infer<typeof providerEventSchema>;
-export type ProviderUnhandledEvent = Extract<
-  ProviderEvent,
-  { type: "provider/unhandled" }
->;
+] as const;
 
-const unscopedSystemEventSchema = z.discriminatedUnion("type", [
+const systemEventOptions = [
   z
     .object({
       type: z.literal("client/thread/start"),
@@ -801,11 +811,18 @@ const unscopedSystemEventSchema = z.discriminatedUnion("type", [
       threadId: z.string(),
     })
     .merge(systemProviderTurnWatchdogEventDataSchema),
-]);
-const systemEventSchema = unscopedSystemEventSchema.and(scopedEventDataSchema);
+] as const;
+const [firstEventSchema, ...otherEventSchemas] = [
+  ...providerEventOptions,
+  ...systemEventOptions,
+] as const;
+const eventScopeShape = { scope: threadEventScopeSchema };
 
 export const threadEventSchema = z
-  .union([providerEventSchema, systemEventSchema])
+  .discriminatedUnion("type", [
+    firstEventSchema.safeExtend(eventScopeShape),
+    ...otherEventSchemas.map((schema) => schema.safeExtend(eventScopeShape)),
+  ])
   .superRefine((event, ctx) => {
     const result = validateThreadEventScope({
       type: event.type,
@@ -821,6 +838,10 @@ export const threadEventSchema = z
     }
   });
 export type ThreadEvent = z.infer<typeof threadEventSchema>;
+export type ProviderUnhandledEvent = Extract<
+  ThreadEvent,
+  { type: "provider/unhandled" }
+>;
 export type ThreadEventType = ThreadEvent["type"];
 
 export type ThreadEventWithItem = Extract<

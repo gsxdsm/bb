@@ -7,11 +7,15 @@ import {
   hostDaemonEventBatchResponseSchema,
   hostDaemonInteractiveInterruptResponseSchema,
   hostDaemonInteractiveRequestResponseSchema,
+  hostDaemonInteractiveWithdrawResponseSchema,
   hostDaemonSessionOpenResponseSchema,
   hostDaemonSkillTreeManifestSchema,
   hostDaemonToolCallResponseSchema,
   type HostDaemonInteractiveInterruptResponse,
+  type HostDaemonInteractiveRequestKey,
   type HostDaemonInteractiveRequestResponse,
+  type HostDaemonInteractiveWithdrawRequest,
+  type HostDaemonInteractiveWithdrawResponse,
   type HostDaemonActiveThread,
   type HostDaemonOpenThreadWork,
   type HostDaemonEventBatchRequest,
@@ -29,8 +33,13 @@ import {
   type HostDaemonSkillTreeManifest,
 } from "@bb/host-daemon-contract";
 import { HOST_ARTIFACT_MAX_BYTES } from "@bb/host-daemon-contract/protocol";
-import type { PendingInteractionCreate, ToolCallRequest } from "@bb/domain";
+import type {
+  HostMachineFacts,
+  PendingInteractionCreate,
+  ToolCallRequest,
+} from "@bb/domain";
 import type { HostDaemonLogger } from "./logger.js";
+import type { ServerRouteTarget } from "./server-routes.js";
 import type { EventPostResult } from "./event-sink.js";
 import { runtimeErrorLogFields } from "./error-utils.js";
 import { resolveHostPlatform } from "./host-platform.js";
@@ -178,10 +187,12 @@ export type FetchFn = (
 ) => ReturnType<typeof fetch>;
 
 interface CreateServerClientOptions {
-  serverUrl: string;
+  target: () => ServerRouteTarget;
+  guardedDownloadTarget: () => ServerRouteTarget | null;
+  hasMachineCredential: () => boolean;
+  machineFacts: () => Promise<HostMachineFacts | null>;
   hostKey: string;
   logger: HostDaemonLogger;
-  serverHeaders?: Record<string, string>;
   getSessionId: () => string;
   beforeInteractiveRequestRegistrationAttempt?: () => Promise<void>;
   fetchFn?: FetchFn;
@@ -193,6 +204,7 @@ interface OpenSessionArgs {
   dataDir: string;
   instanceId: string;
   localApiPort: number | null;
+  turnCommandThreadIds: string[];
   activeThreads: HostDaemonActiveThread[] | Promise<HostDaemonActiveThread[]>;
   openThreadWork: HostDaemonOpenThreadWork[];
   undeliveredEventThreadIds: string[];
@@ -231,6 +243,10 @@ export interface ServerClient {
     reason: string;
     threadIds: readonly string[];
   }): Promise<HostDaemonInteractiveInterruptResponse>;
+  withdrawInteractiveRequest(args: {
+    reason: string;
+    request: HostDaemonInteractiveRequestKey;
+  }): Promise<HostDaemonInteractiveWithdrawResponse>;
 }
 
 const INTERACTIVE_REQUEST_REGISTRATION_RETRIES = 5;
@@ -283,10 +299,10 @@ function validateProjectAttachmentContentLength(
   }
 }
 
-async function* emptyBody(): AsyncGenerator<Uint8Array> {}
-
-function responseContent(response: Response): AsyncIterable<Uint8Array> {
-  return response.body ?? emptyBody();
+export async function* responseContent(
+  response: Response,
+): AsyncGenerator<Uint8Array> {
+  if (response.body) yield* response.body;
 }
 
 function assertHostArtifactContentLength(
@@ -324,19 +340,20 @@ export function createServerClient(
     return sessionId;
   }
 
-  function headers(): HeadersInit {
+  function headers(target: ServerRouteTarget): HeadersInit {
     return {
       authorization: `Bearer ${options.hostKey}`,
       "content-type": "application/json",
-      ...options.serverHeaders,
+      ...target.headers,
     };
   }
 
   function buildInternalUrl(
+    target: ServerRouteTarget,
     pathname: string,
     query?: Record<string, string | undefined>,
   ): string {
-    const url = new URL(`/internal${pathname}`, options.serverUrl);
+    const url = new URL(`/internal${pathname}`, target.url);
     if (query) {
       for (const [key, value] of Object.entries(query)) {
         if (value !== undefined) {
@@ -345,6 +362,14 @@ export function createServerClient(
       }
     }
     return url.toString();
+  }
+
+  function fetchActive(pathname: string, init: RequestInit): Promise<Response> {
+    const target = options.target();
+    return fetchFn(buildInternalUrl(target, pathname), {
+      ...init,
+      headers: headers(target),
+    });
   }
 
   async function createResponseError(
@@ -368,27 +393,32 @@ export function createServerClient(
     async openSession(
       args: OpenSessionArgs,
     ): Promise<HostDaemonSessionOpenResponse> {
+      const target = options.target();
       const payload: HostDaemonSessionOpenRequest = {
         hostId: args.hostId,
         instanceId: args.instanceId,
         hostName: args.hostName,
-        hasMachineCredential: Boolean(
-          options.serverHeaders?.["x-bb-connect-machine"]?.trim(),
-        ),
+        hasMachineCredential: options.hasMachineCredential(),
         platform: resolveHostPlatform(),
+        machine: await options.machineFacts(),
         dataDir: args.dataDir,
         localApiPort: args.localApiPort,
         protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
+        turnCommandThreadIds: args.turnCommandThreadIds,
         activeThreads: await args.activeThreads,
         openThreadWork: args.openThreadWork,
         undeliveredEventThreadIds: args.undeliveredEventThreadIds,
         loadedEnvironments: await args.loadedEnvironments,
+        route: target.route,
       };
-      const response = await fetchFn(buildInternalUrl("/session/open"), {
-        method: "POST",
-        headers: headers(),
-        body: JSON.stringify(payload),
-      });
+      const response = await fetchFn(
+        buildInternalUrl(target, "/session/open"),
+        {
+          method: "POST",
+          headers: headers(target),
+          body: JSON.stringify(payload),
+        },
+      );
 
       if (response.status !== 201) {
         throw await createResponseError("open session", response);
@@ -400,9 +430,10 @@ export function createServerClient(
     async fetchProjectAttachment(
       args: FetchProjectAttachmentArgs,
     ): Promise<FetchedProjectAttachment> {
-      if (!usesSecureInternalFetchTransport(options.serverUrl)) {
+      const target = options.guardedDownloadTarget();
+      if (target === null) {
         throw new AbortError(
-          `Refusing to fetch project attachment over insecure server URL: ${options.serverUrl}`,
+          `Refusing to fetch project attachment over insecure server URL: ${options.target().url}`,
         );
       }
 
@@ -413,10 +444,10 @@ export function createServerClient(
         path: args.path,
       };
       const response = await fetchFn(
-        buildInternalUrl("/session/project-attachment-content", query),
+        buildInternalUrl(target, "/session/project-attachment-content", query),
         {
           method: "GET",
-          headers: headers(),
+          headers: headers(target),
         },
       );
 
@@ -436,15 +467,22 @@ export function createServerClient(
         }
       }
 
-      return { content: responseContent(response) };
+      const encoding = response.headers.get("content-encoding")?.toLowerCase();
+      return {
+        content: responseContent(response),
+        sizeBytes:
+          encoding === undefined || encoding === "identity"
+            ? contentLength
+            : null,
+      };
     },
 
     async fetchSkillTreeManifest(
       treeHash: string,
     ): Promise<HostDaemonSkillTreeManifest> {
-      const response = await fetchFn(
-        buildInternalUrl(`/skills/tree/${encodeURIComponent(treeHash)}`),
-        { method: "GET", headers: headers() },
+      const response = await fetchActive(
+        `/skills/tree/${encodeURIComponent(treeHash)}`,
+        { method: "GET" },
       );
       if (!response.ok) {
         throw await createResponseError("fetch skill tree manifest", response);
@@ -457,11 +495,9 @@ export function createServerClient(
       paths: readonly string[],
     ): Promise<AsyncIterable<Uint8Array>> {
       const payload: HostDaemonSkillTreeContentRequest = { paths: [...paths] };
-      const response = await fetchFn(
-        buildInternalUrl(
-          `/skills/tree/${encodeURIComponent(treeHash)}/content`,
-        ),
-        { method: "POST", headers: headers(), body: JSON.stringify(payload) },
+      const response = await fetchActive(
+        `/skills/tree/${encodeURIComponent(treeHash)}/content`,
+        { method: "POST", body: JSON.stringify(payload) },
       );
       if (!response.ok) {
         throw await createResponseError("fetch skill tree content", response);
@@ -475,11 +511,9 @@ export function createServerClient(
           `Host artifact exceeds the ${HOST_ARTIFACT_MAX_BYTES} byte limit`,
         );
       }
-      const response = await fetchFn(
-        buildInternalUrl(
-          `/plugins/${encodeURIComponent(args.pluginId)}/host/${encodeURIComponent(args.digest)}`,
-        ),
-        { method: "GET", headers: headers() },
+      const response = await fetchActive(
+        `/plugins/${encodeURIComponent(args.pluginId)}/host/${encodeURIComponent(args.digest)}`,
+        { method: "GET" },
       );
       if (!response.ok) {
         throw await createResponseError("fetch plugin host artifact", response);
@@ -500,9 +534,8 @@ export function createServerClient(
         sessionId: requireSessionId(),
         eventGroups: groupHostDaemonEvents(events),
       };
-      const response = await fetchFn(buildInternalUrl("/session/events"), {
+      const response = await fetchActive("/session/events", {
         method: "POST",
-        headers: headers(),
         body: JSON.stringify(payload),
       });
 
@@ -533,10 +566,9 @@ export function createServerClient(
           : {}),
         sessionId: requireSessionId(),
       };
-      const response = await fetchFn(buildInternalUrl("/session/tool-call"), {
+      const response = await fetchActive("/session/tool-call", {
         signal,
         method: "POST",
-        headers: headers(),
         body: JSON.stringify(payload),
       });
 
@@ -557,14 +589,10 @@ export function createServerClient(
             sessionId: requireSessionId(),
             interaction: request,
           };
-          const response = await fetchFn(
-            buildInternalUrl("/session/interactive-request"),
-            {
-              method: "POST",
-              headers: headers(),
-              body: JSON.stringify(payload),
-            },
-          );
+          const response = await fetchActive("/session/interactive-request", {
+            method: "POST",
+            body: JSON.stringify(payload),
+          });
 
           if (!response.ok) {
             throw toRetryControlError(
@@ -589,7 +617,7 @@ export function createServerClient(
               {
                 attempt: context.attemptNumber,
                 retriesLeft: context.retriesLeft,
-                ...runtimeErrorLogFields(context),
+                ...runtimeErrorLogFields(context.error),
               },
               "interactive request registration failed, retrying",
             );
@@ -607,11 +635,10 @@ export function createServerClient(
         threadIds: [...args.threadIds],
         reason: args.reason,
       };
-      const response = await fetchFn(
-        buildInternalUrl("/session/interactive-request/interrupt"),
+      const response = await fetchActive(
+        "/session/interactive-request/interrupt",
         {
           method: "POST",
-          headers: headers(),
           body: JSON.stringify(payload),
         },
       );
@@ -624,6 +651,34 @@ export function createServerClient(
       }
 
       return hostDaemonInteractiveInterruptResponseSchema.parse(
+        await response.json(),
+      );
+    },
+
+    async withdrawInteractiveRequest(
+      args,
+    ): Promise<HostDaemonInteractiveWithdrawResponse> {
+      const payload: HostDaemonInteractiveWithdrawRequest = {
+        sessionId: requireSessionId(),
+        request: args.request,
+        reason: args.reason,
+      };
+      const response = await fetchActive(
+        "/session/interactive-request/withdraw",
+        {
+          method: "POST",
+          body: JSON.stringify(payload),
+        },
+      );
+
+      if (!response.ok) {
+        throw await createResponseError(
+          "withdraw interactive request",
+          response,
+        );
+      }
+
+      return hostDaemonInteractiveWithdrawResponseSchema.parse(
         await response.json(),
       );
     },

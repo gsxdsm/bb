@@ -1,12 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { setExperiments } from "@bb/db";
 import type { SystemAppUpdateStatus } from "@bb/server-contract";
 import type { AppUpdateServiceStatus } from "../../src/services/system/app-update.js";
 import { readJson } from "../helpers/json.js";
-import { withTestHarness } from "../helpers/test-app.js";
+import { withTestHarness, type TestAppHarness } from "../helpers/test-app.js";
 
 const API = "/api/v1/system/app-update";
-const MACHINE_HEADERS = { "x-bb-gate-auth": "machine" };
+function machineHeaders(harness: TestAppHarness): Record<string, string> {
+  return {
+    "x-bb-gate-auth": "machine",
+    "x-bb-tunnel-marker": harness.deps.access.tunnelMarker,
+  };
+}
 
 describe("/api/v1/system/app-update", () => {
   it("reports in-app updates as unavailable when bb runs without the launcher shim", () =>
@@ -49,21 +53,7 @@ describe("/api/v1/system/app-update", () => {
       expect(response.status).toBe(400);
     }));
 
-  it("refuses to schedule or cancel while the updateWhenIdle experiment is off", () =>
-    withTestHarness({ isDevelopment: false }, async (harness) => {
-      for (const path of ["schedule", "schedule/cancel"]) {
-        const response = await harness.app.request(`${API}/${path}`, {
-          method: "POST",
-        });
-
-        expect(response.status).toBe(403);
-        expect(await readJson(response)).toMatchObject({
-          code: "update_when_idle_experiment_disabled",
-        });
-      }
-    }));
-
-  it("saves the automatic update setting only while the updateWhenIdle experiment is on", () =>
+  it("saves the automatic update setting", () =>
     withTestHarness({ isDevelopment: false }, async (harness) => {
       const setAuto = (enabled: boolean) =>
         harness.app.request(`${API}/auto`, {
@@ -72,13 +62,6 @@ describe("/api/v1/system/app-update", () => {
           method: "POST",
         });
 
-      const refused = await setAuto(true);
-      expect(refused.status).toBe(403);
-      expect(await readJson(refused)).toMatchObject({
-        code: "update_when_idle_experiment_disabled",
-      });
-
-      setExperiments(harness.db, { updateWhenIdle: true });
       const turnedOn = await setAuto(true);
       expect(turnedOn.status).toBe(200);
       expect(
@@ -92,7 +75,6 @@ describe("/api/v1/system/app-update", () => {
 
   it("refuses to schedule an update the launcher cannot perform", () =>
     withTestHarness({ isDevelopment: false }, async (harness) => {
-      setExperiments(harness.db, { updateWhenIdle: true });
       const response = await harness.app.request(`${API}/schedule`, {
         method: "POST",
       });
@@ -108,25 +90,34 @@ describe("/api/v1/system/app-update", () => {
       const responses = await Promise.all([
         harness.app.request(`${API}/apply`, {
           body: JSON.stringify({ confirmInterruptingThreads: true }),
-          headers: { ...MACHINE_HEADERS, "content-type": "application/json" },
+          headers: {
+            ...machineHeaders(harness),
+            "content-type": "application/json",
+          },
           method: "POST",
         }),
         harness.app.request(`${API}/acknowledge`, {
           body: JSON.stringify({ id: "result-1" }),
-          headers: { ...MACHINE_HEADERS, "content-type": "application/json" },
+          headers: {
+            ...machineHeaders(harness),
+            "content-type": "application/json",
+          },
           method: "POST",
         }),
         harness.app.request(`${API}/schedule`, {
-          headers: MACHINE_HEADERS,
+          headers: machineHeaders(harness),
           method: "POST",
         }),
         harness.app.request(`${API}/schedule/cancel`, {
-          headers: MACHINE_HEADERS,
+          headers: machineHeaders(harness),
           method: "POST",
         }),
         harness.app.request(`${API}/auto`, {
           body: JSON.stringify({ enabled: true }),
-          headers: { ...MACHINE_HEADERS, "content-type": "application/json" },
+          headers: {
+            ...machineHeaders(harness),
+            "content-type": "application/json",
+          },
           method: "POST",
         }),
       ]);
@@ -161,7 +152,7 @@ describe("/api/v1/system/app-update", () => {
       },
       async (harness) => {
         await harness.app.request(`${API}?force=true`, {
-          headers: MACHINE_HEADERS,
+          headers: machineHeaders(harness),
         });
         await harness.app.request(`${API}?force=true`);
       },

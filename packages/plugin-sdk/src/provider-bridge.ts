@@ -68,6 +68,7 @@ export {
   THREAD_DELTA_NOTIFICATION_METHOD,
   bridgeCapabilitiesSchema,
   bridgeGrammarVersionsSchema,
+  bridgeMcpServerSchema,
   bridgeSteerModeSchema,
   deltaBackgroundTaskShapeSchema,
   deltaDelegationShapeSchema,
@@ -110,6 +111,7 @@ export {
   providerUsageWindowSchema,
   skillsConfigureParamsSchema,
   threadArchiveParamsSchema,
+  threadBackgroundTaskStopParamsSchema,
   threadDiscardParamsSchema,
   threadForkParamsSchema,
   threadGoalClearParamsSchema,
@@ -123,6 +125,7 @@ export {
 } from "@bb/provider-bridge-protocol";
 export type {
   BridgeCapabilities,
+  BridgeMcpServer,
   BridgeExecutionOptions,
   BridgeGrammarVersions,
   BridgeSteerMode,
@@ -183,6 +186,7 @@ export {
   bridgeRequestEnvelopeSchema,
   buildBridgeToolCallContent as experimental_buildBridgeToolCallContent,
   buildShellEnvOverrides,
+  buildProviderCliEnv as experimental_buildProviderCliEnv,
   createBridgeIo,
   createBridgeLineHandler,
   createPendingToolCallTracker,
@@ -227,6 +231,8 @@ export {
   toOptionalRecord,
   toOptionalString,
   toolPresentation as experimental_toolPresentation,
+  unansweredInteractionErrorMessage as experimental_unansweredInteractionErrorMessage,
+  unansweredInteractionWarning as experimental_unansweredInteractionWarning,
   versionFrom as experimental_versionFrom,
   webFetchPresentation as experimental_webFetchPresentation,
   webSearchPresentation as experimental_webSearchPresentation,
@@ -251,6 +257,9 @@ export type {
   ProviderRawEventDescription,
   ProviderRuntimeEvent,
   ProviderVisibilityMetadata,
+  UnansweredInteractionAnswer,
+  UnansweredInteractionCause,
+  UnansweredInteractionWarningArgs,
 } from "@bb/provider-bridge-protocol/bridge-kit";
 
 /**
@@ -275,6 +284,36 @@ export { spawnPortableProcess as experimental_spawnPortableProcess } from "@bb/p
  */
 export { killPortableProcess as experimental_killPortableProcess } from "@bb/process-utils";
 
+/**
+ * Serializes one JSON-RPC message for a provider's stdin the way bb's runtime
+ * does, replacing any lone surrogate in a string with U+FFFD so strict JSON
+ * parsers such as Codex's accept the line. Experimental: see
+ * docs/api_to_audit.md.
+ */
+export { serializeJsonRpcLine as experimental_serializeJsonRpcLine } from "@bb/provider-bridge-protocol/bridge-kit";
+
+/**
+ * Turns an MCP server's elicitation request into a pending interaction
+ * payload, and the user's response into the MCP result: form fields with
+ * their constraints, an HTTP(S) URL to open, or a request bb cannot show,
+ * which the user can only decline or cancel. Plugin apps render the payload
+ * with the component registry's `mcp-elicitation-form`. Experimental: see
+ * docs/api_to_audit.md.
+ */
+export {
+  buildMcpElicitationResult as experimental_buildMcpElicitationResult,
+  mcpElicitationResponseSchema as experimental_mcpElicitationResponseSchema,
+  mcpElicitationSchema as experimental_mcpElicitationSchema,
+  normalizeMcpElicitation as experimental_normalizeMcpElicitation,
+} from "./internal/mcp-elicitation.js";
+export type {
+  McpElicitation,
+  McpElicitationRequest,
+  McpElicitationResponse,
+  McpElicitationResult,
+  McpFormContent,
+} from "./internal/mcp-elicitation.js";
+
 // ---------------------------------------------------------------------------
 // 4. The domain vocabulary the protocol's payloads reference
 // ---------------------------------------------------------------------------
@@ -282,6 +321,7 @@ export { killPortableProcess as experimental_killPortableProcess } from "@bb/pro
 export {
   HIGH_REASONING_EFFORT,
   LOCAL_BASH_TASK_TYPE,
+  LOCAL_SCRIPT_TASK_TYPE,
   LOCAL_WORKFLOW_TASK_TYPE,
   LOW_REASONING_EFFORT,
   MAX_REASONING_EFFORT,

@@ -5,7 +5,7 @@ import {
   pendingInteractionNetworkPermissionsSchema,
   type PendingInteractionCommandAction,
   jsonRpcEnvelopeSchema,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@get-bb/plugin/provider-bridge";
 import { z } from "zod";
 import { codexAsyncQuestionSchema } from "./extension-kinds.js";
 
@@ -396,6 +396,7 @@ export const codexHandledThreadItemSchema = z.discriminatedUnion("type", [
       id: z.string(),
       command: z.string(),
       cwd: z.string(),
+      processId: z.string().nullish(),
       status: codexToolReferenceStatusSchema,
       aggregatedOutput: z.string().nullable(),
       exitCode: z.number().nullable(),
@@ -461,6 +462,13 @@ export const codexHandledThreadItemSchema = z.discriminatedUnion("type", [
       id: z.string(),
       query: z.string(),
       action: codexWebSearchActionSchema.nullable(),
+    })
+    .passthrough(),
+  z
+    .object({
+      type: z.literal("sleep"),
+      id: z.string(),
+      durationMs: z.number().int().nonnegative(),
     })
     .passthrough(),
   z
@@ -1073,6 +1081,18 @@ export const codexHandledEventSchema = z.discriminatedUnion("method", [
     "warning",
     z
       .object({ threadId: z.string().nullable(), message: z.string() })
+      .passthrough(),
+  ),
+  createCodexEventSchema(
+    "mcpServer/startupStatus/updated",
+    z
+      .object({
+        threadId: z.string().nullable().optional(),
+        name: z.string().min(1),
+        status: z.enum(["starting", "ready", "failed", "cancelled"]),
+        error: z.string().nullable().optional(),
+        failureReason: z.string().nullable().optional(),
+      })
       .passthrough(),
   ),
 ]);

@@ -1,19 +1,28 @@
-import { useLayoutEffect, type ReactNode } from "react";
-import { act } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { useLayoutEffect, useSyncExternalStore, type ReactNode } from "react";
+import { act, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
+  BbNavigate,
+  ExperimentalFilePreviewOptions,
   ExperimentalOpenTabOptions,
   ExperimentalPanelController,
+  ExperimentalPanelSurface,
   ExperimentalPanelTabs,
+  ExperimentalTabPresentation,
   ExperimentalTabReference,
   JsonValue,
 } from "@get-bb/plugin-sdk";
+import type { TerminalSession } from "@bb/server-contract";
+import { createTerminalFixedPanelTab } from "@bb/client-core";
+import { sdk } from "@/lib/sdk";
+import { useBbNavigate } from "@/lib/plugin-navigation-hooks";
 import {
-  experimental_useAppPanel,
-  experimental_useFixedTabTarget,
-  experimental_usePanelTabs,
+  experimental_useAppPanel as useAppPanel,
+  experimental_useFixedTabTarget as useFixedTabTarget,
+  experimental_usePanelTabs as usePanelTabs,
 } from "@/lib/plugin-sdk-hooks";
 import { useFixedPanelTabsState } from "@/lib/fixed-panel-tabs";
+import { resetAllCrashedPluginSlotsForTest } from "@/components/plugin/PluginSlotMount";
 import {
   TabVisibleContext,
   useTabVisible,
@@ -37,8 +46,20 @@ interface ContractTab {
   panelTabId: string;
 }
 
+export interface PanelContractOpenTargets {
+  terminal: TerminalSession;
+  file: ExperimentalFilePreviewOptions;
+  url: string;
+}
+
+export interface PanelContractNavigation {
+  navigate: () => BbNavigate;
+  open: PanelContractOpenTargets;
+}
+
 export interface PanelContractSurface {
   panel: () => ExperimentalPanelController;
+  navigation: PanelContractNavigation | null;
   tabs: () => ExperimentalPanelTabs;
   snapshot: () => PanelContractSnapshot;
   renderedTarget: () => string | null;
@@ -48,6 +69,7 @@ export interface PanelContractSurface {
     tab: ExperimentalTabReference;
     panelTabId: (params: JsonValue | undefined) => string;
   };
+  panelSurface?: ExperimentalPanelSurface;
   fixed: { targeted: ContractTab; untargeted: ContractTab } | null;
   foreignTab: ExperimentalTabReference;
   toggleRestoresActiveTab: boolean;
@@ -73,7 +95,7 @@ export function ContractTargetedFixedTab({
 }: {
   tab: ExperimentalTabReference & { availability: "fixed" };
 }) {
-  const target = experimental_useFixedTabTarget({
+  const target = useFixedTabTarget({
     ...tab,
     experimental_target: contractTarget,
   });
@@ -94,9 +116,65 @@ export function ContractActionTab({ params }: { params: JsonValue | null }) {
   return <div data-testid="contract-action-tab">{JSON.stringify(params)}</div>;
 }
 
+export const contractAnyPanelTab = {
+  id: "anywhere",
+  context: { kind: "panel" },
+  availability: "action",
+} as const;
+
+export function ContractAnyPanelTab({
+  surface,
+}: {
+  surface: ExperimentalPanelSurface;
+}) {
+  return (
+    <output data-testid="contract-panel-surface">
+      {JSON.stringify(surface)}
+    </output>
+  );
+}
+
+export function contractAction(tab: ExperimentalTabReference) {
+  return { tab, panelTabId: contractActionPanelTabId(tab.id) };
+}
+
+interface ContractLifecycleState {
+  present: (params: JsonValue | null) => ExperimentalTabPresentation;
+  close: (params: JsonValue | null) => void | Promise<void>;
+}
+
+const idleLifecycle: ContractLifecycleState = {
+  present: () => ({}),
+  close: () => undefined,
+};
+let lifecycle = idleLifecycle;
+const lifecycleListeners = new Set<() => void>();
+
+function setContractLifecycle(next: Partial<ContractLifecycleState>) {
+  act(() => {
+    lifecycle = { ...idleLifecycle, ...next };
+    for (const listener of lifecycleListeners) listener();
+  });
+}
+
+function subscribeToLifecycle(listener: () => void) {
+  lifecycleListeners.add(listener);
+  return () => {
+    lifecycleListeners.delete(listener);
+  };
+}
+
+export const contractTabLifecycle = {
+  usePresentation: ({ params }: { params: JsonValue | null }) =>
+    useSyncExternalStore(subscribeToLifecycle, () => lifecycle).present(params),
+  onClose: ({ params }: { params: JsonValue | null }) =>
+    lifecycle.close(params),
+};
+
 export interface ContractPanelRef {
   current: ExperimentalPanelController | null;
   tabs?: ExperimentalPanelTabs;
+  navigate?: BbNavigate;
 }
 
 export function readContractPanel(ref: ContractPanelRef) {
@@ -109,9 +187,30 @@ export function readContractTabs(ref: ContractPanelRef) {
   return ref.tabs;
 }
 
+export function readContractNavigate(ref: ContractPanelRef) {
+  if (ref.navigate === undefined)
+    throw new Error("panel probe has not rendered");
+  return ref.navigate;
+}
+
+function recordProbe(
+  probe: ContractPanelRef,
+  current: ExperimentalPanelController,
+  tabs: ExperimentalPanelTabs,
+  navigate: BbNavigate,
+): void {
+  probe.current = current;
+  probe.tabs = tabs;
+  probe.navigate = navigate;
+}
+
 export function ContractPanelProbe({ probe }: { probe: ContractPanelRef }) {
-  probe.current = experimental_useAppPanel();
-  probe.tabs = experimental_usePanelTabs();
+  const current = useAppPanel();
+  const tabs = usePanelTabs();
+  const navigate = useBbNavigate();
+  useLayoutEffect(() => {
+    recordProbe(probe, current, tabs, navigate);
+  });
   return null;
 }
 
@@ -119,6 +218,14 @@ function call<T>(run: () => T): T {
   let result!: T;
   act(() => {
     result = run();
+  });
+  return result;
+}
+
+async function callAsync<T>(run: () => Promise<T>): Promise<T> {
+  let result!: T;
+  await act(async () => {
+    result = await run();
   });
   return result;
 }
@@ -143,6 +250,10 @@ function actionOptions(
 
 export interface PanelContractSupport {
   fixedTabs: boolean;
+  actionTabs: boolean;
+  actionTabLifecycle: boolean;
+  navigation: boolean;
+  panelTab?: boolean;
 }
 
 function required<T>(value: T | null): T {
@@ -156,6 +267,12 @@ export function describePanelControllerContract(
   mount: MountPanelContractSurface,
 ) {
   describe(`panel controller contract: ${surfaceName}`, () => {
+    afterEach(() => {
+      lifecycle = idleLifecycle;
+      resetAllCrashedPluginSlotsForTest();
+      vi.restoreAllMocks();
+    });
+
     it.runIf(supports.fixedTabs)(
       "opens a fixed tab and reveals the side panel",
       async () => {
@@ -257,43 +374,183 @@ export function describePanelControllerContract(
       },
     );
 
-    it("focuses the action instance with the same params and opens siblings for different params", async () => {
-      const surface = await mount();
-      const one = surface.action.panelTabId({ n: 1 });
-      const two = surface.action.panelTabId({ n: 2 });
-      expect(
-        call(() => surface.panel().openTab(actionOptions(surface, { n: 1 }))),
-      ).toBe(true);
-      expect(
-        call(() => surface.panel().openTab(actionOptions(surface, { n: 2 }))),
-      ).toBe(true);
-      expect(
-        call(() => surface.panel().openTab(actionOptions(surface, { n: 1 }))),
-      ).toBe(true);
-      const snapshot = surface.snapshot();
-      expect(snapshot).toMatchObject({ isOpen: true, activeTabId: one });
-      expect(snapshot.tabIds.filter((id) => id === one)).toHaveLength(1);
-      expect(snapshot.tabIds.filter((id) => id === two)).toHaveLength(1);
-    });
+    it.runIf(supports.actionTabs)(
+      "focuses the action instance with the same params and opens siblings for different params",
+      async () => {
+        const surface = await mount();
+        const one = surface.action.panelTabId({ n: 1 });
+        const two = surface.action.panelTabId({ n: 2 });
+        expect(
+          call(() => surface.panel().openTab(actionOptions(surface, { n: 1 }))),
+        ).toBe(true);
+        expect(
+          call(() => surface.panel().openTab(actionOptions(surface, { n: 2 }))),
+        ).toBe(true);
+        expect(
+          call(() => surface.panel().openTab(actionOptions(surface, { n: 1 }))),
+        ).toBe(true);
+        const snapshot = surface.snapshot();
+        expect(snapshot).toMatchObject({ isOpen: true, activeTabId: one });
+        expect(snapshot.tabIds.filter((id) => id === one)).toHaveLength(1);
+        expect(snapshot.tabIds.filter((id) => id === two)).toHaveLength(1);
+      },
+    );
 
-    it("toggles an action tab closed only when the instance with the same params is selected", async () => {
-      const surface = await mount();
-      call(() => surface.panel().openTab(actionOptions(surface, { n: 1 })));
-      call(() => surface.panel().openTab(actionOptions(surface, { n: 2 })));
-      expect(
-        call(() => surface.panel().toggleTab(actionOptions(surface, { n: 1 }))),
-      ).toBe(true);
-      expect(surface.snapshot()).toMatchObject({
-        isOpen: true,
-        activeTabId: surface.action.panelTabId({ n: 1 }),
-      });
-      expect(
-        call(() => surface.panel().toggleTab(actionOptions(surface, { n: 1 }))),
-      ).toBe(true);
-      expect(surface.snapshot().isOpen).toBe(false);
-    });
+    it.runIf(supports.actionTabs)(
+      "toggles an action tab closed only when the instance with the same params is selected",
+      async () => {
+        const surface = await mount();
+        call(() => surface.panel().openTab(actionOptions(surface, { n: 1 })));
+        call(() => surface.panel().openTab(actionOptions(surface, { n: 2 })));
+        expect(
+          call(() =>
+            surface.panel().toggleTab(actionOptions(surface, { n: 1 })),
+          ),
+        ).toBe(true);
+        expect(surface.snapshot()).toMatchObject({
+          isOpen: true,
+          activeTabId: surface.action.panelTabId({ n: 1 }),
+        });
+        expect(
+          call(() =>
+            surface.panel().toggleTab(actionOptions(surface, { n: 1 })),
+          ),
+        ).toBe(true);
+        expect(surface.snapshot().isOpen).toBe(false);
+      },
+    );
 
-    it("closes the side panel", async () => {
+    it.runIf(supports.actionTabs)(
+      "gives the action instance with the same key its new params and title",
+      async () => {
+        const surface = await mount();
+        const open = (key: string, n: number, title: string) =>
+          call(() =>
+            surface.panel().openTab({
+              tab: { ...surface.action.tab, availability: "action" },
+              key,
+              params: { n },
+              title,
+            }),
+          );
+        const pluginTabs = () =>
+          surface
+            .tabs()
+            .tabs.flatMap(({ detail, title }) =>
+              detail.kind === "plugin" && detail.params !== null
+                ? [[title, detail.params]]
+                : [],
+            );
+        expect(open("a", 1, "One")).toBe(true);
+        expect(open("b", 1, "Same params")).toBe(true);
+        expect(open("a", 2, "Two")).toBe(true);
+        expect(pluginTabs()).toEqual([
+          ["Two", { n: 2 }],
+          ["Same params", { n: 1 }],
+        ]);
+        expect(surface.tabs().selectedKey).toBe(
+          surface.tabs().tabs.find(({ title }) => title === "Two")?.key,
+        );
+        const before = surface.snapshot();
+        expect(open("", 3, "Empty key")).toBe(false);
+        expect(surface.snapshot()).toEqual(before);
+        expect(
+          call(() =>
+            surface.panel().toggleTab({
+              tab: { ...surface.action.tab, availability: "action" },
+              key: "a",
+              params: { n: 9 },
+            }),
+          ),
+        ).toBe(true);
+        expect(surface.snapshot().isOpen).toBe(false);
+      },
+    );
+
+    it.runIf(supports.actionTabLifecycle)(
+      "shows an open instance's live title and status while another tab is selected",
+      async () => {
+        const surface = await mount();
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        vi.spyOn(console, "error").mockImplementation(() => {});
+        call(() => surface.panel().openTab(actionOptions(surface, { n: 1 })));
+        call(() => surface.panel().openTab(actionOptions(surface, { n: 2 })));
+        const first = surface.action.panelTabId({ n: 1 });
+        const firstTab = () =>
+          surface.tabs().tabs.find((tab) => tab.key === first);
+        const openedTitle = firstTab()?.title;
+        const showForFirst =
+          (presentation: ExperimentalTabPresentation) =>
+          (params: JsonValue | null) =>
+            JSON.stringify(params) === '{"n":1}' ? presentation : {};
+        setContractLifecycle({ present: showForFirst({ title: "Building" }) });
+        expect(firstTab()).toMatchObject({ title: "Building", status: null });
+        setContractLifecycle({
+          present: showForFirst({ title: "Built", status: "done" }),
+        });
+        expect(firstTab()).toMatchObject({ title: "Built", status: "done" });
+        expect(
+          surface
+            .tabs()
+            .tabs.find((tab) => tab.key === surface.action.panelTabId({ n: 2 }))
+            ?.title,
+        ).toBe(openedTitle);
+        setContractLifecycle({
+          present: () => {
+            throw new Error("broken title");
+          },
+        });
+        expect(firstTab()).toMatchObject({ title: openedTitle, status: null });
+        expect(warn).toHaveBeenCalled();
+      },
+    );
+
+    it.runIf(supports.actionTabLifecycle)(
+      "runs onClose with the closed instance's params and puts the tab back when it fails",
+      async () => {
+        const surface = await mount();
+        const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+        call(() => surface.panel().openTab(actionOptions(surface, { n: 1 })));
+        call(() => surface.panel().openTab(actionOptions(surface, { n: 2 })));
+        const first = surface.action.panelTabId({ n: 1 });
+        const second = surface.action.panelTabId({ n: 2 });
+        const before = surface.snapshot();
+        let fail = (_error: Error): void => undefined;
+        const close = vi.fn(
+          (_params: JsonValue | null) =>
+            new Promise<void>((_resolve, reject) => {
+              fail = reject;
+            }),
+        );
+        setContractLifecycle({ close });
+        call(() => surface.panel().closeTab(first));
+        expect(close.mock.calls).toEqual([[{ n: 1 }]]);
+        expect(surface.snapshot().tabIds).not.toContain(first);
+        await callAsync(async () => fail(new Error("still running")));
+        expect(surface.snapshot()).toEqual(before);
+        expect(warn).toHaveBeenCalledWith(
+          expect.stringContaining("still running"),
+        );
+
+        setContractLifecycle({ close: () => undefined });
+        await callAsync(async () => surface.panel().closeTab(second));
+        expect(surface.snapshot().tabIds).not.toContain(second);
+        expect(surface.snapshot().tabIds).toContain(first);
+      },
+    );
+
+    it.runIf(supports.panelTab ?? false)(
+      "tells the tab which side panel it is in",
+      async () => {
+        const surface = await mount();
+        call(() => surface.panel().openTab(actionOptions(surface, { n: 1 })));
+        const text = (await screen.findByTestId("contract-panel-surface"))
+          .textContent;
+        expect(JSON.parse(text ?? "null")).toEqual(surface.panelSurface);
+      },
+    );
+
+    it.runIf(supports.actionTabs)("closes the side panel", async () => {
       const surface = await mount();
       call(() => surface.panel().openTab(actionOptions(surface, { n: 1 })));
       expect(surface.snapshot().isOpen).toBe(true);
@@ -303,7 +560,8 @@ export function describePanelControllerContract(
 
     it("declines unknown tabs, wrong contexts and wrong availability without changing state", async () => {
       const surface = await mount();
-      call(() => surface.panel().openTab(actionOptions(surface, { n: 1 })));
+      if (supports.actionTabs)
+        call(() => surface.panel().openTab(actionOptions(surface, { n: 1 })));
       const before = surface.snapshot();
       const declined: ExperimentalOpenTabOptions[] = [
         {
@@ -329,44 +587,50 @@ export function describePanelControllerContract(
       expect(surface.snapshot()).toEqual(before);
     });
 
-    it("lists open tabs and selects or closes them by key, as the tab strip does", async () => {
-      const surface = await mount();
-      call(() => surface.panel().openTab(actionOptions(surface, { n: 1 })));
-      call(() => surface.panel().openTab(actionOptions(surface, { n: 2 })));
-      const first = surface.action.panelTabId({ n: 1 });
-      const second = surface.action.panelTabId({ n: 2 });
-      expect(surface.tabs().selectedKey).toBe(second);
-      expect(surface.panel().getTabs()).toEqual(surface.tabs());
-      expect(
-        surface.tabs().tabs.find((tab) => tab.key === first),
-      ).toMatchObject({
-        closable: true,
-        detail: {
-          kind: "plugin",
-          pluginId: CONTRACT_PLUGIN_ID,
-          tab: { ...surface.action.tab, availability: "action" },
-          params: { n: 1 },
-        },
-      });
+    it.runIf(supports.actionTabs)(
+      "lists open tabs and selects or closes them by key, as the tab strip does",
+      async () => {
+        const surface = await mount();
+        call(() => surface.panel().openTab(actionOptions(surface, { n: 1 })));
+        call(() => surface.panel().openTab(actionOptions(surface, { n: 2 })));
+        const first = surface.action.panelTabId({ n: 1 });
+        const second = surface.action.panelTabId({ n: 2 });
+        expect(surface.tabs().selectedKey).toBe(second);
+        expect(surface.panel().getTabs()).toEqual(surface.tabs());
+        expect(
+          surface.tabs().tabs.find((tab) => tab.key === first),
+        ).toMatchObject({
+          closable: true,
+          detail: {
+            kind: "plugin",
+            pluginId: CONTRACT_PLUGIN_ID,
+            tab: { ...surface.action.tab, availability: "action" },
+            params: { n: 1 },
+          },
+        });
 
-      expect(call(() => surface.panel().selectTab(first))).toBe(true);
-      expect(surface.snapshot().activeTabId).toBe(first);
-      expect(surface.tabs().selectedKey).toBe(first);
-      expect(call(() => surface.panel().closeTab(first))).toBe(true);
-      expect(surface.snapshot().tabIds).not.toContain(first);
-      expect(surface.tabs().tabs.map((tab) => tab.key)).not.toContain(first);
-      expect(call(() => surface.panel().selectTab("missing"))).toBe(false);
-      expect(call(() => surface.panel().closeTab("missing"))).toBe(false);
+        expect(call(() => surface.panel().selectTab(first))).toBe(true);
+        expect(surface.snapshot().activeTabId).toBe(first);
+        expect(surface.tabs().selectedKey).toBe(first);
+        expect(call(() => surface.panel().closeTab(first))).toBe(true);
+        expect(surface.snapshot().tabIds).not.toContain(first);
+        expect(surface.tabs().tabs.map((tab) => tab.key)).not.toContain(first);
+        expect(call(() => surface.panel().selectTab("missing"))).toBe(false);
+        expect(call(() => surface.panel().closeTab("missing"))).toBe(false);
 
-      call(() => surface.panel().close());
-      expect(surface.snapshot().isOpen).toBe(false);
-      expect(call(() => surface.panel().selectTab(second))).toBe(true);
-      expect(surface.snapshot()).toMatchObject({
-        isOpen: true,
-        activeTabId: second,
-      });
-      expect(surface.tabs()).toMatchObject({ open: true, selectedKey: second });
-    });
+        call(() => surface.panel().close());
+        expect(surface.snapshot().isOpen).toBe(false);
+        expect(call(() => surface.panel().selectTab(second))).toBe(true);
+        expect(surface.snapshot()).toMatchObject({
+          isOpen: true,
+          activeTabId: second,
+        });
+        expect(surface.tabs()).toMatchObject({
+          open: true,
+          selectedKey: second,
+        });
+      },
+    );
 
     it.runIf(supports.fixedTabs)(
       "lists fixed tabs as selectable but not closable",
@@ -402,17 +666,79 @@ export function describePanelControllerContract(
       },
     );
 
-    it("routes the panel.toggle command through the controller", async () => {
-      const surface = await mount();
-      call(() => surface.panel().openTab(actionOptions(surface, { n: 1 })));
-      const active = surface.snapshot().activeTabId;
-      expect(call(() => surface.command("panel.toggle"))).toBe(true);
-      expect(surface.snapshot().isOpen).toBe(false);
-      expect(call(() => surface.command("panel.toggle"))).toBe(true);
-      expect(surface.snapshot().isOpen).toBe(true);
-      if (surface.toggleRestoresActiveTab)
-        expect(surface.snapshot().activeTabId).toBe(active);
-    });
+    it.runIf(supports.navigation)(
+      "opens a terminal, selects its tab and reveals the closed side panel",
+      async () => {
+        const surface = await mount();
+        const { navigate, open } = required(surface.navigation);
+        const session = open.terminal;
+        vi.spyOn(sdk.terminals, "get").mockResolvedValue(session);
+        call(() => surface.panel().close());
+        expect(surface.snapshot().isOpen).toBe(false);
+        expect(
+          await callAsync(() =>
+            navigate().experimental_openTerminal({ terminalId: session.id }),
+          ),
+        ).toBe(true);
+        expect(surface.snapshot()).toMatchObject({
+          isOpen: true,
+          activeTabId: createTerminalFixedPanelTab({ terminalId: session.id })
+            .id,
+        });
+      },
+    );
+
+    it.runIf(supports.navigation)(
+      "opens a file preview, selects its tab and reveals the closed side panel, reusing the tab for the same file",
+      async () => {
+        const surface = await mount();
+        const { navigate, open } = required(surface.navigation);
+        call(() => surface.panel().close());
+        const before = surface.snapshot();
+        expect(
+          call(() => navigate().experimental_openFilePreview(open.file)),
+        ).toBe(true);
+        const opened = surface.snapshot();
+        expect(opened.isOpen).toBe(true);
+        expect(opened.activeTabId).not.toBeNull();
+        expect(before.tabIds).not.toContain(opened.activeTabId);
+        call(() => surface.panel().close());
+        expect(
+          call(() => navigate().experimental_openFilePreview(open.file)),
+        ).toBe(true);
+        expect(surface.snapshot()).toEqual(opened);
+      },
+    );
+
+    it.runIf(supports.navigation)(
+      "opens a URL in the panel browser and reveals the closed side panel when the in-app browser is available",
+      async () => {
+        const surface = await mount();
+        const { navigate, open } = required(surface.navigation);
+        call(() => surface.panel().close());
+        const before = surface.snapshot();
+        expect(call(() => navigate().openUrl(open.url))).toBe(true);
+        const opened = surface.snapshot();
+        expect(opened.isOpen).toBe(true);
+        expect(opened.activeTabId).not.toBeNull();
+        expect(before.tabIds).not.toContain(opened.activeTabId);
+      },
+    );
+
+    it.runIf(supports.actionTabs)(
+      "routes the panel.toggle command through the controller",
+      async () => {
+        const surface = await mount();
+        call(() => surface.panel().openTab(actionOptions(surface, { n: 1 })));
+        const active = surface.snapshot().activeTabId;
+        expect(call(() => surface.command("panel.toggle"))).toBe(true);
+        expect(surface.snapshot().isOpen).toBe(false);
+        expect(call(() => surface.command("panel.toggle"))).toBe(true);
+        expect(surface.snapshot().isOpen).toBe(true);
+        if (surface.toggleRestoresActiveTab)
+          expect(surface.snapshot().activeTabId).toBe(active);
+      },
+    );
   });
 }
 

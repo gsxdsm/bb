@@ -1,6 +1,5 @@
 import { useEffect } from "react";
-import { installTestPluginRuntime } from "@get-bb/plugin-sdk/testing/app";
-import { collectPluginAppRegistrations } from "@/lib/plugin-app-definition";
+import { collectFixturePlugin } from "@/test/fixtures/plugin-context";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
 import {
   removePluginSlotRegistrations,
@@ -9,10 +8,12 @@ import {
 import { PluginPendingInteractionComposer } from "@/components/plugin/PluginPendingInteractionComposer";
 import { loadPluginAppDefinition } from "../../../../.ladle/plugin-app-module";
 
-installTestPluginRuntime();
-const questionApp = await loadPluginAppDefinition(
-  import.meta.glob<unknown>(
-    "../../../../../../plugins/ask-user-question/app.tsx",
+const { appContext, pendingInteractions } = collectFixturePlugin(
+  "ask-user-question",
+  await loadPluginAppDefinition(
+    import.meta.glob<unknown>(
+      "../../../../../../plugins/ask-user-question/app.tsx",
+    ),
   ),
 );
 
@@ -22,10 +23,7 @@ export function CompactQuestion() {
   useEffect(() => {
     setPluginSlotRegistrations(
       "ask-user-question",
-      makePluginRegistrationSet({
-        pendingInteractions:
-          collectPluginAppRegistrations(questionApp).pendingInteractions,
-      }),
+      makePluginRegistrationSet({ appContext, pendingInteractions }),
     );
     return () => removePluginSlotRegistrations("ask-user-question");
   }, []);

@@ -4,7 +4,11 @@ import { appSettingsSchema, defaultAppSettings } from "@bb/domain";
 import { systemConfigResponseSchema } from "@bb/server-contract";
 import { readJson } from "../helpers/json.js";
 import { withTestHarness } from "../helpers/test-app.js";
-import { seedHostSession, seedPrimaryHost } from "../helpers/seed.js";
+import {
+  seedHostSession,
+  seedPrimaryHost,
+  seedThreadFixture,
+} from "../helpers/seed.js";
 import { createMockHubSocket } from "../helpers/mock-hub-socket.js";
 
 describe("general settings", () => {
@@ -33,7 +37,6 @@ describe("general settings", () => {
         ).toContainEqual({
           type: "provider-session-policy.replace",
           idleProviderSessionTimeoutMinutes: minutes,
-          agentCpuPriority: false,
         });
         const config = systemConfigResponseSchema.parse(
           await readJson(await harness.app.request("/api/v1/system/config")),
@@ -58,7 +61,6 @@ describe("general settings", () => {
       ).toContainEqual({
         type: "provider-session-policy.replace",
         idleProviderSessionTimeoutMinutes: 0,
-        agentCpuPriority: false,
       });
 
       for (const invalid of [-1, 17, null, "never"]) {
@@ -95,20 +97,6 @@ describe("general settings", () => {
       );
       expect(initialized.primaryHostId).toBe(local.id);
       expect(initialized.primaryHostPlatform).toBe("darwin");
-    });
-  });
-
-  it("defaults general settings in /system/config", async () => {
-    await withTestHarness(async (harness) => {
-      const response = await harness.app.request("/api/v1/system/config");
-      expect(response.status).toBe(200);
-      const body = systemConfigResponseSchema.parse(await readJson(response));
-      expect(body.generalSettings).toEqual({
-        ...defaultAppSettings,
-        machineGitCredentialsEnabled: false,
-        showUnhandledProviderEvents: false,
-      });
-      expect(body.primaryHostId).toBeNull();
     });
   });
 
@@ -287,6 +275,7 @@ it("preserves telemetry opt-out when older clients update other settings", async
 
 it.each([
   "confirmThreadArchive",
+  "confirmDesktopQuit",
   "summarizeShellCommands",
 ] as const)(
   "persists %s opt-out and preserves it for older clients",
@@ -320,3 +309,37 @@ it.each([
     });
   },
 );
+
+it("reports working agents and the saved quit preference in quit status", async () => {
+  await withTestHarness(async (harness) => {
+    const status = () => harness.app.request("/api/v1/system/quit-status");
+    expect(await readJson(await status())).toEqual({
+      confirmDesktopQuit: true,
+      runningAgentCount: 0,
+    });
+    seedThreadFixture(harness, { thread: { status: "active" } });
+    seedThreadFixture(harness, { thread: { status: "starting" } });
+    seedThreadFixture(harness, { thread: { status: "idle" } });
+    const { generalSettings } = systemConfigResponseSchema.parse(
+      await readJson(await harness.app.request("/api/v1/system/config")),
+    );
+    const before = getAppSettings(harness.db);
+    const response = await harness.app.request("/api/v1/settings/general", {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        ...appSettingsSchema.strip().parse(generalSettings),
+        confirmDesktopQuit: false,
+      }),
+    });
+    expect(response.status).toBe(200);
+    expect(getAppSettings(harness.db)).toEqual({
+      ...before,
+      confirmDesktopQuit: false,
+    });
+    expect(await readJson(await status())).toEqual({
+      confirmDesktopQuit: false,
+      runningAgentCount: 2,
+    });
+  });
+});

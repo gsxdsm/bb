@@ -17,6 +17,7 @@ import { MarkdownPreview } from "@/components/ui/markdown-preview";
 import { conversationRow, turnRow } from "@/test/fixtures/thread-timeline-rows";
 import { ThreadTimelineRows } from "./ThreadTimelineRows";
 import { TimelineImageGallery } from "./TimelineImageGallery";
+import { stubResizeObserverDeliveries } from "@/test/resize-observer-deliveries";
 
 const clients: QueryClient[] = [];
 
@@ -171,22 +172,29 @@ it("preserves identical inline and footnote occurrences when normalized streamin
       timelineRows={[conversationRow({ id: "streaming", text })]}
     />
   );
-  const { rerender } = renderTimeline(timeline("active"));
+  const { container, rerender } = renderTimeline(timeline("active"));
+  const occurrenceOffsets = () =>
+    Array.from(
+      container.querySelectorAll("img[data-markdown-image]"),
+      (image) => image.getAttribute("data-markdown-image-offset"),
+    );
+  const streamedOffsets = occurrenceOffsets();
   fireEvent.click(screen.getAllByRole("img", { name: "Same" })[1]!);
   expect(screen.getByRole("status").textContent).toBe("2 / 2");
   rerender(timeline("idle"));
+  expect(occurrenceOffsets()).toEqual(streamedOffsets);
   await waitFor(() => {
-    expect(screen.getByRole("status").textContent).toBe("1 / 2");
+    expect(screen.getByRole("status").textContent).toBe("2 / 2");
   });
+  expect(
+    screen.getByRole("button", { name: "Next image" }).hasAttribute("disabled"),
+  ).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Previous image" }));
+  expect(screen.getByRole("status").textContent).toBe("1 / 2");
   expect(
     screen
       .getByRole("button", { name: "Previous image" })
       .hasAttribute("disabled"),
-  ).toBe(true);
-  fireEvent.click(screen.getByRole("button", { name: "Next image" }));
-  expect(screen.getByRole("status").textContent).toBe("2 / 2");
-  expect(
-    screen.getByRole("button", { name: "Next image" }).hasAttribute("disabled"),
   ).toBe(true);
 });
 
@@ -352,7 +360,7 @@ it("enables navigation when a second image arrives without reopening", async () 
 });
 
 it("excludes clipped user-message images until expanded", () => {
-  vi.stubGlobal("ResizeObserver", undefined);
+  const deliverResizes = stubResizeObserverDeliveries();
   vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(500);
   vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(200);
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
@@ -383,6 +391,7 @@ it("excludes clipped user-message images until expanded", () => {
       ]}
     />,
   );
+  deliverResizes();
   fireEvent.click(screen.getByRole("img", { name: "Visible" }));
   expect(screen.queryByRole("button", { name: "Next image" })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Close image preview" }));

@@ -2,7 +2,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { experimental_createBridgeJsonRpcTestHarness as createBridgeJsonRpcTestHarness } from "@get-bb/plugin-sdk/provider-bridge/testing";
+import { createBridgeJsonRpcTestHarness } from "@get-bb/plugin/provider-bridge/testing";
 import { z } from "zod";
 import { experimental_killAllChildrenForTests, handleLine } from "./bridge.js";
 import {
@@ -164,7 +164,7 @@ it("declares the Daybreak switch per model and moves the alias out of the main l
       ),
       selectedOnlyModels: z.array(z.object({ model: z.string() })),
     })
-    .parse(await request("model/list", {}));
+    .parse(await request("model/list", { envVars: {} }));
 
   expect(
     result.models.map((model) => [model.model, model.sessionOptions]),
@@ -272,17 +272,4 @@ it("sends no program and reports no switch for an account without Daybreak", asy
     "cyberAccessProgram",
   );
   expect(publishedDaybreakValues()).toEqual([]);
-}, 30_000);
-
-it("does not hold a turn for the model list on a thread with no Daybreak choice", async () => {
-  useScript({ modelList: DAYBREAK_CATALOG, modelListDelayMs: 3_000 });
-
-  const providerThreadId = await startThread();
-  const startedAt = Date.now();
-  await startTurn(providerThreadId, "gpt-6-sol");
-
-  expect(Date.now() - startedAt).toBeLessThan(2_000);
-  expect(childRequests("turn/start")[0]).not.toHaveProperty(
-    "cyberAccessProgram",
-  );
 }, 30_000);

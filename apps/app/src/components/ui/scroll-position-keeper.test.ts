@@ -283,6 +283,7 @@ describe("ScrollPositionKeeper", () => {
       expect(timeline.layout.scrollTop).toBe(timeline.layout.maxScrollTop());
 
       timeline.resize("last", 975);
+      // oxlint-disable-next-line typescript/no-meaningless-void-operator -- reading layout here forces a synchronous reflow
       void timeline.scrollElement.scrollHeight;
       timeline.resize("last", 1200);
       timeline.layout.flushResizeObservers();
@@ -419,6 +420,35 @@ describe("ScrollPositionKeeper", () => {
 
     expect(timeline.keeper.isAttached()).toBe(true);
     expect(timeline.layout.scrollTop).toBe(timeline.layout.maxScrollTop());
+  });
+
+  it("follows a scroll without input while text in the timeline is selected, as Android Chrome does when a selection handle is dragged", () => {
+    const timeline = createTimeline(rowsOf(10), { attached: true });
+    const text = document.createTextNode("selected words");
+    timeline.element("row-8").append(text);
+
+    document.getSelection()?.setBaseAndExtent(text, 0, text, 8);
+    timeline.layout.layoutScrollTo(timeline.layout.scrollTop - 10);
+
+    expect(timeline.keeper.isAttached()).toBe(false);
+    expect(timeline.layout.scrollTop).toBe(timeline.layout.maxScrollTop() - 10);
+    document.getSelection()?.removeAllRanges();
+  });
+
+  it("keeps the end through a scroll without input while the selection is outside the timeline", () => {
+    const timeline = createTimeline(rowsOf(10), { attached: true });
+    const outside = document.createElement("p");
+    outside.textContent = "selected words";
+    document.body.append(outside);
+    const text = outside.firstChild;
+    if (text === null) throw new Error("missing text");
+
+    document.getSelection()?.setBaseAndExtent(text, 0, text, 8);
+    timeline.layout.layoutScrollTo(timeline.layout.scrollTop - 300);
+
+    expect(timeline.keeper.isAttached()).toBe(true);
+    expect(timeline.layout.scrollTop).toBe(timeline.layout.maxScrollTop());
+    document.getSelection()?.removeAllRanges();
   });
 
   it("follows a focus move after Tab as the reader's scroll", () => {
@@ -615,6 +645,58 @@ describe("ScrollPositionKeeper", () => {
     expect(timeline.keeper.isAttached()).toBe(true);
   });
 
+  it("keeps the end in view in the same task as rows are added, before any resize is observed", async () => {
+    const timeline = createTimeline(rowsOf(10), { attached: true });
+    const before = timeline.layout.scrollTop;
+
+    timeline.setRows([...rowsOf(10), { id: "streamed", height: 300 }]);
+    await Promise.resolve();
+
+    expect(timeline.layout.scrollTop).toBe(before + 300);
+    expect(timeline.layout.scrollTop).toBe(timeline.layout.maxScrollTop());
+    expect(timeline.keeper.isAttached()).toBe(true);
+  });
+
+  it("skips remeasuring for content changes that leave the content height alone", async () => {
+    const timeline = createTimeline(rowsOf(10), { attached: true });
+    const remeasure = vi.spyOn(timeline.keeper, "remeasure");
+
+    timeline.element("row-3").textContent = "edited in place";
+    await Promise.resolve();
+    expect(remeasure).not.toHaveBeenCalled();
+
+    timeline.setRows([...rowsOf(10), { id: "streamed", height: 120 }]);
+    await Promise.resolve();
+    expect(remeasure).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the end in view after every height change of a burst, before any frame runs", async () => {
+    vi.useFakeTimers({
+      toFake: ["requestAnimationFrame", "cancelAnimationFrame", "performance"],
+    });
+    const timeline = createTimeline(rowsOf(10), { attached: true });
+    const rows = rowsOf(10);
+    for (let index = 0; index < 5; index += 1) {
+      rows.push({ id: `streamed-${index}`, height: 40 });
+      timeline.setRows([...rows]);
+      await Promise.resolve();
+      expect(timeline.layout.scrollTop).toBe(timeline.layout.maxScrollTop());
+    }
+  });
+
+  it("holds a reader who scrolled up on their row in the same task as a row mounts above it", async () => {
+    const timeline = createTimeline(rowsOf(10), { attached: true });
+    timeline.userScrollTo(800);
+    timeline.scrollElement.dispatchEvent(new Event("scroll"));
+    const readingTop = timeline.topOf("row-5");
+
+    timeline.setRows([{ id: "older", height: 240 }, ...rowsOf(10)]);
+    await Promise.resolve();
+
+    expect(timeline.topOf("row-5")).toBe(readingTop);
+    expect(timeline.keeper.isAttached()).toBe(false);
+  });
+
   it("stays attached when a navigation target clamps to the end, so content that grows afterwards stays in view", () => {
     const timeline = createTimeline(rowsOf(10), { attached: true });
 
@@ -752,6 +834,25 @@ describe("ScrollPositionKeeper", () => {
     timeline.userScrollTo(440);
 
     expect(timeline.topOf("row-3")).toBe(before + 10);
+  });
+
+  it("runs a single capture and list notification per detached scroll event when layout is unchanged", () => {
+    const timeline = createTimeline(rowsOf(12));
+    timeline.userScrollTo(1_050);
+    const windows: Array<string | undefined> = [];
+    timeline.keeper.registerList({
+      itemAt: () => null,
+      onPositionChange: () => {
+        const position = timeline.keeper.getPosition();
+        windows.push(position.kind === "anchor" ? position.key : undefined);
+      },
+    });
+
+    timeline.userScrollTo(250);
+
+    expect(windows).toEqual(["row-2"]);
+    expect(timeline.layout.scrollTop).toBe(250);
+    expect(timeline.keeper.isAttached()).toBe(false);
   });
 
   it("corrects a row above the reading row that grows while the lists re-render for a scroll", () => {
@@ -907,7 +1008,9 @@ describe("ScrollPositionKeeper", () => {
     vi.advanceTimersByTime(500);
     const before = timeline.topOf("row-3");
 
-    loadingStatus.dispatchEvent(new TouchEvent("touchstart", { bubbles: true }));
+    loadingStatus.dispatchEvent(
+      new TouchEvent("touchstart", { bubbles: true }),
+    );
     loadingStatus.remove();
     timeline.setRows([...rowsOf(4, 100, "older"), ...rows]);
     timeline.keeper.reconcile();

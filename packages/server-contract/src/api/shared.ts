@@ -156,12 +156,21 @@ export type ProviderReadyEnvironmentInput = z.input<
   typeof providerReadyEnvironmentSchema
 >;
 
-export const createThreadEnvironmentArgsSchema = z.discriminatedUnion("type", [
-  reuseEnvironmentSchema,
-  hostEnvironmentSchema,
-  projectDefaultEnvironmentSchema,
-  providerEnvironmentSchema,
-]);
+export const createThreadEnvironmentArgsSchema = z.discriminatedUnion(
+  "type",
+  [
+    reuseEnvironmentSchema,
+    hostEnvironmentSchema,
+    projectDefaultEnvironmentSchema,
+    providerEnvironmentSchema,
+  ],
+  {
+    error: (issue) =>
+      issue.input === undefined
+        ? 'environment is required: pass { type: "project-default" } to let bb choose where the thread works'
+        : undefined,
+  },
+);
 export type CreateThreadEnvironmentArgs = z.infer<
   typeof createThreadEnvironmentArgsSchema
 >;
@@ -213,6 +222,26 @@ export const workspacePathEntrySchema = z.object({
   positions: z.array(z.number().int().nonnegative()),
 });
 export type WorkspacePathEntry = z.infer<typeof workspacePathEntrySchema>;
+
+export const workspacePathSearchFoldersSchema = z.enum(["main", "extra"]);
+export type WorkspacePathSearchFolders = z.infer<
+  typeof workspacePathSearchFoldersSchema
+>;
+
+export const workspaceSearchPathEntrySchema = workspacePathEntrySchema.extend({
+  folderPath: z.string().nullable(),
+});
+export type WorkspaceSearchPathEntry = z.infer<
+  typeof workspaceSearchPathEntrySchema
+>;
+
+export const workspaceSearchPathListResponseSchema = z.object({
+  paths: z.array(workspaceSearchPathEntrySchema),
+  truncated: z.boolean(),
+});
+export type WorkspaceSearchPathListResponse = z.infer<
+  typeof workspaceSearchPathListResponseSchema
+>;
 
 export const workspaceFileListResponseSchema = z.object({
   files: z.array(workspaceFileSchema),

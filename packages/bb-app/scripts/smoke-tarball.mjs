@@ -24,9 +24,11 @@ import {
   sep,
 } from "node:path";
 import { fileURLToPath } from "node:url";
+import { omitNpmScriptPolicyEnv } from "../../process-utils/src/environment.ts";
 import { createManagedProcessStop } from "./managed-process.mjs";
 
 const HTTP_WAIT_TIMEOUT_MS = 60_000;
+const LOG_TAIL_LINES = 80;
 const HTTP_WAIT_INTERVAL_MS = 250;
 const PLUGIN_LOAD_TIMEOUT_MS = 60_000;
 const PLUGIN_LOAD_INTERVAL_MS = 1_000;
@@ -36,6 +38,11 @@ const HOST_PLUGIN_WORKER_TIMEOUT_MS = 60_000;
 // bundles that pass health checks can still fail to load (0.0.31 shipped with
 // every builtin unable to resolve @get-bb/plugin-sdk at import time).
 const EXPECTED_RUNNING_BUILTIN_PLUGINS = [
+  "bb--ai-services",
+  "bb--local-network",
+  "bb--prompt-history",
+  "bb--skills-marketplace",
+  "bb--terminals",
   "automations",
   "concurrency-limit",
   // Providers whose bridge ships as a plugin artifact: if the plugin does not
@@ -132,6 +139,14 @@ function waitForProcessExit(childProcess) {
   });
 }
 
+function waitForProcessOutput(childProcess) {
+  return new Promise((resolvePromise) => {
+    childProcess.once("close", (code, signal) => {
+      resolvePromise({ code, signal });
+    });
+  });
+}
+
 function resolveLaunch(command, args) {
   if (
     process.platform === "win32" &&
@@ -174,14 +189,14 @@ async function runCommand({ args, command, cwd = tempRoot, env = {}, label }) {
     windowsVerbatimArguments: launch.windowsVerbatimArguments === true,
     cwd,
     env: {
-      ...process.env,
+      ...omitNpmScriptPolicyEnv(process.env),
       ...env,
       ...smokeProcessEnv,
     },
     stdio: ["ignore", "pipe", "pipe"],
   });
   const output = collectProcessOutput(childProcess);
-  const result = await waitForProcessExit(childProcess);
+  const result = await waitForProcessOutput(childProcess);
   if (result.code !== 0) {
     throw new Error(
       `${label} failed with ${result.code ?? result.signal}\n${formatProcessOutput(output)}`,
@@ -273,7 +288,7 @@ async function reserveFreePorts(count) {
   }
 }
 
-async function readPortCollisionDetails(processRef, logPaths) {
+async function readStartupOutput(processRef, logPaths) {
   const sections = [formatProcessOutput(processRef.output)];
   for (const logPath of logPaths) {
     try {
@@ -285,8 +300,32 @@ async function readPortCollisionDetails(processRef, logPaths) {
       if (error.code !== "ENOENT") throw error;
     }
   }
-  const details = sections.filter(Boolean).join("\n\n");
-  return PORT_COLLISION_PATTERN.test(details) ? details : null;
+  return sections.filter(Boolean).join("\n\n");
+}
+
+async function readLogTails(logPaths) {
+  const sections = [];
+  for (const directory of new Set(
+    logPaths.map((logPath) => dirname(logPath)),
+  )) {
+    let entries = [];
+    try {
+      entries = await readdir(directory);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    for (const entry of entries
+      .filter((name) => name.endsWith(".log"))
+      .sort()) {
+      const contents = await readFile(join(directory, entry), "utf8");
+      const lines = contents.trimEnd().split("\n");
+      if (lines.length === 1 && lines[0] === "") continue;
+      sections.push(
+        `${join(directory, entry)} (last ${Math.min(lines.length, LOG_TAIL_LINES)} of ${lines.length} lines):\n${lines.slice(-LOG_TAIL_LINES).join("\n")}`,
+      );
+    }
+  }
+  return sections.join("\n\n");
 }
 
 async function retryPortCollisions(label, run) {
@@ -316,21 +355,28 @@ async function waitForHttp({
 }) {
   const deadline = Date.now() + HTTP_WAIT_TIMEOUT_MS;
   while (Date.now() <= deadline) {
-    const portCollisionDetails = await readPortCollisionDetails(
+    const startupOutput = await readStartupOutput(
       processRef,
       portCollisionLogPaths,
     );
-    if (portCollisionDetails !== null) {
+    if (PORT_COLLISION_PATTERN.test(startupOutput)) {
       throw new PortCollisionError(
-        `${label} encountered a selected-port collision\n${portCollisionDetails}`,
+        `${label} encountered a selected-port collision\n${startupOutput}`,
       );
     }
     if (
       processRef.childProcess.exitCode !== null ||
       processRef.childProcess.signalCode !== null
     ) {
+      const enrollmentStatus =
+        /^Error: Failed to enroll daemon host: ([1-5]\d{2})\b/mu.exec(
+          startupOutput,
+        )?.[1];
+      const reason = enrollmentStatus
+        ? ` (enrollment HTTP ${enrollmentStatus})`
+        : "";
       throw new Error(
-        `${label} exited before ${url} became healthy\n${formatProcessOutput(processRef.output)}`,
+        `${label} exited before ${url} became healthy${reason}\n${formatProcessOutput(processRef.output)}`,
       );
     }
     try {
@@ -344,7 +390,7 @@ async function waitForHttp({
     await delay(HTTP_WAIT_INTERVAL_MS);
   }
   throw new Error(
-    `Timed out waiting for ${label} at ${url}\n${formatProcessOutput(processRef.output)}`,
+    `Timed out waiting for ${label} at ${url}\n${formatProcessOutput(processRef.output)}\n\n${await readLogTails(portCollisionLogPaths)}`,
   );
 }
 
@@ -527,8 +573,8 @@ async function packTarball() {
       command: "npm",
       label: "npm pack",
     });
-    const packed = JSON.parse(stdout);
-    if (!Array.isArray(packed) || packed.length !== 1) {
+    const packed = Object.values(JSON.parse(stdout));
+    if (packed.length !== 1) {
       throw new Error(`Unexpected npm pack output: ${stdout}`);
     }
     const [entry] = packed;
@@ -625,6 +671,23 @@ function waitForJsonRpcResponse({ childProcess, id, label, output }) {
   });
 }
 
+function isolatedHomeEnv(name) {
+  const home = join(tempRoot, "home", name);
+  const homeEnv = {
+    HOME: home,
+    USERPROFILE: home,
+    APPDATA: join(home, "AppData", "Roaming"),
+    XDG_CONFIG_HOME: join(home, ".config"),
+    CLAUDE_CONFIG_DIR: join(home, ".claude"),
+    CODEX_HOME: join(home, ".codex"),
+    PI_CODING_AGENT_DIR: join(home, ".pi", "agent"),
+  };
+  for (const directory of Object.values(homeEnv)) {
+    mkdirSync(directory, { recursive: true });
+  }
+  return homeEnv;
+}
+
 /**
  * Bridges are never spawned directly: the runtime runs the packed bootstrap
  * and hands it the bridge module plus the plugin scope. Driving it the same
@@ -633,6 +696,7 @@ function waitForJsonRpcResponse({ childProcess, id, label, output }) {
 function spawnPackedBridge({ bridgePath, packageDir, pluginId }) {
   const dataDir = join(tempRoot, "bridge-data", pluginId);
   mkdirSync(dataDir, { recursive: true });
+  const homeEnv = isolatedHomeEnv(`bridge-${pluginId}`);
   return spawn(
     process.execPath,
     [
@@ -641,7 +705,11 @@ function spawnPackedBridge({ bridgePath, packageDir, pluginId }) {
       pluginId,
       dataDir,
     ],
-    { cwd: tempRoot, stdio: ["pipe", "pipe", "pipe"] },
+    {
+      cwd: tempRoot,
+      env: { ...process.env, ...homeEnv, ...smokeProcessEnv },
+      stdio: ["pipe", "pipe", "pipe"],
+    },
   );
 }
 
@@ -681,7 +749,7 @@ async function smokeBridgeModelList({
   );
   const modelListResponse = await modelListResponsePromise;
   childProcess.stdin.end();
-  const result = await waitForProcessExit(childProcess);
+  const result = await waitForProcessOutput(childProcess);
   if (result.code !== 0) {
     throw new Error(
       `${label} failed with ${result.code ?? result.signal}\n${formatProcessOutput(output)}`,
@@ -1025,7 +1093,7 @@ async function smokeInstalledRepack(installedPackageDir) {
     cwd: installedPackageDir,
     label: "repack installed bb-app",
   });
-  const [packed] = JSON.parse(stdout);
+  const [packed] = Object.values(JSON.parse(stdout));
   if (!Array.isArray(packed?.files)) throw new Error("Invalid npm pack output");
   const chunkPrefix = "host-daemon/dist/bb-chunks/";
   const liveChunks = readdirSync(join(installedPackageDir, chunkPrefix))
@@ -1115,6 +1183,7 @@ async function smokeFullStackAttempt(binDir, sdkDir, attempt) {
         String(daemonPort),
       ]),
       env: {
+        ...isolatedHomeEnv(`full-stack-${attempt}`),
         BB_LOG_LEVEL: "info",
       },
       label: "bb-app full stack",
@@ -1173,14 +1242,26 @@ async function smokeFullStackAttempt(binDir, sdkDir, attempt) {
         "--input-type=module",
         "-e",
         [
+          'import { readFileSync } from "node:fs";',
+          'import { join } from "node:path";',
           'import { BBSdk } from "bb-app";',
-          "const bb = new BBSdk({ baseUrl: process.env.BB_SERVER_URL });",
+          'const secret = readFileSync(join(process.env.BB_DATA_DIR, "local-access-token"), "utf8").trim();',
+          "const authorization = `Bearer bbl_${secret}`;",
+          "const bb = new BBSdk({",
+          "  baseUrl: process.env.BB_SERVER_URL,",
+          "  fetch: (input, init) => {",
+          "    const headers = new Headers(init?.headers);",
+          '    headers.set("authorization", authorization);',
+          "    return fetch(input, { ...init, headers });",
+          "  },",
+          "});",
           "await bb.status.get();",
         ].join("\n"),
       ],
       command: "node",
       cwd: sdkDir,
       env: {
+        BB_DATA_DIR: dataDir,
         BB_SERVER_URL: serverUrl,
       },
       label: "bb-app SDK status",
@@ -1197,6 +1278,27 @@ async function smokeFullStack(binDir, sdkDir) {
   await retryPortCollisions("full stack", (attempt) =>
     smokeFullStackAttempt(binDir, sdkDir, attempt),
   );
+}
+
+async function mintServerMachineJoinCode(serverUrl, serverDataDir) {
+  const secret = (
+    await readFile(join(serverDataDir, "local-access-token"), "utf8")
+  ).trim();
+  const response = await fetch(`${serverUrl}/internal/hosts/enroll-key`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer bbl_${secret}`,
+      "content-type": "application/json",
+    },
+    body: "{}",
+  });
+  if (response.status !== 201) {
+    throw new Error(
+      `Could not mint a join code: ${response.status} ${await response.text()}`,
+    );
+  }
+  const { enrollKey, hostId } = await response.json();
+  return { enrollKey, hostId };
 }
 
 async function smokeDaemonJoinAttempt(binDir, attempt) {
@@ -1239,6 +1341,7 @@ async function smokeDaemonJoinAttempt(binDir, attempt) {
         String(firstDaemonReservation.port),
       ]),
       env: {
+        ...isolatedHomeEnv(`join-server-${attempt}`),
         BB_LOG_LEVEL: "warn",
         BB_SERVER_LAUNCH_ID: serverLaunchId,
       },
@@ -1253,6 +1356,10 @@ async function smokeDaemonJoinAttempt(binDir, attempt) {
       url: `${serverUrl}/health`,
     });
     for (const spec of daemonSpecs) {
+      const joinCode = await mintServerMachineJoinCode(
+        serverUrl,
+        serverDataDir,
+      );
       await closePortReservation(spec.reservation);
       const daemon = spawnManagedProcess({
         ...createInstalledBinInvocation(binDir, "bb-app", [
@@ -1264,8 +1371,13 @@ async function smokeDaemonJoinAttempt(binDir, attempt) {
           serverUrl,
           "--host-daemon-port",
           String(spec.reservation.port),
+          "--join-code",
+          joinCode.enrollKey,
+          "--host-id",
+          joinCode.hostId,
         ]),
         env: {
+          ...isolatedHomeEnv(basename(spec.dataDir)),
           BB_LOG_LEVEL: "info",
           BB_SERVER_URL: staleEnvServerUrl,
         },

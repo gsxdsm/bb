@@ -1,20 +1,20 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { createFakePluginHost, startPlugin } from "@get-bb/plugin/testing";
 import { eq } from "drizzle-orm";
 import { z } from "zod";
 import {
   claimQueuedThreadMessageGroup,
   environments,
+  queuedThreadMessages,
+  threads,
   getLatestThreadSequence,
   getThread,
-  listEvents,
   listQueuedThreadMessages,
   setThreadExecutionOverride,
 } from "@bb/db";
-import type { ThreadQueuedMessage } from "@bb/domain";
+import { threadSchema, type ThreadQueuedMessage } from "@bb/domain";
 import type { PluginHookName } from "@get-bb/plugin-sdk";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -23,7 +23,7 @@ import {
   type PluginHookRegistration,
 } from "../../src/services/plugins/plugin-hook-registry.js";
 import { setPluginThreadEventEmitter } from "../../src/services/plugins/plugin-thread-events.js";
-import { applyLoggedThreadLifecycleEvent } from "../../src/services/threads/lifecycle-outcome.js";
+import { moveThreadStatus } from "../helpers/thread-status.js";
 import { runQueuedMessageDispatch } from "../../src/services/threads/queued-message-dispatch.js";
 import { sendQueuedMessageNow } from "../../src/services/threads/queued-messages.js";
 import { acceptThreadSendRequest } from "../../src/services/threads/thread-send-request.js";
@@ -41,9 +41,25 @@ import {
   seedThreadRuntimeState,
 } from "../helpers/seed.js";
 import { textInput } from "../helpers/prompt-input.js";
+import {
+  forgetQueuedCommand,
+  reportQueuedCommandError,
+  waitForQueuedCommand,
+} from "../helpers/commands.js";
 import { withTestHarness, type TestAppHarness } from "../helpers/test-app.js";
+import { listEvents } from "@bb/db/testing";
 
 const WORKSPACE_PATH = "/tmp/turn-failed-project";
+
+const threadFailedTurnBody = z.object({
+  failedTurn: z
+    .object({
+      turnRequestId: z.string(),
+      inputAccepted: z.boolean(),
+      retryQueued: z.boolean(),
+    })
+    .nullable(),
+});
 
 type MessageDispatchRegistration = PluginHookRegistration<"message.dispatch">;
 
@@ -56,11 +72,13 @@ function installHooks(
 ): void {
   const registry: HookRegistry = {
     "message.dispatch": handlers["message.dispatch"] ?? [],
+    "thread.delete_finalize": [],
   };
   setPluginHookProvider({
     listHooks: (hook) => registry[hook],
     invokeHook: (_pluginId, _label, run) => invokePluginInline(run),
     decisionTimeoutMs: 10_000,
+    isLoadingPlugins: () => false,
   });
 }
 
@@ -251,10 +269,7 @@ function seedDoorRejection(
 }
 
 function failThread(harness: TestAppHarness, threadId: string): void {
-  applyLoggedThreadLifecycleEvent(harness.deps, {
-    event: { type: "run.failed" },
-    threadId,
-  });
+  moveThreadStatus(harness.deps, { move: "run.failed", threadId });
 }
 
 function turnRequests(harness: TestAppHarness, threadId: string) {
@@ -302,6 +317,7 @@ async function sendUserMessage(
   text: string,
 ): Promise<void> {
   const delivery = await attemptDispatch(harness.deps, {
+    senderUserId: null,
     systemNotice: null,
     thread: requireThread(harness, threadId),
     payload: {
@@ -363,10 +379,7 @@ async function drainRecoveries(
     )
   ) {
     await sweepPastResume(harness);
-    applyLoggedThreadLifecycleEvent(harness.deps, {
-      event: { type: "run.succeeded" },
-      threadId,
-    });
+    moveThreadStatus(harness.deps, { move: "run.succeeded", threadId });
     await runQueuedMessageDispatch(harness.deps, {
       kind: "thread-ready",
       threadId,
@@ -439,6 +452,22 @@ describe("the turn.failed announcement", () => {
       expect(
         buildTurnFailedEvent(harness.db, unmapped.thread.id)?.errorInfo,
       ).toBeNull();
+
+      const timedOut = seedFailableThread(harness, "host-door-timeout");
+      seedDoorRejection(harness, {
+        environmentId: timedOut.environment.id,
+        threadId: timedOut.thread.id,
+        requestId: timedOut.requestId,
+        reason: "provider_timeout",
+      });
+      failThread(harness, timedOut.thread.id);
+      expect(
+        buildTurnFailedEvent(harness.db, timedOut.thread.id)?.errorInfo,
+      ).toEqual({
+        category: "connection-failed",
+        providerCode: null,
+        httpStatusCode: null,
+      });
     });
   });
 
@@ -472,8 +501,8 @@ describe("the turn.failed announcement", () => {
       const succeeding = seedFailableThread(harness, "host-ok").thread;
       const failing = seedFailableThread(harness, "host-not-ok").thread;
 
-      applyLoggedThreadLifecycleEvent(harness.deps, {
-        event: { type: "run.succeeded" },
+      moveThreadStatus(harness.deps, {
+        move: "run.succeeded",
         threadId: succeeding.id,
       });
       expect(announced).toEqual([]);
@@ -919,6 +948,73 @@ describe("retrying a failed turn", () => {
     });
   });
 
+  it("reports the failed turn on the thread exactly while a retry would be accepted", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, requestId, thread } = seedFailableThread(
+        harness,
+        "host-failed-turn",
+      );
+      const failedTurn = async () => {
+        const response = await harness.app.request(
+          `/api/v1/threads/${thread.id}`,
+        );
+        expect(response.status).toBe(200);
+        return threadFailedTurnBody.parse(await response.json()).failedTurn;
+      };
+      const retry = () =>
+        harness.app.request(`/api/v1/threads/${thread.id}/retry`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sendAt: Date.now() + 60_000 }),
+        });
+
+      expect(await failedTurn()).toBeNull();
+
+      failThread(harness, thread.id);
+      expect(await failedTurn()).toEqual({
+        turnRequestId: requestId,
+        inputAccepted: false,
+        retryQueued: false,
+      });
+
+      expect((await retry()).status).toBe(200);
+      expect(await failedTurn()).toEqual({
+        turnRequestId: requestId,
+        inputAccepted: false,
+        retryQueued: true,
+      });
+      expect((await retry()).status).toBe(409);
+
+      harness.db
+        .delete(queuedThreadMessages)
+        .where(eq(queuedThreadMessages.threadId, thread.id))
+        .run();
+      await sendUserMessage(harness, thread.id, "Now the next thing");
+      const later = lastTurnRequest(harness, thread.id).requestId;
+      seedInputAccepted(harness, {
+        environmentId: environment.id,
+        threadId: thread.id,
+        requestId: later,
+      });
+      failThread(harness, thread.id);
+      expect(await failedTurn()).toEqual({
+        turnRequestId: later,
+        inputAccepted: true,
+        retryQueued: false,
+      });
+
+      harness.db
+        .update(threads)
+        .set({ failureKind: "provisioning" })
+        .where(eq(threads.id, thread.id))
+        .run();
+      expect(await failedTurn()).toBeNull();
+      const refused = await retry();
+      expect(refused.status).toBe(409);
+      expect(await refused.json()).toMatchObject({ code: "no_failed_turn" });
+    });
+  });
+
   it("re-sends a never-started turn once however many times it is retried", async () => {
     await withTestHarness(async (harness) => {
       const { thread } = seedFailableThread(harness, "host-repeat");
@@ -1025,6 +1121,7 @@ async function sendNewMessage(
   args: { threadId: string; text: string; sendAt?: number },
 ): Promise<void> {
   await acceptThreadSendRequest(harness.deps, {
+    senderUserId: null,
     payload: {
       input: textInput(args.text),
       mode: "auto",
@@ -1060,8 +1157,8 @@ describe("a queued retry", () => {
         "Do something else",
       ]);
 
-      applyLoggedThreadLifecycleEvent(harness.deps, {
-        event: { type: "run.succeeded" },
+      moveThreadStatus(harness.deps, {
+        move: "run.succeeded",
         threadId: thread.id,
       });
       await sendQueuedMessageNow(harness.deps, {
@@ -1108,6 +1205,63 @@ describe("a queued retry", () => {
     });
   });
 
+  it("leaves no continue waiting beside a newer accepted failure's notice", async () => {
+    await withTestHarness(async (harness) => {
+      const { environment, requestId, thread } = seedFailableThread(
+        harness,
+        "host-notice-overtaken",
+      );
+      const failedTurn = async () => {
+        const response = await harness.app.request(
+          `/api/v1/threads/${thread.id}`,
+        );
+        expect(response.status).toBe(200);
+        return threadFailedTurnBody.parse(await response.json()).failedTurn;
+      };
+      seedInputAccepted(harness, {
+        environmentId: environment.id,
+        threadId: thread.id,
+        requestId,
+      });
+      failThread(harness, thread.id);
+      await scheduleRetry(harness, { threadId: thread.id, requestId });
+      expect(await failedTurn()).toMatchObject({ retryQueued: true });
+
+      await sendNewMessage(harness, {
+        threadId: thread.id,
+        text: "Do something else",
+      });
+      const later = lastTurnRequest(harness, thread.id).requestId;
+      seedInputAccepted(harness, {
+        environmentId: environment.id,
+        threadId: thread.id,
+        requestId: later,
+      });
+      failThread(harness, thread.id);
+
+      expect(liveQueue(harness, thread.id)).toEqual([]);
+      expect(await failedTurn()).toEqual({
+        turnRequestId: later,
+        inputAccepted: true,
+        retryQueued: false,
+      });
+
+      await scheduleRetry(harness, { threadId: thread.id, requestId: later });
+      expect(await failedTurn()).toMatchObject({ retryQueued: true });
+      expect(onlyQueuedRow(harness, thread.id).payload).toMatchObject({
+        kind: "retry",
+        retryOfTurnRequestId: later,
+      });
+
+      await sweepPastResume(harness);
+      expect(requestTexts(harness, thread.id)).toEqual([
+        "Do the thing",
+        "Do something else",
+        "Please continue.",
+      ]);
+    });
+  });
+
   it("does not hold back messages once it is Not sent", async () => {
     await withTestHarness(async (harness) => {
       const { requestId, thread } = seedFailableThread(
@@ -1128,8 +1282,8 @@ describe("a queued retry", () => {
       expect(notSent?.waitingOn).toEqual({ kind: "superseded" });
       expect(queued?.payload.kind).toBe("inline");
 
-      applyLoggedThreadLifecycleEvent(harness.deps, {
-        event: { type: "run.succeeded" },
+      moveThreadStatus(harness.deps, {
+        move: "run.succeeded",
         threadId: thread.id,
       });
       await runQueuedMessageDispatch(harness.deps, {
@@ -1163,14 +1317,12 @@ describe("pooled provider retry integration", () => {
         now: () => number;
         env: NodeJS.ProcessEnv;
         fetch: typeof fetch;
-      }) => (bb: BbPluginApi) => Promise<void> =
+      }) => Parameters<typeof startPlugin>[0] =
         poolModule.createAccountPoolPlugin;
       const retryModule = await import(
         new URL("../../../../plugins/provider-retry/server.ts", import.meta.url)
           .href
       );
-      const providerRetryPlugin: (bb: BbPluginApi) => Promise<void> =
-        retryModule.default;
       const retryAvailabilityMethod = "provider-retry.v1.availability";
       const retryAvailabilitySchema = z.object({
         kind: z.literal("blocked"),
@@ -1184,6 +1336,7 @@ describe("pooled provider retry integration", () => {
         dataDir,
         sdk: {
           hosts: { list: async () => [host] },
+          plugins: { list: async () => ({ plugins: [] }) },
           system: { providerStates: async () => ({ providers: [] }) },
           threads: {
             events: {
@@ -1222,7 +1375,7 @@ describe("pooled provider retry integration", () => {
         },
       });
       try {
-        await createAccountPoolPlugin({
+        const poolEntry = createAccountPoolPlugin({
           now: () => now,
           env: {},
           fetch: async () =>
@@ -1238,7 +1391,8 @@ describe("pooled provider retry integration", () => {
                 },
               },
             ),
-        })(pool.bb);
+        });
+        await startPlugin(poolEntry, { bb: pool.bb });
         await pool.harness.behavior.callRpc("account.add", {
           provider: "claude",
           apiKey: "test-account",
@@ -1285,7 +1439,7 @@ describe("pooled provider retry integration", () => {
         const failed = buildTurnFailedEvent(harness.db, thread.id);
         if (failed === null) throw new Error("Expected a failed turn");
         expect(failed.rateLimits).toBeNull();
-        await providerRetryPlugin(retry.bb);
+        await startPlugin(retryModule.default, retry);
         expect(
           (await retry.harness.behavior.emitThreadEvent("turn.failed", failed))
             .errors,
@@ -1306,5 +1460,170 @@ describe("pooled provider retry integration", () => {
         await rm(dataDir, { recursive: true, force: true });
       }
     });
+  });
+
+  it.each([
+    {
+      name: "retries a thread.start failure coded as provider_timeout",
+      errorCode: "provider_timeout",
+      shouldRetry: true,
+    },
+    {
+      name: "declines a generic command_failed thread.start failure",
+      errorCode: "command_failed",
+      shouldRetry: false,
+    },
+  ])("$name", async ({ errorCode, shouldRetry }) => {
+    const scratchDir = await mkdtemp(
+      path.join(tmpdir(), "bb-thread-start-timeout-"),
+    );
+    try {
+      await withTestHarness(async (harness) => {
+        const { host } = seedHostSession(harness.deps, {
+          id: `host-start-${errorCode}`,
+        });
+        const { project } = seedProjectWithSource(harness.deps, {
+          path: scratchDir,
+          hostId: host.id,
+        });
+        const environment = seedEnvironment(harness.deps, {
+          projectId: project.id,
+          hostId: host.id,
+          path: scratchDir,
+        });
+        const text = "First prompt";
+        const response = await harness.app.request("/api/v1/threads", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            origin: "app",
+            projectId: project.id,
+            providerId: "pi",
+            model: "default",
+            input: [{ type: "text", text }],
+            environment: { type: "reuse", environmentId: environment.id },
+          }),
+        });
+        expect(response.status).toBe(201);
+        const { id: threadId } = threadSchema.parse(await response.json());
+        const isThreadStart = ({
+          command,
+        }: Awaited<ReturnType<typeof waitForQueuedCommand>>) =>
+          command.type === "thread.start" && command.threadId === threadId;
+        const start = await waitForQueuedCommand(harness, isThreadStart);
+        if (start.command.type !== "thread.start") {
+          throw new Error("Expected thread.start");
+        }
+        await reportQueuedCommandError(harness, start, {
+          errorCode,
+          errorMessage: "unclassified prose",
+        });
+        expect(getThread(harness.db, threadId)?.status).toBe("error");
+        expect(
+          listEvents(harness.db, { threadId })
+            .filter((event) => event.type === "client/turn/rejected")
+            .map((row) => JSON.parse(row.data)),
+        ).toContainEqual({
+          requestId: start.command.requestId,
+          reason: errorCode,
+          message: "unclassified prose",
+        });
+        const failure = buildTurnFailedEvent(harness.db, threadId);
+        if (failure === null) {
+          throw new Error("Expected a turn.failed payload");
+        }
+        expect(failure).toMatchObject({
+          requestId: start.command.requestId,
+          inputAccepted: false,
+          errorInfo: shouldRetry
+            ? {
+                category: "connection-failed",
+                providerCode: null,
+                httpStatusCode: null,
+              }
+            : null,
+        });
+
+        const retry = createFakePluginHost({
+          pluginId: "provider-retry",
+          sdk: {
+            threads: {
+              retry: async (request) => {
+                const thread = getThread(harness.db, request.threadId);
+                if (thread === null) {
+                  throw new Error("Retry must target the same thread");
+                }
+                return retryFailedTurn(harness.deps, {
+                  thread,
+                  request: {
+                    turnRequestId: request.turnRequestId ?? null,
+                    sendAt: request.sendAt ?? null,
+                    reason: request.reason ?? "Retry",
+                  },
+                });
+              },
+            },
+          },
+        });
+        try {
+          const { default: retryEntry } = (await import(
+            new URL(
+              "../../../../plugins/provider-retry/server.ts",
+              import.meta.url,
+            ).href
+          )) as { default: Parameters<typeof startPlugin>[0] };
+          await startPlugin(retryEntry, retry);
+          const result = await retry.harness.behavior.emitThreadEvent(
+            "turn.failed",
+            failure,
+          );
+          expect(result.errors).toEqual([]);
+          const diagnostic = await retry.harness.behavior.callRpc(
+            "decision.get",
+            { threadId },
+          );
+          expect(diagnostic).toMatchObject({
+            requestId: start.command.requestId,
+            availability: { kind: "not-routed" },
+            decision: shouldRetry
+              ? { kind: "retry", reason: "Provider unavailable" }
+              : { kind: "decline", reason: "not-retryable" },
+          });
+          const queued = listQueuedThreadMessages(harness.db, threadId);
+          if (!shouldRetry) {
+            expect(queued).toEqual([]);
+            return;
+          }
+          expect(queued).toHaveLength(1);
+          const [row] = queued;
+          if (row?.sendAt == null) {
+            throw new Error("Expected a scheduled retry");
+          }
+          expect(toThreadQueuedMessage(row).payload).toMatchObject({
+            kind: "retry",
+            retryOfTurnRequestId: start.command.requestId,
+            attempt: 2,
+          });
+          await runQueuedMessageDispatch(harness.deps, {
+            kind: "time-reached",
+            now: row.sendAt + 1,
+          });
+          const restarted = await waitForQueuedCommand(harness, isThreadStart);
+          try {
+            expect(restarted.command).toMatchObject({
+              type: "thread.start",
+              threadId,
+              input: [{ type: "text", text }],
+            });
+          } finally {
+            forgetQueuedCommand(restarted);
+          }
+        } finally {
+          await retry.harness.dispose();
+        }
+      });
+    } finally {
+      await rm(scratchDir, { recursive: true, force: true });
+    }
   });
 });

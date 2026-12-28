@@ -8,8 +8,11 @@ import type { TestSpecification } from "vitest/node";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
 import { forkablePluginPaths } from "./vite-forkable-plugin-paths.js";
+import { corePluginSdkApp } from "./vite-core-plugin-sdk-app.js";
 import { sharedUiEnvSeam } from "./vite-shared-ui-seam.js";
+import { testReactCompiler } from "./vite-react-compiler.js";
 import { pluginZodRuntime } from "./vite-plugin-zod-runtime.js";
+import { trackTestLazyImports } from "./vite-test-lazy-imports.js";
 
 class AppTestSequencer extends SharedWorkerSequencer {
   override async sort(
@@ -27,9 +30,12 @@ export default defineWorkspaceTestConfig({
   plugins: [
     pluginZodRuntime(),
     forkablePluginPaths(path.resolve(__dirname, "./src")),
+    corePluginSdkApp(),
     sharedUiEnvSeam(),
     react(),
+    testReactCompiler(),
     tailwindcss(),
+    trackTestLazyImports(),
   ],
   resolve: {
     alias: {
@@ -46,7 +52,12 @@ export default defineWorkspaceTestConfig({
       pkgDir: __dirname,
       aliases: { "@": path.resolve(__dirname, "./src") },
       name: "@bb/app",
-      include: ["src/**/*.test.ts", "src/**/*.test.tsx"],
+      include: [
+        "src/**/*.test.ts",
+        "src/**/*.test.tsx",
+        ".ladle/**/*.test.ts",
+        ".ladle/**/*.test.tsx",
+      ],
       exclude: [
         "dist/**",
         "node_modules/**",

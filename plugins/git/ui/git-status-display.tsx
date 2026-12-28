@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Icon } from "@bb/shared-ui/icon";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@bb/shared-ui/tooltip";
-import { experimental_PluginRpcCallError } from "@get-bb/plugin-sdk";
+import { CallError } from "@get-bb/plugin/server";
 
 export interface GitStatusDisplayStatus {
   workingTree: {
@@ -46,10 +46,9 @@ const GIT_STATUS_REFUSAL_CODES: ReadonlySet<string> = new Set([
 
 export function gitStatusErrorMessage(error: Error | null): string | null {
   if (error === null) return null;
-  return error instanceof experimental_PluginRpcCallError &&
-    GIT_STATUS_REFUSAL_CODES.has(error.code)
+  return error instanceof CallError && GIT_STATUS_REFUSAL_CODES.has(error.code)
     ? error.message
-    : "Workspace status unavailable.";
+    : "Git status unavailable.";
 }
 
 interface GetGitStatusDisplayOptions {
@@ -122,17 +121,17 @@ function getGitStatusDisplayWithoutWarning(
   if (!status) {
     if (options?.workspaceUnavailable) {
       if (options.workspaceUnavailable.code === "path_not_found") {
-        return plainDisplay("Unknown", "Workspace not found.");
+        return plainDisplay("Unknown", "Folder not found.");
       }
       return plainDisplay("Unknown", options.workspaceUnavailable.message);
     }
 
     if (options?.workspaceDeleted) {
-      return plainDisplay("Unknown", "Workspace not found.");
+      return plainDisplay("Unknown", "Folder not found.");
     }
     return plainDisplay(
       "Unknown",
-      options?.errorMessage ?? "Workspace status unavailable.",
+      options?.errorMessage ?? "Git status unavailable.",
     );
   }
 

@@ -1,4 +1,13 @@
-import type { ComponentType } from "react";
+import {
+  collectAppSlots,
+  type CollectedAppSlot,
+  type CreateAppOutlet,
+} from "./app-slots.js";
+import type { ClientBinding } from "../client.js";
+import { applyGraphApp, parseGraphAppEntry } from "./graph-app.js";
+import type { AppRealtime } from "./legacy-realtime.js";
+import type { Transport } from "../service.js";
+import type { ComponentType, ReactNode } from "react";
 import { z } from "zod";
 import type {
   ExperimentalTabRegistration,
@@ -12,6 +21,7 @@ import type {
   ExperimentalSidebarFooterDisclosureRegistration,
   ExperimentalSidebarFooterItemRegistration,
   PluginAppDefinition,
+  PluginAppBuilder,
   PluginContentScriptRegistration,
   PluginDiffRendererRegistration,
   ExperimentalComposerRegistration,
@@ -21,7 +31,11 @@ import type {
   PluginHomepageSectionRegistration,
   PluginCommandRegistration,
   ExperimentalComposerCommandRegistration,
+  PluginComposerScope,
   PluginMessageActionRegistration,
+  ExperimentalMessageActionPlacement,
+  ExperimentalThreadChatMessageAction,
+  ExperimentalMessageActionSurface,
   ExperimentalMessageMetadataRegistration,
   PluginMessageDirectiveRegistration,
   PluginNavPanelRegistration,
@@ -32,12 +46,18 @@ import type {
   PluginSettingsSectionRegistration,
   PluginSidebarFooterActionRegistration,
   PluginSourceCodeRendererRegistration,
+  ExperimentalTerminalRendererRegistration,
+  ExperimentalThreadContextCardProps,
+  ExperimentalThreadContextItemBanner,
+  ExperimentalThreadContextItemCard,
   ExperimentalThreadContextSegmentRegistration,
   ExperimentalThreadInfoRowRegistration,
   ExperimentalThreadRowMetadataRegistration,
   ExperimentalThreadInfoSectionRegistration,
   ExperimentalThreadHeaderRowRegistration,
   ExperimentalThreadHeaderTitleRegistration,
+  ExperimentalThreadRailRegistration,
+  ExperimentalThreadRailOutlineRegistration,
   ExperimentalThreadContextCardRowRegistration,
   ExperimentalThreadContextCardSectionRegistration,
   PluginThreadActionRegistration,
@@ -250,12 +270,40 @@ function checkStaleNavPanelKeys(
   }
 }
 
+function readLegacyCardSectionTitle(
+  kind: string,
+  registration: ExperimentalThreadContextCardSectionRegistration,
+  onWarning: (message: string) => void,
+): string | null {
+  const title = "title" in registration ? registration.title : undefined;
+  if (typeof title !== "string" || title === "") return null;
+  onWarning(
+    `${kind}: "title" is retired; render experimental_InfoSection from the component instead.`,
+  );
+  return title;
+}
+
+export interface CollectedThreadContextCardSectionRegistration extends ExperimentalThreadContextCardSectionRegistration {
+  legacyTitle: string | null;
+}
+
+export interface CollectedFileOpenerRegistration extends Omit<
+  PluginFileOpenerRegistration,
+  "experimental_filenames"
+> {
+  /** Lowercased `experimental_filenames`; empty when the plugin names none. */
+  filenames: readonly string[];
+}
+
 export type CollectedPluginProviderIconRegistration = Omit<
   PluginProviderIconRegistration,
   "providerKind"
 > & {
   providerKind: PluginProviderIconRegistration["providerKind"] | "all";
 };
+
+const BARE_KEY_SHORTCUT_MESSAGE =
+  'Use Command, Control, or Alt with a key, or a function key; bare keys need experimental_keyScope: "pluginPage"';
 
 function createCommandShortcutSchema() {
   return z
@@ -282,21 +330,28 @@ function createCommandShortcutSchema() {
       alt: z.boolean().default(false),
       shift: z.boolean().default(false),
     })
-    .strict()
-    .refine(
-      (shortcut) =>
-        shortcut.mod ||
-        shortcut.meta ||
-        shortcut.control ||
-        shortcut.alt ||
-        /^F(?:[1-9]|1[0-9]|2[0-4])$/u.test(shortcut.key),
-      "Use Command, Control, or Alt with a key, or a function key",
-    );
+    .strict();
+}
+
+function isBareKeyShortcut(
+  shortcut: z.infer<ReturnType<typeof createCommandShortcutSchema>>,
+): boolean {
+  return !(
+    shortcut.mod ||
+    shortcut.meta ||
+    shortcut.control ||
+    shortcut.alt ||
+    /^F(?:[1-9]|1[0-9]|2[0-4])$/u.test(shortcut.key)
+  );
 }
 
 type CollectedCommandShortcut = z.infer<
   ReturnType<typeof createCommandShortcutSchema>
 > | null;
+
+const COMPOSER_COMMAND_SCOPES: ReadonlySet<unknown> = new Set<
+  PluginComposerScope["kind"]
+>(["thread", "queued-message", "new-thread", "threads"]);
 
 export type CollectedPluginCommandRegistration =
   | (Omit<PluginCommandRegistration, "defaultShortcut"> & {
@@ -308,7 +363,265 @@ export type CollectedPluginCommandRegistration =
       defaultShortcut: CollectedCommandShortcut;
     });
 
+export type CollectedPluginMessageActionRegistration = Omit<
+  PluginMessageActionRegistration<unknown>,
+  "experimental_surfaces" | "experimental_placement"
+> & {
+  experimental_surfaces: readonly ExperimentalMessageActionSurface[];
+  experimental_placement: ExperimentalMessageActionPlacement;
+};
+
+function collectMessageActionPlacement(
+  kind: string,
+  value: unknown,
+): ExperimentalMessageActionPlacement {
+  if (value === undefined) return "inline";
+  if (value !== "inline" && value !== "menu") {
+    throw new Error(
+      `${kind}: "experimental_placement" must be "inline" or "menu" when set, got ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
+function collectMessageActionOrder(
+  kind: string,
+  value: unknown,
+): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value)) {
+    throw new Error(
+      `${kind}: "experimental_order" must be a finite number when set, got ${JSON.stringify(value)}`,
+    );
+  }
+  return value;
+}
+
+function optionalFunction<T>(kind: string, field: string, value: T): T {
+  if (value !== undefined && typeof value !== "function") {
+    throw new Error(`${kind}: "${field}" must be a function when set`);
+  }
+  return value;
+}
+
+/**
+ * Validates one `slots.messageAction` registration and fills its defaults.
+ * It is either the item form (`experimental_item` and/or
+ * `experimental_selectionItem`) or the run-only form (`run`).
+ */
+export function collectMessageActionRegistration(
+  kind: string,
+  registration: PluginMessageActionRegistration<unknown>,
+): CollectedPluginMessageActionRegistration {
+  const id = requireSlotId(kind, registration?.id);
+  const item = optionalFunction(
+    kind,
+    "experimental_item",
+    registration.experimental_item,
+  );
+  const selectionItem = optionalFunction(
+    kind,
+    "experimental_selectionItem",
+    registration.experimental_selectionItem,
+  );
+  const useData = optionalFunction(
+    kind,
+    "experimental_useData",
+    registration.experimental_useData,
+  );
+  const run = optionalFunction(kind, "run", registration.run);
+  const hasItem = item !== undefined || selectionItem !== undefined;
+  if (hasItem === (run !== undefined)) {
+    throw new Error(
+      `${kind}: needs "experimental_item" and/or "experimental_selectionItem", or "run" alone`,
+    );
+  }
+  if (useData !== undefined && !hasItem) {
+    throw new Error(
+      `${kind}: "experimental_useData" needs "experimental_item" or "experimental_selectionItem"`,
+    );
+  }
+  if (registration.experimental_placement !== undefined && item === undefined) {
+    throw new Error(
+      `${kind}: "experimental_placement" places "experimental_item"; set it only with one`,
+    );
+  }
+  const order = collectMessageActionOrder(
+    kind,
+    registration.experimental_order,
+  );
+  const group =
+    registration.experimental_group === undefined
+      ? undefined
+      : requireNonEmptyString(
+          kind,
+          "experimental_group",
+          registration.experimental_group,
+        );
+  return {
+    id,
+    title: requireNonEmptyString(kind, "title", registration.title),
+    ...(registration.icon !== undefined
+      ? { icon: requireNonEmptyString(kind, "icon", registration.icon) }
+      : {}),
+    experimental_surfaces: collectMessageActionSurfaces(
+      kind,
+      registration.experimental_surfaces,
+    ),
+    experimental_placement: collectMessageActionPlacement(
+      kind,
+      registration.experimental_placement,
+    ),
+    ...(group === undefined ? {} : { experimental_group: group }),
+    ...(order === undefined ? {} : { experimental_order: order }),
+    ...(useData === undefined ? {} : { experimental_useData: useData }),
+    ...(item === undefined ? {} : { experimental_item: item }),
+    ...(selectionItem === undefined
+      ? {}
+      : { experimental_selectionItem: selectionItem }),
+    ...(run === undefined ? {} : { run }),
+  };
+}
+
+/**
+ * Validates one `ThreadChat` `experimental_messageActions` entry: the item
+ * form without `experimental_surfaces` or `experimental_useData`.
+ */
+export function collectThreadChatMessageAction(
+  kind: string,
+  action: ExperimentalThreadChatMessageAction,
+): CollectedPluginMessageActionRegistration {
+  const fields: Record<string, unknown> = { ...action };
+  for (const field of [
+    "experimental_surfaces",
+    "experimental_useData",
+    "run",
+  ]) {
+    if (fields[field] !== undefined) {
+      throw new Error(
+        `${kind}: "${field}" is not supported on a ThreadChat message action`,
+      );
+    }
+  }
+  return collectMessageActionRegistration(kind, action);
+}
+
+const MESSAGE_ACTION_SURFACES: readonly ExperimentalMessageActionSurface[] = [
+  "thread-view",
+  "embedded-chat",
+];
+
+function isMessageActionSurface(
+  value: unknown,
+): value is ExperimentalMessageActionSurface {
+  return value === "thread-view" || value === "embedded-chat";
+}
+
+function collectMessageActionSurfaces(
+  kind: string,
+  value: unknown,
+): readonly ExperimentalMessageActionSurface[] {
+  if (value === undefined) return MESSAGE_ACTION_SURFACES;
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    !value.every(isMessageActionSurface)
+  ) {
+    throw new Error(
+      `${kind}: "experimental_surfaces" must be a non-empty array of "thread-view" or "embedded-chat", got ${JSON.stringify(value)}`,
+    );
+  }
+  return MESSAGE_ACTION_SURFACES.filter((surface) => value.includes(surface));
+}
+
+export interface CollectedThreadContextItemBanner extends ExperimentalThreadContextItemBanner {
+  title: string;
+}
+
+export type CollectedThreadContextItemCard =
+  | {
+      kind: "row";
+      component: ComponentType<ExperimentalThreadContextCardProps>;
+    }
+  | {
+      kind: "section";
+      component: ComponentType<ExperimentalThreadContextCardProps>;
+      legacyTitle: string | null;
+    };
+
+export interface CollectedThreadContextItemRegistration {
+  id: string;
+  group: string;
+  order?: number;
+  banner: CollectedThreadContextItemBanner | null;
+  card: CollectedThreadContextItemCard | null;
+}
+
+function collectThreadContextItemBanner(
+  kind: string,
+  title: string,
+  banner: ExperimentalThreadContextItemBanner | undefined,
+): CollectedThreadContextItemBanner | null {
+  if (banner === undefined) return null;
+  if (typeof banner !== "object" || banner === null) {
+    throw new Error(`${kind}: "banner" must be an object`);
+  }
+  const optionalComponent = (field: "action" | "details") => {
+    const value = banner[field];
+    if (value === undefined) return {};
+    if (typeof value !== "function") {
+      throw new Error(
+        `${kind}: "banner.${field}" must be a React component function`,
+      );
+    }
+    return { [field]: value };
+  };
+  if (typeof banner.summary !== "function") {
+    throw new Error(
+      `${kind}: "banner.summary" must be a React component function`,
+    );
+  }
+  if (
+    banner.useVisible !== undefined &&
+    typeof banner.useVisible !== "function"
+  ) {
+    throw new Error(`${kind}: "banner.useVisible" must be a function`);
+  }
+  return {
+    title,
+    summary: banner.summary,
+    ...optionalComponent("action"),
+    ...optionalComponent("details"),
+    ...(banner.useVisible !== undefined
+      ? { useVisible: banner.useVisible }
+      : {}),
+  };
+}
+
+function collectThreadContextItemCard(
+  kind: string,
+  card: ExperimentalThreadContextItemCard | undefined,
+): CollectedThreadContextItemCard | null {
+  if (card === undefined) return null;
+  if (typeof card !== "object" || card === null) {
+    throw new Error(`${kind}: "card" must be an object`);
+  }
+  if ("row" in card === "section" in card) {
+    throw new Error(
+      `${kind}: "card" must have exactly one of "row" or "section"`,
+    );
+  }
+  return "row" in card
+    ? { kind: "row", component: requireComponent(kind, card.row) }
+    : {
+        kind: "section",
+        component: requireComponent(kind, card.section),
+        legacyTitle: null,
+      };
+}
+
 export interface CollectedPluginAppRegistrations {
+  appSlots: CollectedAppSlot[];
   homepageSections: PluginHomepageSectionRegistration[];
   settingsSections: PluginSettingsSectionRegistration[];
   appOverlays: ExperimentalAppOverlayRegistration[];
@@ -324,23 +637,27 @@ export interface CollectedPluginAppRegistrations {
   threadLists: PluginThreadListRegistration[];
   experimentalSidebarNavigations: CollectedSidebarNavigationRegistration[];
   threadHeaderActions: LegacyThreadHeaderActionRegistration[];
+  threadContextItems: CollectedThreadContextItemRegistration[];
   threadContextSegments: ExperimentalThreadContextSegmentRegistration[];
   threadInfoRows: ExperimentalThreadInfoRowRegistration[];
   threadRowMetadata: ExperimentalThreadRowMetadataRegistration<unknown>[];
   threadInfoSections: ExperimentalThreadInfoSectionRegistration[];
   threadHeaderRows: ExperimentalThreadHeaderRowRegistration[];
   threadHeaderTitles: ExperimentalThreadHeaderTitleRegistration[];
+  threadRails: ExperimentalThreadRailRegistration[];
+  threadRailOutlines: ExperimentalThreadRailOutlineRegistration[];
   threadContextCardRows: ExperimentalThreadContextCardRowRegistration[];
-  threadContextCardSections: ExperimentalThreadContextCardSectionRegistration[];
+  threadContextCardSections: CollectedThreadContextCardSectionRegistration[];
   threadActions: PluginThreadActionRegistration<unknown>[];
   browserToolbarActions: ExperimentalPluginBrowserToolbarActionRegistration[];
-  fileOpeners: PluginFileOpenerRegistration[];
+  fileOpeners: CollectedFileOpenerRegistration[];
   sourceCodeRenderers: PluginSourceCodeRendererRegistration[];
+  terminalRenderers: ExperimentalTerminalRendererRegistration[];
   diffRenderers: PluginDiffRendererRegistration[];
   composers: ExperimentalComposerRegistration[];
   messageDirectives: PluginMessageDirectiveRegistration[];
   codeFenceRenderers: ExperimentalCodeFenceRendererRegistration[];
-  messageActions: PluginMessageActionRegistration[];
+  messageActions: CollectedPluginMessageActionRegistration[];
   messageMetadata: ExperimentalMessageMetadataRegistration[];
   commandPaletteActions: CollectedPluginCommandRegistration[];
   providerIcons: CollectedPluginProviderIconRegistration[];
@@ -439,13 +756,48 @@ function collectPanelAction<C, Run>(
   };
 }
 
+function directClient(client: ClientBinding): ClientBinding {
+  const products = Object.fromEntries(
+    Object.entries(client.products ?? {}).map(([key, product]) => {
+      if (!("byId" in product)) return [key, product];
+      const { byId: _, ...methods } = product;
+      return [key, methods];
+    }),
+  );
+  return {
+    products,
+    get threads() {
+      const threads = client.threads;
+      return { observe: (id: string) => threads.observe(id) };
+    },
+    bindPlugin: client.bindPlugin,
+    events: client.events,
+    service: client.service,
+    provide: client.provide,
+    observe: client.observe,
+  };
+}
+
 export function collectPluginAppRegistrations(
   definition: PluginAppDefinition,
   onWarning: (message: string) => void = (message) => console.warn(message),
+  createOutlet: CreateAppOutlet = () =>
+    Object.assign(
+      ({ children }: { children?: ReactNode }) => children ?? null,
+      { useEntries: () => [] },
+    ),
+  transport?: Transport,
+  client?: ClientBinding,
+  scope?: {
+    pluginId: string;
+    capture(context: object): void;
+    realtime?(pluginId: string): AppRealtime;
+  },
 ): CollectedPluginAppRegistrations {
   const commandShortcutSchema = createCommandShortcutSchema();
   const sidebarFooterItems: CollectedSidebarFooterItem[] = [];
   const collected: CollectedPluginAppRegistrations = {
+    appSlots: [],
     homepageSections: [],
     settingsSections: [],
     appOverlays: [],
@@ -470,18 +822,22 @@ export function collectPluginAppRegistrations(
     threadLists: [],
     experimentalSidebarNavigations: [],
     threadHeaderActions: [],
+    threadContextItems: [],
     threadContextSegments: [],
     threadInfoRows: [],
     threadRowMetadata: [],
     threadInfoSections: [],
     threadHeaderRows: [],
     threadHeaderTitles: [],
+    threadRails: [],
+    threadRailOutlines: [],
     threadContextCardRows: [],
     threadContextCardSections: [],
     threadActions: [],
     browserToolbarActions: [],
     fileOpeners: [],
     sourceCodeRenderers: [],
+    terminalRenderers: [],
     diffRenderers: [],
     composers: [],
     messageDirectives: [],
@@ -513,18 +869,22 @@ export function collectPluginAppRegistrations(
     sidebarNavigation: new Set<string>(),
     sidebarHeader: new Set<string>(),
     threadHeaderAction: new Set<string>(),
+    threadContextItem: new Set<string>(),
     threadContextSegment: new Set<string>(),
     threadInfoRow: new Set<string>(),
     threadRowMetadata: new Set<string>(),
     threadInfoSection: new Set<string>(),
     threadHeaderRow: new Set<string>(),
     threadHeaderTitle: new Set<string>(),
+    threadRail: new Set<string>(),
+    threadRailOutline: new Set<string>(),
     threadContextCardRow: new Set<string>(),
     threadContextCardSection: new Set<string>(),
     threadAction: new Set<string>(),
     browserToolbarAction: new Set<string>(),
     fileOpener: new Set<string>(),
     sourceCodeRenderer: new Set<string>(),
+    terminalRenderer: new Set<string>(),
     diffRenderer: new Set<string>(),
     composer: new Set<string>(),
     messageDirective: new Set<string>(),
@@ -539,19 +899,44 @@ export function collectPluginAppRegistrations(
     machineProviderInputs: new Set<string>(),
     contentScript: new Set<string>(),
   };
+  const requireNoThreadContextItem = (kind: string, id: string) => {
+    if (seenIds.threadContextItem.has(id)) {
+      throw new Error(`${kind}: id "${id}" is already a thread context item`);
+    }
+  };
 
   function collectTab(value: unknown, legacy = false): void {
     const registration = value as ExperimentalTabRegistration;
     const kind = "slots.experimental_tab";
     const id = requireSlotId(kind, registration?.id);
     const context = registration.context;
-    if (context?.kind !== "thread" && context?.kind !== "nav-panel") {
-      throw new Error(`${kind}: context must be thread or nav-panel`);
+    if (
+      context?.kind !== "thread" &&
+      context?.kind !== "nav-panel" &&
+      context?.kind !== "panel"
+    ) {
+      throw new Error(`${kind}: context must be thread, nav-panel or panel`);
     }
     if (context.kind === "nav-panel") requireSlotId(kind, context.panelId);
     const availability = registration.availability;
     if (availability !== "fixed" && availability !== "action") {
       throw new Error(`${kind}: availability must be fixed or action`);
+    }
+    if (context.kind === "panel" && availability !== "action") {
+      throw new Error(`${kind}: a panel tab requires action availability`);
+    }
+    if (
+      availability === "action" &&
+      (collected.tabs.some(
+        (tab) =>
+          tab.id === id &&
+          tab.availability === "action" &&
+          (tab.context.kind === "panel") !== (context.kind === "panel"),
+      ) ||
+        (context.kind === "panel" &&
+          collected.newThreadPanelActions.some((action) => action.id === id)))
+    ) {
+      throw new Error(sharedPanelTabId(kind, id));
     }
     requireUniqueId(
       kind,
@@ -569,6 +954,24 @@ export function collectPluginAppRegistrations(
       (registration.run !== undefined || registration.params !== undefined)
     ) {
       throw new Error(`${kind}: run and params require action availability`);
+    }
+    if (registration.launcher !== undefined) {
+      if (availability !== "action") {
+        throw new Error(`${kind}: launcher requires action availability`);
+      }
+      const { command, trailing } = registration.launcher;
+      if (command !== undefined) requireSlotId(kind, command);
+      if (trailing !== undefined) requireComponent(kind, trailing);
+    }
+    for (const name of ["usePresentation", "onClose"] as const) {
+      const member: unknown = registration[name];
+      if (member === undefined) continue;
+      if (availability !== "action") {
+        throw new Error(`${kind}: ${name} requires action availability`);
+      }
+      if (typeof member !== "function") {
+        throw new Error(`${kind}: ${name} must be a function`);
+      }
     }
     const target = registration.experimental_target;
     if (
@@ -614,25 +1017,40 @@ export function collectPluginAppRegistrations(
     registration:
       | PluginCommandRegistration
       | ExperimentalComposerCommandRegistration,
+    keyScope: PluginCommandRegistration["experimental_keyScope"],
   ) {
     const id = requireSlotId(kind, registration?.id);
     requireUniqueId(kind, seenIds.command, id);
     if (typeof registration.run !== "function") {
       throw new Error(`${kind}: "run" must be a function`);
     }
+    const defaultShortcut =
+      registration.defaultShortcut === undefined
+        ? null
+        : commandShortcutSchema.parse(registration.defaultShortcut);
+    if (
+      defaultShortcut !== null &&
+      keyScope !== "pluginPage" &&
+      isBareKeyShortcut(defaultShortcut)
+    ) {
+      throw new Error(`${kind}: ${BARE_KEY_SHORTCUT_MESSAGE}`);
+    }
     return {
       id,
-      defaultShortcut:
-        registration.defaultShortcut === undefined
-          ? null
-          : commandShortcutSchema.parse(registration.defaultShortcut),
+      defaultShortcut,
       title: requireNonEmptyString(kind, "title", registration.title),
     };
   }
 
   function registerCommand(registration: PluginCommandRegistration): void {
     const kind = "commands.register";
-    const command = collectCommand(kind, registration);
+    const keyScope = registration?.experimental_keyScope;
+    if (keyScope !== undefined && keyScope !== "pluginPage") {
+      throw new Error(
+        `${kind}: "experimental_keyScope" must be "pluginPage" or omitted`,
+      );
+    }
+    const command = collectCommand(kind, registration, keyScope);
     if (
       registration.isAvailable !== undefined &&
       typeof registration.isAvailable !== "function"
@@ -642,6 +1060,7 @@ export function collectPluginAppRegistrations(
     collected.commandPaletteActions.push({
       target: "app",
       ...command,
+      ...(keyScope !== undefined ? { experimental_keyScope: keyScope } : {}),
       ...(registration.isAvailable !== undefined
         ? { isAvailable: registration.isAvailable }
         : {}),
@@ -652,9 +1071,34 @@ export function collectPluginAppRegistrations(
   function registerComposerCommand(
     registration: ExperimentalComposerCommandRegistration,
   ): void {
+    const kind = "composer.experimental_registerCommand";
+    const command = collectCommand(kind, registration, undefined);
+    const scopes = registration.scopes;
+    if (scopes !== undefined) {
+      if (!Array.isArray(scopes)) {
+        throw new Error(`${kind}: "scopes" must be an array when set`);
+      }
+      for (const scope of scopes) {
+        if (!COMPOSER_COMMAND_SCOPES.has(scope)) {
+          throw new Error(
+            `${kind}: invalid scope kind ${JSON.stringify(scope)}`,
+          );
+        }
+      }
+    }
+    if (
+      registration.isAvailable !== undefined &&
+      typeof registration.isAvailable !== "function"
+    ) {
+      throw new Error(`${kind}: "isAvailable" must be a function`);
+    }
     collected.commandPaletteActions.push({
       target: "composer",
-      ...collectCommand("composer.experimental_registerCommand", registration),
+      ...command,
+      ...(scopes !== undefined ? { scopes: [...scopes] } : {}),
+      ...(registration.isAvailable !== undefined
+        ? { isAvailable: registration.isAvailable }
+        : {}),
       run: registration.run,
     });
   }
@@ -707,7 +1151,7 @@ export function collectPluginAppRegistrations(
     },
   };
 
-  definition.setup({
+  const builder: PluginAppBuilder = {
     commands: { register: registerCommand },
     slots: {
       ...legacySlotAliases,
@@ -900,13 +1344,20 @@ export function collectPluginAppRegistrations(
         collectTab(registration);
       },
       experimental_newThreadPanelAction(registration) {
-        collected.newThreadPanelActions.push(
-          collectPanelAction(
-            "slots.experimental_newThreadPanelAction",
-            seenIds.newThreadPanelAction,
-            registration,
-          ),
+        const kind = "slots.experimental_newThreadPanelAction";
+        const action = collectPanelAction(
+          kind,
+          seenIds.newThreadPanelAction,
+          registration,
         );
+        if (
+          collected.tabs.some(
+            (tab) => tab.id === action.id && tab.context.kind === "panel",
+          )
+        ) {
+          throw new Error(sharedPanelTabId(kind, action.id));
+        }
+        collected.newThreadPanelActions.push(action);
       },
       pendingInteraction(registration) {
         const kind = "slots.pendingInteraction";
@@ -976,6 +1427,7 @@ export function collectPluginAppRegistrations(
         const kind = "slots.experimental_threadContextSegment";
         const id = requireSlotId(kind, registration?.id);
         requireUniqueId(kind, seenIds.threadContextSegment, id);
+        requireNoThreadContextItem(kind, id);
         const optionalComponent = (field: "action" | "details") => {
           const value = registration[field];
           if (value === undefined) return {};
@@ -1060,6 +1512,25 @@ export function collectPluginAppRegistrations(
           component: requireComponent(kind, registration.component),
         });
       },
+      experimental_threadRail(registration) {
+        const kind = "slots.experimental_threadRail";
+        const id = requireSlotId(kind, registration?.id);
+        requireUniqueId(kind, seenIds.threadRail, id);
+        collected.threadRails.push({
+          id,
+          ...requireOptionalOrder(kind, registration.order),
+          component: requireComponent(kind, registration.component),
+        });
+      },
+      experimental_threadRailOutline(registration) {
+        const kind = "slots.experimental_threadRailOutline";
+        const id = requireSlotId(kind, registration?.id);
+        requireUniqueId(kind, seenIds.threadRailOutline, id);
+        collected.threadRailOutlines.push({
+          id,
+          component: requireComponent(kind, registration.component),
+        });
+      },
       experimental_threadHeaderTitle(registration) {
         const kind = "slots.experimental_threadHeaderTitle";
         const id = requireSlotId(kind, registration?.id);
@@ -1069,10 +1540,44 @@ export function collectPluginAppRegistrations(
           component: requireComponent(kind, registration.component),
         });
       },
+      experimental_threadContextItem(registration) {
+        const kind = "slots.experimental_threadContextItem";
+        const id = requireSlotId(kind, registration?.id);
+        if (
+          seenIds.threadContextSegment.has(id) ||
+          seenIds.threadContextCardRow.has(id) ||
+          seenIds.threadContextCardSection.has(id)
+        ) {
+          throw new Error(
+            `${kind}: id "${id}" is already a thread context segment, card row or card section`,
+          );
+        }
+        requireUniqueId(kind, seenIds.threadContextItem, id);
+        const title = requireNonEmptyString(kind, "title", registration.title);
+        const banner = collectThreadContextItemBanner(
+          kind,
+          title,
+          registration.banner,
+        );
+        const card = collectThreadContextItemCard(kind, registration.card);
+        if (banner === null && card === null) {
+          throw new Error(
+            `${kind}: give a "banner" part, a "card" part, or both`,
+          );
+        }
+        collected.threadContextItems.push({
+          id,
+          group: requireNonEmptyString(kind, "group", registration.group),
+          ...requireOptionalOrder(kind, registration.order),
+          banner,
+          card,
+        });
+      },
       experimental_threadContextCardRow(registration) {
         const kind = "slots.experimental_threadContextCardRow";
         const id = requireSlotId(kind, registration?.id);
         requireUniqueId(kind, seenIds.threadContextCardRow, id);
+        requireNoThreadContextItem(kind, id);
         collected.threadContextCardRows.push({
           id,
           group: requireNonEmptyString(kind, "group", registration.group),
@@ -1084,12 +1589,17 @@ export function collectPluginAppRegistrations(
         const kind = "slots.experimental_threadContextCardSection";
         const id = requireSlotId(kind, registration?.id);
         requireUniqueId(kind, seenIds.threadContextCardSection, id);
+        requireNoThreadContextItem(kind, id);
         collected.threadContextCardSections.push({
           id,
-          title: requireNonEmptyString(kind, "title", registration.title),
           group: requireNonEmptyString(kind, "group", registration.group),
           ...requireOptionalOrder(kind, registration.order),
           component: requireComponent(kind, registration.component),
+          legacyTitle: readLegacyCardSectionTitle(
+            kind,
+            registration,
+            onWarning,
+          ),
         });
       },
       experimental_threadAction(registration) {
@@ -1171,11 +1681,47 @@ export function collectPluginAppRegistrations(
           }
           return extension;
         });
+        const rawFilenames = registration.experimental_filenames ?? [];
+        if (!Array.isArray(rawFilenames)) {
+          throw new Error(
+            `${kind}: "experimental_filenames" must be an array of file names`,
+          );
+        }
+        const filenames = rawFilenames.map((filename) => {
+          if (
+            typeof filename !== "string" ||
+            filename === "." ||
+            filename === ".." ||
+            !/^[^/\\\0]+$/.test(filename) ||
+            filename.replaceAll("*", "") === ""
+          ) {
+            throw new Error(
+              `${kind}: experimental_filenames must be file names or "*" patterns without "/" or "\\", with at least one character besides "*", got ${JSON.stringify(filename)}`,
+            );
+          }
+          return filename.toLowerCase();
+        });
         collected.fileOpeners.push({
           id,
           title: requireNonEmptyString(kind, "title", registration.title),
           extensions,
+          filenames,
           component: requireComponent(kind, registration.component),
+        });
+      },
+      experimental_terminalRenderer(registration) {
+        const kind = "slots.experimental_terminalRenderer";
+        const { preload } = registration;
+        if (preload !== undefined && typeof preload !== "function") {
+          throw new Error(`${kind}: "preload" must be a function`);
+        }
+        collected.terminalRenderers.push({
+          ...collectTitledComponent(
+            kind,
+            seenIds.terminalRenderer,
+            registration,
+          ),
+          ...(preload === undefined ? {} : { preload }),
         });
       },
       experimental_sourceCodeRenderer(registration) {
@@ -1247,21 +1793,9 @@ export function collectPluginAppRegistrations(
       },
       messageAction(registration) {
         const kind = "slots.messageAction";
-        const id = requireSlotId(kind, registration?.id);
-        requireUniqueId(kind, seenIds.messageAction, id);
-        if (typeof registration.run !== "function") {
-          throw new Error(`${kind}: "run" must be a function`);
-        }
-        collected.messageActions.push({
-          id,
-          title: requireNonEmptyString(kind, "title", registration.title),
-          ...(registration.icon !== undefined
-            ? {
-                icon: requireNonEmptyString(kind, "icon", registration.icon),
-              }
-            : {}),
-          run: registration.run,
-        });
+        const action = collectMessageActionRegistration(kind, registration);
+        requireUniqueId(kind, seenIds.messageAction, action.id);
+        collected.messageActions.push(action);
       },
       experimental_messageMetadata(registration) {
         const kind = "slots.experimental_messageMetadata";
@@ -1309,9 +1843,22 @@ export function collectPluginAppRegistrations(
       experimental_timelineRenderer(registration) {
         const kind = "slots.experimental_timelineRenderer";
         const itemKind = requireTimelineRendererKind(kind, registration?.kind);
-        requireUniqueId(kind, seenIds.timelineRenderer, itemKind);
+        const ownsTool = optionalFunction(
+          kind,
+          "ownsTool",
+          registration.ownsTool,
+        );
+        if (ownsTool !== undefined && itemKind !== "tool") {
+          throw new Error(`${kind}: "ownsTool" is only for kind "tool"`);
+        }
+        requireUniqueId(
+          kind,
+          seenIds.timelineRenderer,
+          ownsTool === undefined ? itemKind : `${itemKind}:ownsTool`,
+        );
         collected.timelineRenderers.push({
           kind: itemKind,
+          ...(ownsTool === undefined ? {} : { ownsTool }),
           component: requireComponent(kind, registration.component),
         });
       },
@@ -1393,7 +1940,54 @@ export function collectPluginAppRegistrations(
         collected.contentScripts.push({ id, mount: registration.mount });
       },
     },
-  });
+  };
+  if (
+    "apiVersion" in definition &&
+    definition.apiVersion === "context-preview.1"
+  ) {
+    const setup: (
+      builder: PluginAppBuilder,
+      slots: ReturnType<typeof collectAppSlots>,
+      transport?: Transport,
+      client?: ClientBinding,
+      capture?: (context: object) => void,
+    ) => void = definition.setup;
+    setup(
+      builder,
+      collectAppSlots(
+        collected.appSlots,
+        createOutlet,
+        builder,
+        scope?.pluginId,
+      ),
+      transport,
+      client && "direct" in definition && definition.direct === true
+        ? directClient(client)
+        : client,
+      scope?.capture,
+    );
+  } else if ("apiVersion" in definition) {
+    const entry = parseGraphAppEntry(definition);
+    if (!scope?.realtime || !transport || !client)
+      throw new Error("This plugin needs a newer version of bb");
+    scope.capture(
+      applyGraphApp(entry, {
+        pluginId: scope.pluginId,
+        builder,
+        slots: collectAppSlots(
+          collected.appSlots,
+          createOutlet,
+          builder,
+          scope.pluginId,
+        ),
+        transport,
+        client: directClient(client),
+        realtime: (id) => scope.realtime!(id),
+      }),
+    );
+  } else {
+    definition.setup(builder);
+  }
 
   attachLegacySidebarHeaders(
     collected.experimentalSidebarNavigations,
@@ -1434,4 +2028,8 @@ function attachLegacySidebarHeaders(
       `${kind}: ignored because the plugin registers no navigation without a "headerComponent"`,
     );
   }
+}
+
+function sharedPanelTabId(kind: string, id: string): string {
+  return `${kind}: "${id}" is already the id of an action tab that shares its side panel`;
 }

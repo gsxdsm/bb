@@ -2,10 +2,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AppPanelController } from "@/lib/app-fixed-tab-navigation";
 import { UNAVAILABLE_APP_PANEL_CONTROLLER } from "@/lib/app-fixed-tab-navigation";
 import type { PluginCommandPaletteActionSlot } from "@/lib/plugin-slots";
-import {
-  resetPluginLogoStoreForTest,
-  setPluginLogoUrls,
-} from "@/lib/plugin-logos";
+import { resetPluginLogoStoreForTest } from "@/lib/plugin-logos";
+import { unavailablePluginActionContext } from "@/lib/plugin-action-context-provider";
+import { createPluginPanelController } from "@/lib/plugin-panel-controller";
 import { buildPluginPaletteActions } from "./palette-plugin-actions";
 
 type AppCommandSlot = Extract<
@@ -35,7 +34,10 @@ function build(
     slots,
     threadId: "thr_1",
     projectId: "proj_1",
-    panel,
+    actionContext: (pluginId) => ({
+      ...unavailablePluginActionContext(pluginId),
+      panel: createPluginPanelController(pluginId, () => panel),
+    }),
   });
 }
 
@@ -45,36 +47,6 @@ afterEach(() => {
 });
 
 describe("buildPluginPaletteActions", () => {
-  it("buckets plugin actions together and attributes them to the manifest name", () => {
-    setPluginLogoUrls(
-      new Map([
-        [
-          "linear",
-          {
-            displayName: "Linear",
-            icon: null,
-            compactIconUrl: null,
-            logoUrl: null,
-            logoDarkUrl: null,
-            icons: new Map(),
-          },
-        ],
-      ]),
-    );
-
-    expect(build([slot({ id: "listed" })])[0]).toMatchObject({
-      bucket: "Plugins",
-      group: "Linear",
-    });
-  });
-
-  it("uses the stable plugin id when the manifest name is unavailable", () => {
-    expect(build([slot({ id: "listed" })])[0]).toMatchObject({
-      bucket: "Plugins",
-      group: "linear",
-    });
-  });
-
   it("drops a row whose isAvailable declines or throws", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     const rows = build([
@@ -92,7 +64,7 @@ describe("buildPluginPaletteActions", () => {
     warn.mockRestore();
   });
 
-  it("routes experimental_panel and the retired openPanel to the focused surface's controller, or declines without one", () => {
+  it("routes panel and the retired openPanel to the focused surface's controller, or declines without one", () => {
     const panel: AppPanelController = {
       ...UNAVAILABLE_APP_PANEL_CONTROLLER,
       openTab: vi.fn(() => true),
@@ -111,8 +83,8 @@ describe("buildPluginPaletteActions", () => {
       },
     ) => {
       results.push(
-        context.experimental_panel.toggleTab({ tab: issueTab }),
-        context.experimental_panel.close(),
+        context.panel.toggleTab({ tab: issueTab }),
+        context.panel.close(),
         context.openPanel?.({ actionId: "issue-panel" }) ?? false,
       );
     };

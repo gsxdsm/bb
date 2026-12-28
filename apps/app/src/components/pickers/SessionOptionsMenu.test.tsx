@@ -10,8 +10,8 @@ import {
   declaredSessionOptionViews,
   sessionOptionViewSelections,
   sessionOptionsTriggerLabel,
-  splitSessionOptionsByPlacement,
 } from "./SessionOptionsMenu";
+import { expectNonmodalPicker } from "@/test/nonmodal-picker";
 
 const mode: ThreadTimelineSessionOption = {
   type: "select",
@@ -42,12 +42,6 @@ afterEach(() => {
 });
 
 describe("session option placement", () => {
-  it("keeps only the mode option in the footer", () => {
-    const placed = splitSessionOptionsByPlacement([web, mode]);
-    expect(placed.footer.map((option) => option.id)).toEqual(["mode"]);
-    expect(placed.picker.map((option) => option.id)).toEqual(["web"]);
-  });
-
   it("reads the value each option will have on the next turn", () => {
     expect(
       sessionOptionViewSelections([{ ...mode, pendingValue: "plan" }, web], {
@@ -142,11 +136,20 @@ describe("session option menu sections", () => {
 });
 
 describe("SessionOptionsMenu", () => {
-  it("renders nothing when the agent reports no options", () => {
-    const { container } = render(
-      <SessionOptionsMenu options={[]} choices={{}} onChange={vi.fn()} />,
+  it("keeps the page interactive and closes when focus leaves", async () => {
+    render(
+      <SessionOptionsMenu
+        options={[mode, web]}
+        choices={{}}
+        onChange={vi.fn()}
+      />,
     );
-    expect(container.innerHTML).toBe("");
+    const trigger = screen.getByRole("button", { name: "Agent options" });
+    await expectNonmodalPicker({
+      trigger,
+      open: () => fireEvent.keyDown(trigger, { key: "Enter" }),
+      content: () => screen.queryByRole("menu"),
+    });
   });
 
   it("reports a select choice by value id and a boolean choice as a boolean", async () => {

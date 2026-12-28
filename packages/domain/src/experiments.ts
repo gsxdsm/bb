@@ -1,24 +1,31 @@
 import { z } from "zod";
 
 export const experimentKeys = [
-  "agentCpuPriority",
   "compactExpiredCache",
-  "dismissReadNotifications",
   "serverMove",
   "performanceDiagnostics",
   "pluginUpdates",
-  "resumeThreadsAfterRestart",
-  "skipFocusedThreadNotifications",
-  "threadContextCard",
-  "threadRowMetadata",
-  "updateWhenIdle",
-  "walCheckpointWorker",
+  "serverRoutes",
+  "inlineVisEmbedAssets",
+  "replyToThreads",
+  "bbHarness",
+  "mcpGateway",
+  "sidebarPagination",
+  "storedTimeline",
 ] as const;
 export const experimentKeySchema = z.enum(experimentKeys);
 export type ExperimentKey = z.infer<typeof experimentKeySchema>;
 
 export const experimentsSchema = z.record(experimentKeySchema, z.boolean());
 export type Experiments = z.infer<typeof experimentsSchema>;
+
+export const graduatedExperiments = { reasoningSlider: true };
+
+export const reportedExperimentsSchema = z.record(
+  z.enum([...experimentKeys, "reasoningSlider"]),
+  z.boolean(),
+);
+export type ReportedExperiments = z.infer<typeof reportedExperimentsSchema>;
 
 export const experimentUpdatesSchema = z.partialRecord(
   experimentKeySchema,
@@ -27,31 +34,29 @@ export const experimentUpdatesSchema = z.partialRecord(
 export type ExperimentUpdates = z.infer<typeof experimentUpdatesSchema>;
 
 export const defaultExperiments: Experiments = {
-  agentCpuPriority: false,
   compactExpiredCache: false,
-  dismissReadNotifications: false,
   serverMove: false,
   performanceDiagnostics: false,
   pluginUpdates: false,
-  resumeThreadsAfterRestart: false,
-  skipFocusedThreadNotifications: false,
-  threadContextCard: false,
-  threadRowMetadata: false,
-  updateWhenIdle: false,
-  walCheckpointWorker: false,
+  serverRoutes: false,
+  inlineVisEmbedAssets: false,
+  replyToThreads: false,
+  bbHarness: false,
+  mcpGateway: false,
+  sidebarPagination: false,
+  storedTimeline: false,
 };
 
 export const earlyAdopterExperiments: Experiments = {
-  agentCpuPriority: false,
   compactExpiredCache: true,
-  dismissReadNotifications: true,
   serverMove: false,
   performanceDiagnostics: false,
   pluginUpdates: true,
-  resumeThreadsAfterRestart: false,
-  skipFocusedThreadNotifications: true,
-  threadContextCard: false,
-  threadRowMetadata: true,
-  updateWhenIdle: true,
-  walCheckpointWorker: false,
+  serverRoutes: true,
+  inlineVisEmbedAssets: true,
+  replyToThreads: true,
+  bbHarness: true,
+  mcpGateway: true,
+  sidebarPagination: true,
+  storedTimeline: true,
 };

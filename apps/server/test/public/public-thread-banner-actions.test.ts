@@ -1,4 +1,4 @@
-import { getLastStoredProviderThreadId, getThread, listEvents } from "@bb/db";
+import { getLastStoredProviderThreadId, getThread } from "@bb/db";
 import {
   encodeClientTurnRequestIdNumber,
   threadScope,
@@ -23,6 +23,7 @@ import {
   seedTurnStarted,
 } from "../helpers/seed.js";
 import { withTestHarness, type TestAppHarness } from "../helpers/test-app.js";
+import { listEvents } from "@bb/db/testing";
 
 interface BannerFixture {
   environmentId: string;
@@ -642,42 +643,6 @@ describe("public thread banner actions", () => {
           timeUsedSeconds: 10,
         },
       });
-    });
-  });
-
-  it("clears a paused Goal", async () => {
-    await withTestHarness(async (harness) => {
-      const fixture = seedBannerFixture(harness, { status: "idle" });
-      seedGoal(harness, fixture, "paused");
-      registerHostRpcResponder(harness, {
-        hostId: fixture.hostId,
-        sessionId: fixture.sessionId,
-        handle: ({ command }) => {
-          if (command.type === "host.read_workspace_agent_context") {
-            return { ok: true, result: EMPTY_WORKSPACE_AGENT_CONTEXT };
-          }
-          seedEvent(harness.deps, {
-            threadId: fixture.threadId,
-            environmentId: fixture.environmentId,
-            providerThreadId: "provider-thread-1",
-            sequence: 4,
-            type: "thread/goal/cleared",
-            scope: threadScope(),
-            data: { providerThreadId: "provider-thread-1" },
-          });
-          return { ok: true, result: { cleared: true } };
-        },
-      });
-
-      const response = await harness.app.request(
-        `/api/v1/threads/${fixture.threadId}/goal/clear`,
-        { method: "POST" },
-      );
-
-      expect(
-        response.status,
-        JSON.stringify(await readJson(response.clone())),
-      ).toBe(200);
     });
   });
 

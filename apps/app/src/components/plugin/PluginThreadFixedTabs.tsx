@@ -1,4 +1,6 @@
 import { hasThreadId } from "@/lib/thread-id";
+import { useFixedPanelTabsStateSnapshot } from "@/lib/fixed-panel-tabs";
+import { useThreadTabs } from "@/hooks/queries/thread-tabs-query";
 import type { SecondaryPanelFixedTab } from "@/components/secondary-panel/ThreadSecondaryPanel";
 import { PluginItemIcon } from "./PluginIcon";
 import { useMemo } from "react";
@@ -12,8 +14,15 @@ import {
 } from "@/lib/app-fixed-tab-navigation";
 import type { AppFixedTabReference } from "@/lib/app-navigation-host";
 import { isThreadTab, type PluginThreadFixedTabSlot } from "@/lib/plugin-slots";
-import { PluginTabScope, usePluginTabs } from "./PluginTabs";
-import type { ExperimentalThreadEnvironment } from "@get-bb/plugin-sdk";
+import {
+  PluginTabScope,
+  usePluginTabs,
+  type PluginActionTabSlot,
+} from "./PluginTabs";
+import type {
+  ExperimentalPanelLocation,
+  ExperimentalThreadEnvironment,
+} from "@get-bb/plugin-sdk";
 
 export interface ThreadFixedTabEntry {
   slot: PluginThreadFixedTabSlot;
@@ -63,9 +72,11 @@ export function createThreadFixedTabDescriptor(
 export function useThreadFixedTabs({
   threadId,
   environmentId,
+  location = null,
 }: {
   threadId: string | null;
   environmentId: string | null;
+  location?: ExperimentalPanelLocation | null;
 }) {
   const context = useMemo(
     () =>
@@ -74,11 +85,34 @@ export function useThreadFixedTabs({
             kind: "thread" as const,
             threadId,
             environment: environmentId === null ? null : { id: environmentId },
+            location,
           }
         : null,
-    [threadId, environmentId],
+    [threadId, environmentId, location],
   );
-  const { slots, observers, isReady } = usePluginTabs(context);
+  const localTabs = useFixedPanelTabsStateSnapshot(threadId).secondary.tabs;
+  const serverTabsQuery = useThreadTabs(threadId ?? "", {
+    enabled: hasThreadId(threadId),
+  });
+  const serverTabsPending = serverTabsQuery.isPending;
+  const serverTabs = serverTabsQuery.data?.tabs;
+  const tabOwnerPluginIds = useMemo(
+    () =>
+      serverTabsPending
+        ? null
+        : [
+            ...new Set(
+              [...localTabs, ...(serverTabs ?? [])].flatMap((tab) =>
+                tab.kind === "plugin-fixed" ? [tab.pluginId] : [],
+              ),
+            ),
+          ],
+    [localTabs, serverTabs, serverTabsPending],
+  );
+  const { slots, observers, isReady } = usePluginTabs(
+    context,
+    tabOwnerPluginIds,
+  );
   const entries = useMemo<readonly ThreadFixedTabEntry[]>(
     () =>
       slots
@@ -102,12 +136,9 @@ export function useThreadFixedTabs({
   );
   const actions = useMemo(
     () =>
-      slots
-        .filter(isThreadTab)
-        .filter(
-          (slot): slot is Extract<typeof slot, { availability: "action" }> =>
-            slot.availability === "action",
-        ),
+      slots.filter(
+        (slot): slot is PluginActionTabSlot => slot.availability === "action",
+      ),
     [slots],
   );
   return { entries, actions, observers, isReady };

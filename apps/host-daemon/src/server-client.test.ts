@@ -1,3 +1,7 @@
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { AbortError } from "p-retry";
 import { describe, expect, it, vi } from "vitest";
 import type { PendingInteractionCreate } from "@bb/domain";
@@ -6,7 +10,9 @@ import {
   createServerClient,
   ServerResponseError,
   type FetchFn,
+  type ServerClient,
 } from "./server-client.js";
+import { ServerRouteResolver } from "./server-routes.js";
 
 function createLogger() {
   return {
@@ -14,6 +20,21 @@ function createLogger() {
     error: vi.fn(),
     info: vi.fn(),
     warn: vi.fn(),
+  };
+}
+
+function anchorRoutes(serverUrl: string, headers: Record<string, string> = {}) {
+  const routes = new ServerRouteResolver({
+    anchorUrl: serverUrl,
+    anchorHeaders: headers,
+    persisted: null,
+    logger: createLogger(),
+  });
+  return {
+    target: () => routes.active(),
+    guardedDownloadTarget: () => routes.guardedDownloadTarget(),
+    hasMachineCredential: () => routes.connectGate() !== null,
+    machineFacts: async () => null,
   };
 }
 
@@ -46,6 +67,24 @@ async function readText(source: AsyncIterable<Uint8Array>): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
+async function byteLength(source: AsyncIterable<Uint8Array>): Promise<number> {
+  let total = 0;
+  for await (const chunk of source) total += chunk.byteLength;
+  return total;
+}
+
+const GC_PAYLOAD = Buffer.alloc(256 * 1024, 7);
+
+setFlagsFromString("--expose-gc");
+const gc = runInNewContext("gc") as () => void;
+
+async function collectGarbage(): Promise<void> {
+  for (let pass = 0; pass < 2; pass += 1) {
+    gc();
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
 describe("createServerClient", () => {
   it("narrows a protocol update retry request from error details", async () => {
     const fetchFn = vi.fn<FetchFn>(async () =>
@@ -63,7 +102,7 @@ describe("createServerClient", () => {
       getSessionId: () => "session-1",
       hostKey: "host-key",
       logger: createLogger(),
-      serverUrl: "https://bb.example.test",
+      ...anchorRoutes("https://bb.example.test"),
     });
 
     const result = client.openSession({
@@ -72,6 +111,7 @@ describe("createServerClient", () => {
       dataDir: "/tmp/bb",
       instanceId: "instance-1",
       localApiPort: null,
+      turnCommandThreadIds: [],
       activeThreads: [],
       openThreadWork: [],
       undeliveredEventThreadIds: [],
@@ -136,7 +176,7 @@ describe("createServerClient", () => {
         getSessionId: () => "session-1",
         hostKey: "host-key",
         logger: createLogger(),
-        serverUrl: "http://old-server.example.test:38886",
+        ...anchorRoutes("http://old-server.example.test:38886"),
       });
 
       await expect(
@@ -146,6 +186,7 @@ describe("createServerClient", () => {
           dataDir: "/tmp/bb",
           instanceId: "instance-1",
           localApiPort: null,
+          turnCommandThreadIds: [],
           activeThreads: [],
           openThreadWork: [],
           undeliveredEventThreadIds: [],
@@ -179,10 +220,11 @@ describe("createServerClient", () => {
             sessionId: "session-1",
             machineEnvironment: { revision: 0, entries: [] },
             idleProviderSessionTimeoutMinutes: 30,
-            agentCpuPriority: false,
             heartbeatIntervalMs: 5_000,
             leaseTimeoutMs: 30_000,
+            reconnectGraceMs: 30_000,
             endedInteractiveRequests: [],
+            serverRoutes: { serverId: "srv_test", routes: [] },
           },
           { status: 201 },
         );
@@ -192,8 +234,7 @@ describe("createServerClient", () => {
         getSessionId: () => "session-1",
         hostKey: "host-key",
         logger: createLogger(),
-        ...(serverHeaders !== undefined ? { serverHeaders } : {}),
-        serverUrl: "https://bb.example.test",
+        ...anchorRoutes("https://bb.example.test", serverHeaders ?? {}),
       });
 
       await client.openSession({
@@ -202,6 +243,7 @@ describe("createServerClient", () => {
         dataDir: "/tmp/bb",
         instanceId: "instance-1",
         localApiPort: 38_888,
+        turnCommandThreadIds: [],
         activeThreads: [],
         openThreadWork: [],
         undeliveredEventThreadIds: [],
@@ -218,7 +260,7 @@ describe("createServerClient", () => {
       getSessionId: () => "session-1",
       hostKey: "host-key",
       logger: createLogger(),
-      serverUrl: "http://bb.example.test",
+      ...anchorRoutes("http://bb.example.test"),
     });
 
     await expect(
@@ -232,28 +274,7 @@ describe("createServerClient", () => {
     expect(fetchFn).not.toHaveBeenCalled();
   });
 
-  it("refuses to fetch project attachments when the server URL is malformed", async () => {
-    const fetchFn = vi.fn<FetchFn>();
-    const client = createServerClient({
-      fetchFn,
-      getSessionId: () => "session-1",
-      hostKey: "host-key",
-      logger: createLogger(),
-      serverUrl: "not a url",
-    });
-
-    await expect(
-      client.fetchProjectAttachment({
-        maxBytes: 25,
-        projectId: "project-1",
-        threadId: "thread-1",
-        path: "network-tab.har",
-      }),
-    ).rejects.toBeInstanceOf(AbortError);
-    expect(fetchFn).not.toHaveBeenCalled();
-  });
-
-  it("fetches project attachment bytes over HTTPS", async () => {
+  it("fetches decoded project attachment bytes without applying the encoded length", async () => {
     const fetchFn = vi.fn<FetchFn>(async (input) => {
       const url = new URL(String(input));
       expect(url.pathname).toBe("/internal/session/project-attachment-content");
@@ -263,6 +284,8 @@ describe("createServerClient", () => {
       expect(url.searchParams.get("path")).toBe("network-tab.har");
       return new Response("attachment-body", {
         headers: {
+          "content-encoding": "gzip",
+          "content-length": "33",
           "content-type": "application/octet-stream",
         },
         status: 200,
@@ -273,17 +296,17 @@ describe("createServerClient", () => {
       getSessionId: () => "session-1",
       hostKey: "host-key",
       logger: createLogger(),
-      serverUrl: "https://bb.example.test",
+      ...anchorRoutes("https://bb.example.test"),
     });
 
     const attachment = await client.fetchProjectAttachment({
-      expectedSizeBytes: 15,
-      maxBytes: 25,
+      maxBytes: 40,
       projectId: "project-1",
       threadId: "thread-1",
       path: "network-tab.har",
     });
 
+    expect(attachment.sizeBytes).toBeNull();
     await expect(readText(attachment.content)).resolves.toBe("attachment-body");
     expect(fetchFn).toHaveBeenCalledTimes(1);
   });
@@ -315,7 +338,7 @@ describe("createServerClient", () => {
       getSessionId: () => "session-1",
       hostKey: "host-key",
       logger: createLogger(),
-      serverUrl: "http://192.168.1.10:3000",
+      ...anchorRoutes("http://192.168.1.10:3000"),
     });
 
     await expect(client.fetchSkillTreeManifest(treeHash)).resolves.toEqual(
@@ -333,7 +356,7 @@ describe("createServerClient", () => {
       getSessionId: () => "session-1",
       hostKey: "host-key",
       logger: createLogger(),
-      serverUrl: "https://bb.example.test",
+      ...anchorRoutes("https://bb.example.test"),
     });
 
     await expect(
@@ -361,8 +384,9 @@ describe("createServerClient", () => {
       getSessionId: () => "session-1",
       hostKey: "host-key",
       logger: createLogger(),
-      serverHeaders: { "x-bb-connect-machine": "bbcm_machine" },
-      serverUrl: "https://bb.example.test",
+      ...anchorRoutes("https://bb.example.test", {
+        "x-bb-connect-machine": "bbcm_machine",
+      }),
     });
 
     await client.fetchSkillTreeManifest(treeHash);
@@ -383,7 +407,7 @@ describe("createServerClient", () => {
       getSessionId: () => "session-1",
       hostKey: "host-key",
       logger: createLogger(),
-      serverUrl: "https://bb.example.test",
+      ...anchorRoutes("https://bb.example.test"),
     });
 
     await expect(
@@ -398,6 +422,62 @@ describe("createServerClient", () => {
     expect(cancel).toHaveBeenCalledOnce();
   });
 
+  it.each([
+    {
+      name: "project attachment",
+      read: (client: ServerClient) =>
+        client
+          .fetchProjectAttachment({
+            maxBytes: GC_PAYLOAD.byteLength,
+            projectId: "project-1",
+            threadId: "thread-1",
+            path: "capture.png",
+          })
+          .then((attachment) => attachment.content),
+    },
+    {
+      name: "plugin host artifact",
+      read: (client: ServerClient) =>
+        client.fetchPluginHostArtifact({
+          digest: "digest-1",
+          expectedByteLength: GC_PAYLOAD.byteLength,
+          pluginId: "plugin-1",
+        }),
+    },
+    {
+      name: "skill tree content",
+      read: (client: ServerClient) =>
+        client.fetchSkillTreeContent("tree-1", ["SKILL.md"]),
+    },
+  ])(
+    "keeps the $name body readable after garbage collection",
+    async ({ read }) => {
+      const server = createServer((_request, response) => {
+        response.setHeader("content-length", String(GC_PAYLOAD.byteLength));
+        response.end(GC_PAYLOAD);
+      });
+      await new Promise<void>((resolve) =>
+        server.listen(0, "127.0.0.1", resolve),
+      );
+      try {
+        const { port } = server.address() as AddressInfo;
+        const client = createServerClient({
+          getSessionId: () => "session-1",
+          hostKey: "host-key",
+          logger: createLogger(),
+          ...anchorRoutes(`http://127.0.0.1:${port}`),
+        });
+
+        const content = await read(client);
+        await collectGarbage();
+
+        await expect(byteLength(content)).resolves.toBe(GC_PAYLOAD.byteLength);
+      } finally {
+        await new Promise((resolve) => server.close(resolve));
+      }
+    },
+  );
+
   it("fetches project attachment bytes over loopback HTTP", async () => {
     const fetchFn = vi.fn<FetchFn>(async (input) => {
       const url = new URL(String(input));
@@ -411,7 +491,7 @@ describe("createServerClient", () => {
       getSessionId: () => "session-1",
       hostKey: "host-key",
       logger: createLogger(),
-      serverUrl: "http://127.0.0.1:3334",
+      ...anchorRoutes("http://127.0.0.1:3334"),
     });
 
     const attachment = await client.fetchProjectAttachment({
@@ -468,7 +548,7 @@ describe("createServerClient", () => {
       getSessionId: () => "session-1",
       hostKey: "host-key",
       logger: createLogger(),
-      serverUrl: "https://bb.example.test",
+      ...anchorRoutes("https://bb.example.test"),
     });
 
     await expect(
@@ -538,7 +618,7 @@ describe("createServerClient", () => {
       getSessionId: () => "session-1",
       hostKey: "host-key",
       logger,
-      serverUrl: "https://bb.example.test",
+      ...anchorRoutes("https://bb.example.test"),
     });
 
     await expect(
@@ -554,6 +634,7 @@ describe("createServerClient", () => {
       expect.objectContaining({
         attempt: 1,
         retriesLeft: expect.any(Number),
+        err: expect.any(ServerResponseError),
       }),
       "interactive request registration failed, retrying",
     );
@@ -582,7 +663,7 @@ describe("createServerClient", () => {
       getSessionId: () => "session-1",
       hostKey: "host-key",
       logger,
-      serverUrl: "https://bb.example.test",
+      ...anchorRoutes("https://bb.example.test"),
     });
 
     const result = client.registerInteractiveRequest(
@@ -613,7 +694,7 @@ describe("dynamic tool cancellation", () => {
       getSessionId: () => "session-1",
       hostKey: "key",
       logger: createLogger(),
-      serverUrl: "http://localhost",
+      ...anchorRoutes("http://localhost"),
     });
     await client.callTool(
       {

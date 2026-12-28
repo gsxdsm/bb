@@ -15,16 +15,26 @@ import {
   queuedMessageStateValues,
 } from "@bb/domain/queued-message-lifecycle";
 import { threadStatusValues } from "@bb/domain/thread-status";
+import {
+  heldTurnCompletionStatusValues,
+  threadTurnRequestKindValues,
+  threadTurnRequestPhaseValues,
+} from "@bb/domain/thread-run-state";
 import { startedOnBehalfOfInitiatorValues } from "@bb/domain/started-on-behalf-of";
 import { threadCreateOriginValues } from "@bb/domain/thread-create-origin";
+import { threadFailureKindValues } from "@bb/domain/thread-failure-kind";
 import { threadOriginKindValues } from "@bb/domain/thread-origin-kind";
 import { threadParentNotificationsValues } from "@bb/domain/thread-parent-notifications";
 import { threadVisibilityValues } from "@bb/domain/thread-visibility";
 import type {
+  CallerExecutionInputSource,
+  EnvironmentHolder,
   EnvironmentProviderSelection,
   JsonValue,
   EnvironmentStatus,
   FaviconColorPreference,
+  HostOs,
+  MachineKind,
   PendingInteractionStatus,
   PermissionMode,
   PromptHistoryScope,
@@ -32,10 +42,14 @@ import type {
   QueuedMessagePayloadKind,
   QueuedMessageWaitHolder,
   ReasoningLevel,
+  ServerRouteKind,
+  AccessCredentialKind,
   ServiceTier,
+  SystemThreadInterruptedReason,
   TerminalSessionCloseReason,
   TerminalSessionStatus,
   ThreadDynamicContextFileStatus,
+  ThreadEnvironmentLinkOrigin,
   ThreadSearchSourceKind,
   ThreadEventItemType,
   ThreadEventScopeKind,
@@ -95,6 +109,42 @@ export const authApiKeys = sqliteTable(
   ],
 );
 
+export const users = sqliteTable("users", {
+  id: text("id").primaryKey(),
+  displayName: text("display_name").notNull(),
+});
+
+export const accessCredentials = sqliteTable(
+  "access_credentials",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    kind: text("kind").$type<AccessCredentialKind>().notNull(),
+    label: text("label").notNull(),
+    tokenHash: text("token_hash"),
+    dpopJkt: text("dpop_jkt"),
+    parentId: text("parent_id").references(
+      (): AnySQLiteColumn => accessCredentials.id,
+      { onDelete: "cascade" },
+    ),
+    secureOnly: integer("secure_only", { mode: "boolean" }).notNull(),
+    origin: text("origin").notNull(),
+    createdAt: integer("created_at").notNull(),
+    lastUsedAt: integer("last_used_at").notNull(),
+    expiresAt: integer("expires_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("access_credentials_token_hash_unique").on(table.tokenHash),
+    index("access_credentials_parent_idx").on(table.parentId),
+    check(
+      "access_credentials_kind_shape_check",
+      sql`(${table.kind} = 'device') = (${table.dpopJkt} IS NOT NULL AND ${table.tokenHash} IS NULL) AND (${table.kind} = 'device-browser') = (${table.parentId} IS NOT NULL)`,
+    ),
+  ],
+);
+
 export const hosts = sqliteTable(
   "hosts",
   {
@@ -104,6 +154,7 @@ export const hosts = sqliteTable(
     connectMachineId: text("connect_machine_id"),
     machineProviderId: text("machine_provider_id"),
     launchKey: text("launch_key"),
+    ownerThreadId: text("owner_thread_id"),
     inputs: text("machine_inputs", { mode: "json" }).$type<JsonValue>(),
     attempt: integer("machine_attempt").notNull().default(0),
     pendingLog: text("pending_log").notNull().default(""),
@@ -125,12 +176,12 @@ export const hosts = sqliteTable(
       .default("active"),
     suspendedAt: integer("suspended_at"),
     statusMessage: text("status_message"),
-    suspendRetryAt: integer("suspend_retry_at"),
     removeRetryAt: integer("remove_retry_at"),
     teardownAttempt: integer("teardown_attempt").notNull().default(0),
     teardownStatus: text("teardown_status").$type<
       "running" | "failed" | "removed"
     >(),
+    teardownBlockedByEnvironmentId: text("teardown_blocked_by_environment_id"),
     maxPermissionMode: text("max_permission_mode")
       .$type<PermissionMode>()
       .notNull()
@@ -138,6 +189,11 @@ export const hosts = sqliteTable(
     destroyedAt: integer("destroyed_at"),
     lastSeenAt: integer("last_seen_at"),
     lastRejectedProtocolVersion: integer("last_rejected_protocol_version"),
+    machineKind: text("machine_kind").$type<MachineKind>(),
+    os: text("os", { mode: "json" }).$type<HostOs>(),
+    machineModel: text("machine_model"),
+    machineKindOverride: text("machine_kind_override").$type<MachineKind>(),
+    notifyWhenOffline: integer("notify_when_offline", { mode: "boolean" }),
     createdAt: integer("created_at").notNull(),
     updatedAt: integer("updated_at").notNull(),
   },
@@ -151,7 +207,24 @@ export const hosts = sqliteTable(
     uniqueIndex("hosts_live_launch_key_idx")
       .on(table.launchKey)
       .where(sql`${table.destroyedAt} is null`),
+    index("hosts_owner_thread_idx")
+      .on(table.ownerThreadId)
+      .where(sql`${table.ownerThreadId} IS NOT NULL`),
   ],
+);
+
+export const hostServerAccessGrants = sqliteTable(
+  "host_server_access_grants",
+  {
+    hostId: text("host_id")
+      .notNull()
+      .references(() => hosts.id, { onDelete: "cascade" }),
+    providerId: text("provider_id").notNull(),
+    grantId: text("grant_id"),
+    createdAt: integer("created_at").notNull(),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [primaryKey({ columns: [table.hostId, table.providerId] })],
 );
 
 export const projects = sqliteTable(
@@ -337,11 +410,24 @@ export const installedPlugins = sqliteTable("plugins", {
   rootDir: text("root_dir").notNull(),
   version: text("version").notNull(),
   enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
-  enabledFollowsDefault: integer("enabled_follows_default", { mode: "boolean" })
-    .notNull()
-    .default(false),
-  removedAt: integer("removed_at"),
   installedAt: integer("installed_at").notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
+export const pluginSourceInstalls = sqliteTable("plugin_source_installs", {
+  pluginId: text("plugin_id")
+    .primaryKey()
+    .references(() => installedPlugins.id, { onDelete: "cascade" }),
+  sourceId: text("source_id").notNull(),
+  sourceName: text("source_name").notNull(),
+  installedBy: text("installed_by", { enum: ["source", "user"] }).notNull(),
+  updatedAt: integer("updated_at").notNull(),
+});
+
+export const userPluginChoices = sqliteTable("user_plugin_choices", {
+  pluginId: text("plugin_id").primaryKey(),
+  removedAt: integer("removed_at"),
+  enabled: integer("enabled", { mode: "boolean" }),
   updatedAt: integer("updated_at").notNull(),
 });
 
@@ -383,6 +469,7 @@ export const pluginMarketplaces = sqliteTable("plugin_marketplaces", {
   lastSuccessfulRefreshAt: integer("last_successful_refresh_at"),
   lastAttemptedRefreshAt: integer("last_attempted_refresh_at"),
   lastError: text("last_error"),
+  enabled: integer("enabled", { mode: "boolean" }).notNull().default(true),
   createdAt: integer("created_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
 });
@@ -525,6 +612,25 @@ export const projectSources = sqliteTable(
   ],
 );
 
+export const projectSourceFolders = sqliteTable(
+  "project_source_folders",
+  {
+    id: text("id").primaryKey(),
+    projectSourceId: text("project_source_id")
+      .notNull()
+      .references(() => projectSources.id, { onDelete: "cascade" }),
+    path: text("path").notNull(),
+    sortKey: text("sort_key").notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [
+    uniqueIndex("project_source_folders_source_path_idx").on(
+      table.projectSourceId,
+      table.path,
+    ),
+  ],
+);
+
 export const environments = sqliteTable(
   "environments",
   {
@@ -537,6 +643,14 @@ export const environments = sqliteTable(
       .notNull()
       .references(() => hosts.id, { onDelete: "cascade" }),
     path: text("path"),
+    additionalPaths: text("additional_paths", { mode: "json" })
+      .$type<{ path: string; replaces: string | null }[]>()
+      .notNull()
+      .default(sql`'[]'`),
+    setupFolderPaths: text("setup_folder_paths", { mode: "json" })
+      .$type<string[]>()
+      .notNull()
+      .default(sql`'[]'`),
     isGitRepo: integer("is_git_repo", { mode: "boolean" })
       .notNull()
       .default(false),
@@ -564,6 +678,10 @@ export const environments = sqliteTable(
     teardownMessage: text("teardown_message"),
     resource: text("resource", { mode: "json" }).$type<JsonValue>(),
     ownerThreadId: text("owner_thread_id"),
+    heldBy: text("held_by").$type<EnvironmentHolder>(),
+    createPending: integer("create_pending", { mode: "boolean" })
+      .notNull()
+      .default(false),
     attempt: integer("attempt").notNull().default(0),
     statusMessage: text("status_message"),
     pendingLog: text("pending_log").notNull().default(""),
@@ -582,6 +700,7 @@ export const environments = sqliteTable(
       table.path,
     ),
     index("environments_host_path_lookup_idx").on(table.hostId, table.path),
+    index("environments_path_idx").on(table.path),
     uniqueIndex("environments_owner_thread_idx")
       .on(table.ownerThreadId)
       .where(sql`${table.ownerThreadId} IS NOT NULL`),
@@ -624,6 +743,7 @@ export const threads = sqliteTable(
       .notNull()
       .default("starting"),
     statusChangedAt: integer("status_changed_at").notNull().default(0),
+    failureKind: text("failure_kind", { enum: threadFailureKindValues }),
     startupContext: text("startup_context"),
     parentThreadId: text("parent_thread_id").references(
       (): AnySQLiteColumn => threads.id,
@@ -641,6 +761,9 @@ export const threads = sqliteTable(
       enum: threadOriginKindValues,
     }),
     originPluginId: text("origin_plugin_id"),
+    createdByUserId: text("created_by_user_id")
+      .notNull()
+      .references(() => users.id),
     visibility: text("visibility", { enum: threadVisibilityValues })
       .notNull()
       .default("visible"),
@@ -700,6 +823,67 @@ export const threads = sqliteTable(
     index("threads_active_maintenance_idx")
       .on(table.status)
       .where(sql`${table.deletedAt} IS NULL`),
+    index("threads_fork_history_copy_idx")
+      .on(table.id)
+      .where(
+        sql`(CASE WHEN json_valid(${table.startupContext}) THEN json_extract(${table.startupContext}, '$.historyCopy') END) IS NOT NULL`,
+      ),
+    index("threads_search_order_idx")
+      .on(sql`(${table.archivedAt} IS NOT NULL)`, table.updatedAt, table.id)
+      .where(
+        sql`${table.deletedAt} IS NULL AND ${table.visibility} = 'visible'`,
+      ),
+  ],
+);
+
+export const threadTurnRequests = sqliteTable(
+  "thread_turn_requests",
+  {
+    requestId: text("request_id").primaryKey(),
+    threadId: text("thread_id")
+      .notNull()
+      .references(() => threads.id, { onDelete: "cascade" }),
+    kind: text("kind", { enum: threadTurnRequestKindValues }).notNull(),
+    phase: text("phase", { enum: threadTurnRequestPhaseValues }).notNull(),
+    hostId: text("host_id").notNull(),
+    syncTitle: integer("sync_title", { mode: "boolean" })
+      .notNull()
+      .default(false),
+    sentAt: integer("sent_at").notNull(),
+  },
+  (table) => [
+    index("thread_turn_requests_thread_idx").on(table.threadId, table.sentAt),
+  ],
+);
+
+export const threadRunStates = sqliteTable(
+  "thread_run_states",
+  {
+    threadId: text("thread_id")
+      .primaryKey()
+      .references(() => threads.id, { onDelete: "cascade" }),
+    heldTurnId: text("held_turn_id"),
+    heldTurnStatus: text("held_turn_status", {
+      enum: heldTurnCompletionStatusValues,
+    }),
+    stopReason: text("stop_reason").$type<SystemThreadInterruptedReason>(),
+    stopRequestedAt: integer("stop_requested_at"),
+    stopSentAt: integer("stop_sent_at"),
+    stopAckedAt: integer("stop_acked_at"),
+    updatedAt: integer("updated_at").notNull(),
+  },
+  (table) => [
+    index("thread_run_states_stop_idx")
+      .on(table.stopRequestedAt)
+      .where(sql`${table.stopRequestedAt} IS NOT NULL`),
+    check(
+      "thread_run_states_held_check",
+      sql`(${table.heldTurnId} IS NULL) = (${table.heldTurnStatus} IS NULL)`,
+    ),
+    check(
+      "thread_run_states_stop_check",
+      sql`(${table.stopReason} IS NULL) = (${table.stopRequestedAt} IS NULL) AND (${table.stopSentAt} IS NULL OR ${table.stopRequestedAt} IS NOT NULL) AND (${table.stopAckedAt} IS NULL OR ${table.stopRequestedAt} IS NOT NULL)`,
+    ),
   ],
 );
 
@@ -722,8 +906,27 @@ export const threadPurges = sqliteTable(
       .primaryKey()
       .references(() => threads.id, { onDelete: "cascade" }),
     requestedAt: integer("requested_at").notNull(),
+    startedAt: integer("started_at"),
   },
   (table) => [index("thread_purges_requested_idx").on(table.requestedAt)],
+);
+
+export const threadEnvironmentLinks = sqliteTable(
+  "thread_environment_links",
+  {
+    threadId: text("thread_id")
+      .notNull()
+      .references(() => threads.id, { onDelete: "cascade" }),
+    environmentId: text("environment_id")
+      .notNull()
+      .references(() => environments.id, { onDelete: "cascade" }),
+    origin: text("origin").$type<ThreadEnvironmentLinkOrigin>().notNull(),
+    createdAt: integer("created_at").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.threadId, table.environmentId] }),
+    index("thread_environment_links_environment_idx").on(table.environmentId),
+  ],
 );
 
 export const threadTabs = sqliteTable("thread_tabs", {
@@ -782,6 +985,61 @@ export const threadConversationOutlines = sqliteTable(
     projectionKey: text("projection_key").notNull(),
     itemsJson: text("items_json").notNull(),
   },
+);
+
+export const threadTimelines = sqliteTable(
+  "thread_timelines",
+  {
+    threadId: text("thread_id")
+      .primaryKey()
+      .references(() => threads.id, { onDelete: "cascade" }),
+    projectionKey: text("projection_key").notNull(),
+    maxSequence: integer("max_sequence"),
+    liveStatusJson: text("live_status_json"),
+  },
+  (table) => [
+    index("thread_timelines_unfinished_idx")
+      .on(table.threadId)
+      .where(sql`${table.maxSequence} IS NULL`),
+  ],
+);
+
+export const threadTimelineRows = sqliteTable(
+  "thread_timeline_rows",
+  {
+    threadId: text("thread_id")
+      .notNull()
+      .references(() => threadTimelines.threadId, { onDelete: "cascade" }),
+    parentPath: text("parent_path").notNull(),
+    position: integer("position").notNull(),
+    sourceSeqStart: integer("source_seq_start").notNull(),
+    sourceSeqEnd: integer("source_seq_end").notNull(),
+    startsSegment: integer("starts_segment", { mode: "boolean" }).notNull(),
+    childCount: integer("child_count").notNull(),
+    showsChildren: integer("shows_children", { mode: "boolean" }).notNull(),
+    messageSeq: integer("message_seq"),
+    delegationItemId: text("delegation_item_id"),
+    outputSequence: integer("output_sequence"),
+    outputRetentionJson: text("output_retention_json"),
+    data: text("data").notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.threadId, table.parentPath, table.position] }),
+    index("thread_timeline_rows_root_sequence_idx")
+      .on(
+        table.threadId,
+        table.sourceSeqStart,
+        table.sourceSeqEnd,
+        table.startsSegment,
+      )
+      .where(sql`${table.parentPath} = ''`),
+    index("thread_timeline_rows_message_idx")
+      .on(table.threadId, table.messageSeq, table.parentPath, table.position)
+      .where(sql`${table.messageSeq} IS NOT NULL`),
+    index("thread_timeline_rows_delegation_idx")
+      .on(table.threadId, table.delegationItemId)
+      .where(sql`${table.delegationItemId} IS NOT NULL`),
+  ],
 );
 
 export const threadDynamicContextFileStates = sqliteTable(
@@ -1034,6 +1292,7 @@ export const queuedThreadMessages = sqliteTable(
       .references(() => threads.id, { onDelete: "cascade" }),
     content: text("content").notNull(),
     senderThreadId: text("sender_thread_id"),
+    senderUserId: text("sender_user_id").references(() => users.id),
     origin: text("origin", { enum: threadCreateOriginValues }),
     originPluginId: text("origin_plugin_id"),
     requestedByInitiator: text("requested_by_initiator", {
@@ -1044,11 +1303,30 @@ export const queuedThreadMessages = sqliteTable(
     reasoningLevel: text("reasoning_level").notNull(),
     permissionMode: text("permission_mode").$type<PermissionMode>().notNull(),
     serviceTier: text("service_tier").notNull(),
+    executionInputSources: text("execution_input_sources", { mode: "json" })
+      .$type<
+        Partial<
+          Record<
+            | "providerId"
+            | "model"
+            | "reasoningLevel"
+            | "serviceTier"
+            | "permissionMode",
+            CallerExecutionInputSource
+          >
+        >
+      >()
+      .notNull()
+      .default(sql`'{}'`),
+    compactFirst: integer("compact_first", { mode: "boolean" })
+      .notNull()
+      .default(false),
     groupWithNext: integer("group_with_next", { mode: "boolean" })
       .notNull()
       .default(false),
     state: text("state", { enum: queuedMessageStateValues }).notNull(),
     sendAt: integer("send_at"),
+    recheckAt: integer("recheck_at"),
     waitingOn: text("waiting_on"),
     waitHolder: text("wait_holder").$type<QueuedMessageWaitHolder>(),
     failureReason: text("failure_reason"),
@@ -1091,6 +1369,9 @@ export const queuedThreadMessages = sqliteTable(
       table.sendAt,
       table.id,
     ),
+    index("queued_thread_messages_recheck_idx")
+      .on(table.state, table.recheckAt, table.id)
+      .where(sql`${table.recheckAt} IS NOT NULL`),
     index("queued_thread_messages_retry_idx").on(
       table.state,
       table.nextAttemptAt,
@@ -1144,6 +1425,8 @@ export const hostDaemonSessions = sqliteTable(
     hostName: text("host_name").notNull(),
     dataDir: text("data_dir").notNull(),
     protocolVersion: integer("protocol_version").notNull(),
+    routeProviderId: text("route_provider_id"),
+    routeKind: text("route_kind").$type<ServerRouteKind>(),
     heartbeatIntervalMs: integer("heartbeat_interval_ms").notNull(),
     leaseTimeoutMs: integer("lease_timeout_ms").notNull(),
     status: text("status").notNull(),

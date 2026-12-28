@@ -1,23 +1,22 @@
 import type {
-  PluginEnvironmentProviderCreateContext,
-  PluginEnvironmentProviderRestoreContext,
-  PluginEnvironmentProviderValidateContext,
-} from "@get-bb/plugin-sdk/environment-provider";
+  EnvironmentProviderCreateContext,
+  EnvironmentProviderRestoreContext,
+  EnvironmentProviderValidateContext,
+} from "@get-bb/plugin/experimental";
 import {
   createFakePluginHost,
   makeHostResponse,
-  makeThreadResponse,
-} from "@get-bb/plugin-sdk/testing";
+  startPlugin,
+} from "@get-bb/plugin/testing";
 import { describe, expect, it, vi } from "vitest";
 import { PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID } from "./provider-id.js";
 import plugin from "./server.js";
 
-type Environment =
-  PluginEnvironmentProviderRestoreContext["previous"]["environment"];
+type Environment = EnvironmentProviderRestoreContext["previous"]["environment"];
 type ThreadRow = { id: string; environmentId: string | null; status: string };
 
 const HOST = makeHostResponse({ id: "host-a", name: "Fake machine" });
-const PROJECT: PluginEnvironmentProviderCreateContext["project"] = {
+const PROJECT: EnvironmentProviderCreateContext["project"] = {
   id: "project-1",
   kind: "standard",
   name: "bb",
@@ -26,6 +25,8 @@ const PROJECT: PluginEnvironmentProviderCreateContext["project"] = {
   updatedAt: 1,
 };
 const CHECKOUT_PATH = "/checkouts/bb";
+const ATTACH = "svc.environment-project-checkout.checkout.attach";
+const INSPECT = "svc.environment-project-checkout.checkout.inspectCheckout";
 
 function environmentAt(path: string): Environment {
   return {
@@ -50,13 +51,13 @@ function environmentAt(path: string): Environment {
 async function validateWith(args: {
   environments: Environment[];
   threads: ThreadRow[];
-  inputs: PluginEnvironmentProviderValidateContext["inputs"];
+  inputs: EnvironmentProviderValidateContext["inputs"];
   inspectCheckout?: () => unknown;
 }) {
   const { bb, harness } = createFakePluginHost({
     pluginId: "environment-project-checkout",
     experimental_callHostRpc: (call) => {
-      if (call.method === "inspectCheckout" && args.inspectCheckout) {
+      if (call.method === INSPECT && args.inspectCheckout) {
         return args.inspectCheckout();
       }
       throw new Error(`unexpected host call ${call.method}`);
@@ -81,36 +82,23 @@ async function validateWith(args: {
       },
     },
   });
-  await plugin(bb);
+  await startPlugin(plugin, { bb });
   const provider = harness.registrations.environmentProviders.get(
     PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID,
   );
-  if (provider === undefined || provider.validate === null) {
-    throw new Error("the checkout provider registered no validate");
+  if (provider?.apiVersion !== 2 || provider.validate === null) {
+    throw new Error("the checkout provider registered no version-2 validate");
   }
   return provider.validate({
     project: PROJECT,
     host: HOST,
-    projectCheckout: { experimental_ownsPath: false, path: CHECKOUT_PATH },
+    projectCheckout: { ownsPath: false, path: CHECKOUT_PATH },
     gitRemote: null,
     inputs: args.inputs,
   });
 }
 
 describe("checkout provider validate", () => {
-  it("registers as Project checkout", async () => {
-    const { bb, harness } = createFakePluginHost({
-      pluginId: "environment-project-checkout",
-    });
-    await plugin(bb);
-
-    expect(
-      harness.registrations.environmentProviders.get(
-        PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID,
-      )?.displayName,
-    ).toBe("Project checkout");
-  });
-
   it("refuses a branch switch while another thread is live on the checkout", async () => {
     const decision = await validateWith({
       environments: [environmentAt(CHECKOUT_PATH)],
@@ -120,7 +108,7 @@ describe("checkout provider validate", () => {
     expect(decision).toEqual({
       action: "refuse",
       message:
-        "Cannot checkout branch while another thread is using this workspace",
+        "Cannot checkout branch while another thread is using this checkout",
     });
   });
 
@@ -142,7 +130,7 @@ describe("checkout provider validate", () => {
     expect(decision).toEqual({
       action: "refuse",
       message:
-        "Cannot checkout branch while another thread is using this workspace",
+        "Cannot checkout branch while another thread is using this checkout",
     });
   });
 
@@ -285,7 +273,7 @@ it.each([false, true])(
     const { bb, harness } = createFakePluginHost({
       pluginId: "environment-project-checkout",
       experimental_callHostRpc: (call) => {
-        if (call.method !== "attach") throw new Error("Unexpected host method");
+        if (call.method !== ATTACH) throw new Error("Unexpected host method");
         return {
           status: "attached",
           path: CHECKOUT_PATH,
@@ -296,22 +284,23 @@ it.each([false, true])(
       sdk: { environments: { list: () => [] }, threads: { list: () => [] } },
     });
     try {
-      await plugin(bb);
+      await startPlugin(plugin, { bb });
       const provider = harness.registrations.environmentProviders.get(
         PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID,
       );
-      if (!provider) throw new Error("Missing provider");
+      if (provider?.apiVersion !== 2) throw new Error("Missing provider");
       const result = await provider.create({
         project: PROJECT,
         host: HOST,
-        projectCheckout: { path: CHECKOUT_PATH, experimental_ownsPath: owned },
+        projectCheckout: { path: CHECKOUT_PATH, ownsPath: owned },
         gitRemote: null,
         inputs: {},
-        thread: makeThreadResponse(),
-        suggestedBranchName: "bb/test",
+        environment: { id: "env_test", name: null, projectId: PROJECT.id },
+        branchName: async () => "bb/test",
+        setup: async () => {},
+        adopt: async () => {},
         attempt: 1,
         pathKey: "fixture",
-        experimental_claimPath: async () => true,
         report: { step() {}, log() {} },
         signal: new AbortController().signal,
       });
@@ -326,87 +315,34 @@ it.each([false, true])(
   },
 );
 
-it.each(["branch", "timeout", "abort"] as const)(
-  "ends a blocked path claim on %s without attaching",
-  async (mode) => {
-    const hostCall = vi.fn(() => {
-      throw new Error("Unexpected host call");
-    });
+describe("checkout provider location", () => {
+  it.each([
+    [{ path: "/other/checkout" }, { path: "/other/checkout", reuse: true }],
+    [{}, { path: CHECKOUT_PATH, reuse: true }],
+    [
+      { branch: { kind: "new", baseBranch: "main" } },
+      { path: CHECKOUT_PATH, reuse: false },
+    ],
+    [
+      { path: CHECKOUT_PATH, branch: { kind: "existing", name: "main" } },
+      { path: CHECKOUT_PATH, reuse: false },
+    ],
+  ] as const)("locates %j at %j", async (inputs, expected) => {
     const { bb, harness } = createFakePluginHost({
       pluginId: "environment-project-checkout",
-      experimental_callHostRpc: hostCall,
     });
-    const controller = new AbortController();
-    const claim = vi.fn(async () => false);
-    try {
-      await plugin(bb);
-      const provider = harness.registrations.environmentProviders.get(
-        PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID,
-      );
-      if (!provider) throw new Error("Missing provider");
-      vi.useFakeTimers();
-      const result = provider.create({
-        project: PROJECT,
+    await startPlugin(plugin, { bb });
+    const provider = harness.registrations.environmentProviders.get(
+      PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID,
+    );
+    expect(
+      await provider?.locate?.({
         host: HOST,
-        projectCheckout: { path: CHECKOUT_PATH, experimental_ownsPath: false },
-        gitRemote: null,
-        inputs:
-          mode === "branch"
-            ? { branch: { kind: "existing", name: "release" } }
-            : {},
-        thread: makeThreadResponse(),
-        suggestedBranchName: "bb/test",
-        attempt: 1,
-        pathKey: "blocked",
-        experimental_claimPath: claim,
-        report: { step() {}, log() {} },
-        signal: controller.signal,
-      });
-      if (mode === "abort") {
-        const assertion = expect(result).rejects.toThrow();
-        controller.abort();
-        await assertion;
-      } else {
-        if (mode === "timeout") {
-          vi.setSystemTime(Date.now() + 15 * 60 * 1000);
-          await vi.advanceTimersByTimeAsync(50);
-        }
-        await expect(result).resolves.toMatchObject({
-          status: "failed",
-          message: "Workspace is being prepared by another thread",
-        });
-      }
-      expect(hostCall).not.toHaveBeenCalled();
-      if (mode === "branch") expect(claim).toHaveBeenCalledTimes(1);
-    } finally {
-      vi.useRealTimers();
-      await harness.lifecycle.dispose();
-    }
-  },
-);
-
-describe("checkout provider existing path", () => {
-  it.each([
-    [{ path: CHECKOUT_PATH }, CHECKOUT_PATH],
-    [{}, null],
-    [
-      { path: CHECKOUT_PATH, branch: { kind: "new", baseBranch: "main" } },
-      null,
-    ],
-    [{ path: CHECKOUT_PATH, branch: { kind: "existing", name: "main" } }, null],
-  ] as const)(
-    "reuses the recorded environment for %j: %s",
-    async (inputs, expected) => {
-      const { bb, harness } = createFakePluginHost({
-        pluginId: "environment-project-checkout",
-      });
-      await plugin(bb);
-      const provider = harness.registrations.environmentProviders.get(
-        PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID,
-      );
-      expect(provider?.experimental_existingPath?.(inputs)).toBe(expected);
-    },
-  );
+        projectCheckout: { path: CHECKOUT_PATH, ownsPath: false },
+        inputs,
+      }),
+    ).toEqual(expected);
+  });
 });
 
 describe("checkout provider merge base", () => {
@@ -428,8 +364,7 @@ describe("checkout provider merge base", () => {
       const { bb, harness } = createFakePluginHost({
         pluginId: "environment-project-checkout",
         experimental_callHostRpc: (call) => {
-          if (call.method !== "attach")
-            throw new Error("Unexpected host method");
+          if (call.method !== ATTACH) throw new Error("Unexpected host method");
           return {
             status: "attached",
             path: CHECKOUT_PATH,
@@ -440,25 +375,26 @@ describe("checkout provider merge base", () => {
         sdk: { environments: { list: () => [] }, threads: { list: () => [] } },
       });
       try {
-        await plugin(bb);
+        await startPlugin(plugin, { bb });
         const provider = harness.registrations.environmentProviders.get(
           PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID,
         );
-        if (!provider) throw new Error("Missing provider");
+        if (provider?.apiVersion !== 2) throw new Error("Missing provider");
         const result = await provider.create({
           project: PROJECT,
           host: HOST,
           projectCheckout: {
             path: CHECKOUT_PATH,
-            experimental_ownsPath: false,
+            ownsPath: false,
           },
           gitRemote: null,
           inputs,
-          thread: makeThreadResponse(),
-          suggestedBranchName: "bb/thread-branch",
+          environment: { id: "env_test", name: null, projectId: PROJECT.id },
+          branchName: async () => "bb/thread-branch",
+          setup: async () => {},
+          adopt: async () => {},
           attempt: 1,
           pathKey: "merge-base",
-          experimental_claimPath: async () => true,
           report: { step() {}, log() {} },
           signal: new AbortController().signal,
         });
@@ -477,7 +413,7 @@ describe("checkout provider merge base", () => {
 
 describe("restoring a destroyed checkout environment", () => {
   async function restoreWith(args: {
-    inputs: PluginEnvironmentProviderRestoreContext["inputs"];
+    inputs: EnvironmentProviderRestoreContext["inputs"];
     branchName: string | null;
     mergeBaseBranch?: string | null;
   }) {
@@ -485,7 +421,7 @@ describe("restoring a destroyed checkout environment", () => {
     const { bb, harness } = createFakePluginHost({
       pluginId: "environment-project-checkout",
       experimental_callHostRpc: (call) => {
-        if (call.method !== "attach") throw new Error("Unexpected host method");
+        if (call.method !== ATTACH) throw new Error("Unexpected host method");
         attachCalls.push(call.input);
         return {
           status: "attached",
@@ -497,22 +433,24 @@ describe("restoring a destroyed checkout environment", () => {
       sdk: { environments: { list: () => [] }, threads: { list: () => [] } },
     });
     try {
-      await plugin(bb);
+      await startPlugin(plugin, { bb });
       const provider = harness.registrations.environmentProviders.get(
         PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID,
       );
-      const restore = provider?.restore;
+      const restore = provider?.apiVersion === 2 ? provider.restore : null;
       if (!restore) throw new Error("Missing restore");
       const result = await restore({
         project: PROJECT,
         host: HOST,
-        projectCheckout: { path: CHECKOUT_PATH, experimental_ownsPath: false },
+        projectCheckout: { path: CHECKOUT_PATH, ownsPath: false },
         gitRemote: null,
         inputs: args.inputs,
-        thread: makeThreadResponse(),
+        environment: { id: "env_test", name: null, projectId: PROJECT.id },
+        branchName: async () => "bb/unused",
+        setup: async () => {},
+        adopt: async () => {},
         attempt: 2,
         pathKey: "restored",
-        experimental_claimPath: async () => true,
         previous: {
           environment: {
             ...environmentAt(CHECKOUT_PATH),

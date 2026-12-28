@@ -6,41 +6,6 @@ import {
 } from "../src/index.js";
 
 describe("fuzzyMatchPaths", () => {
-  it("returns the first limited paths for an empty query", () => {
-    const paths = ["src/a.ts", "src/b.ts", "src/c.ts"];
-
-    expect(
-      fuzzyMatchPaths({
-        items: paths,
-        query: "",
-        getPath: (path) => path,
-        limit: 2,
-      }).map((match) => match.item),
-    ).toEqual(["src/a.ts", "src/b.ts"]);
-  });
-
-  it("returns no matches for an empty item list", () => {
-    expect(
-      fuzzyMatchPaths({
-        items: [],
-        query: "prompt",
-        getPath: (path) => path,
-        limit: 8,
-      }),
-    ).toEqual([]);
-  });
-
-  it("returns no matches when the limit is zero", () => {
-    expect(
-      fuzzyMatchPaths({
-        items: ["src/a.ts"],
-        query: "a",
-        getPath: (path) => path,
-        limit: 0,
-      }),
-    ).toEqual([]);
-  });
-
   it("ranks direct filename and path-boundary matches first", () => {
     const paths = [
       "fixtures/generated/prompt-log.ts",
@@ -266,6 +231,39 @@ describe("fuzzyMatchPaths", () => {
     ]);
   });
 
+  it("breaks structured ties within each path and offsets shared matches locally", () => {
+    const matches = fuzzyMatchPaths({
+      items: ["pkg/ab/ab/c.ts", "x/abc/ab/c.ts", "x/ab/ab/c.ts"],
+      query: "ab/c",
+      getPath: (path) => path,
+      limit: 3,
+    });
+
+    expect(matches.map(({ item, positions }) => [item, positions])).toEqual([
+      ["x/abc/ab/c.ts", [6, 7, 9]],
+      ["x/ab/ab/c.ts", [2, 3, 8]],
+      ["pkg/ab/ab/c.ts", [4, 5, 10]],
+    ]);
+  });
+
+  it("keeps distinct items that share a path", () => {
+    const items = [
+      { root: "/work/app", path: "README.md" },
+      { root: "/work/docs", path: "README.md" },
+      { root: "/work/api", path: "README.md" },
+    ];
+    for (const query of ["readme", "README.md"]) {
+      expect(
+        fuzzyMatchPaths({
+          items,
+          query,
+          getPath: (item) => item.path,
+          limit: 10,
+        }).map((match) => match.item.root),
+      ).toEqual(["/work/app", "/work/docs", "/work/api"]);
+    }
+  });
+
   it("includes directory-prefix positions when matching a leaf query", () => {
     const matches = fuzzyMatchPaths({
       items: ["src/foo/util-helper.ts"],
@@ -356,7 +354,10 @@ describe("fuzzyMatchPaths", () => {
         limit: 16,
       });
 
-      expect(matches.map((match) => match.item), query).toEqual([path]);
+      expect(
+        matches.map((match) => match.item),
+        query,
+      ).toEqual([path]);
     }
   });
 
@@ -436,19 +437,6 @@ function getThreadSearchAliases(
 }
 
 describe("fuzzyMatchText", () => {
-  it("returns the first limited items for an empty query", () => {
-    const items = ["Alpha", "Beta", "Gamma"];
-
-    expect(
-      fuzzyMatchText({
-        items,
-        query: "",
-        getText: (item) => item,
-        limit: 2,
-      }).map((match) => match.item),
-    ).toEqual(["Alpha", "Beta"]);
-  });
-
   it("normalizes outer whitespace while preserving internal spacing", () => {
     const items = ["New thread", "New  thread", "Next thread"];
 

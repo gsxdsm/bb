@@ -3,8 +3,14 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
+import { startHost } from "@get-bb/plugin/testing/host";
+import {
+  BRANCH_REF_CASES,
+  createBranchRefFixture,
+} from "bb-environment-provider-host/testing/branch-ref-cases";
 import { afterEach, describe, expect, it } from "vitest";
+import { environmentHostProgressSchema } from "bb-environment-provider-host/progress";
+import { ProjectCheckout } from "./contract.js";
 import { createCheckoutHostEntry } from "./host.js";
 
 const execFileAsync = promisify(execFile);
@@ -39,15 +45,16 @@ async function createRepository(): Promise<{ repo: string; dataDir: string }> {
 }
 
 function createHarness(dataDir: string) {
-  return experimental_createHostEntryHarness(createCheckoutHostEntry(), {
-    experimental_paths: { dataDir, tempDir: join(dataDir, "tmp") },
+  const host = startHost(createCheckoutHostEntry(), {
+    paths: { dataDir, tempDir: join(dataDir, "tmp") },
   });
+  return { ...host.service(ProjectCheckout), host };
 }
 
 function progressText(harness: ReturnType<typeof createHarness>): string {
-  return harness
-    .experimental_getSignals()
-    .map((event) => event.payload.text)
+  return harness.host
+    .emitted(ProjectCheckout, "progress")
+    .map((payload) => environmentHostProgressSchema.parse(payload).text)
     .join("\n");
 }
 
@@ -63,7 +70,7 @@ describe("checkout host entry", () => {
   it("attaches to the checkout as it is", async () => {
     const { repo, dataDir } = await createRepository();
     const harness = createHarness(dataDir);
-    const result = await harness.experimental_call("attach", {
+    const result = await harness.attach({
       operationId: "plain",
       path: repo,
       branch: null,
@@ -75,7 +82,7 @@ describe("checkout host entry", () => {
       mergeBaseBranch: null,
     });
     expect(progressText(harness)).not.toContain("Using");
-    await harness.experimental_dispose();
+    await harness.host.stop();
   });
 
   it("switches to an existing branch and creates a new one from a base", async () => {
@@ -83,7 +90,7 @@ describe("checkout host entry", () => {
     await git(repo, "branch", "release");
     const harness = createHarness(dataDir);
 
-    const existing = await harness.experimental_call("attach", {
+    const existing = await harness.attach({
       operationId: "existing",
       path: repo,
       branch: { kind: "existing", name: "release" },
@@ -98,7 +105,7 @@ describe("checkout host entry", () => {
     );
     expect(progressText(harness)).toContain("Switched to branch release");
 
-    const created = await harness.experimental_call("attach", {
+    const created = await harness.attach({
       operationId: "new",
       path: repo,
       branch: { kind: "new", name: "bb/feature-thr_1", baseBranch: "main" },
@@ -112,7 +119,7 @@ describe("checkout host entry", () => {
       "bb/feature-thr_1",
     );
     expect(progressText(harness)).toContain("Created branch bb/feature-thr_1");
-    await harness.experimental_dispose();
+    await harness.host.stop();
   });
 
   it("takes a branch a fresh clone holds only as origin's from there", async () => {
@@ -127,7 +134,7 @@ describe("checkout host entry", () => {
     expect((await git(clone, "branch", "--list")).trim()).toBe("* main");
     const harness = createHarness(dataDir);
 
-    const created = await harness.experimental_call("attach", {
+    const created = await harness.attach({
       operationId: "new-from-origin",
       path: clone,
       branch: { kind: "new", name: "bb/feature-thr_2", baseBranch: "dev" },
@@ -145,7 +152,7 @@ describe("checkout host entry", () => {
       git(clone, "rev-parse", "--abbrev-ref", "bb/feature-thr_2@{upstream}"),
     ).rejects.toThrow();
 
-    const existing = await harness.experimental_call("attach", {
+    const existing = await harness.attach({
       operationId: "existing-from-origin",
       path: clone,
       branch: { kind: "existing", name: "release" },
@@ -160,7 +167,7 @@ describe("checkout host entry", () => {
         await git(clone, "rev-parse", "--abbrev-ref", "release@{upstream}")
       ).trim(),
     ).toBe("origin/release");
-    await harness.experimental_dispose();
+    await harness.host.stop();
   });
 
   it("resumes the same branch switch idempotently after restart", async () => {
@@ -168,17 +175,17 @@ describe("checkout host entry", () => {
     await git(repo, "branch", "release");
     const first = createHarness(dataDir);
     expect(
-      await first.experimental_call("attach", {
+      await first.attach({
         operationId: "same-path-key-1",
         path: repo,
         branch: { kind: "existing", name: "release" },
       }),
     ).toMatchObject({ status: "attached", branchName: "release" });
-    await first.experimental_dispose();
+    await first.host.stop();
 
     const restarted = createHarness(dataDir);
     expect(
-      await restarted.experimental_call("attach", {
+      await restarted.attach({
         operationId: "same-path-key-2",
         path: repo,
         branch: { kind: "existing", name: "release" },
@@ -187,7 +194,7 @@ describe("checkout host entry", () => {
     expect((await git(repo, "rev-parse", "--abbrev-ref", "HEAD")).trim()).toBe(
       "release",
     );
-    await restarted.experimental_dispose();
+    await restarted.host.stop();
   });
 
   it("refuses to switch branches over uncommitted changes", async () => {
@@ -195,7 +202,7 @@ describe("checkout host entry", () => {
     await git(repo, "branch", "release");
     await writeFile(join(repo, "README.md"), "edited\n");
     const harness = createHarness(dataDir);
-    const result = await harness.experimental_call("attach", {
+    const result = await harness.attach({
       operationId: "dirty",
       path: repo,
       branch: { kind: "existing", name: "release" },
@@ -207,7 +214,7 @@ describe("checkout host entry", () => {
     expect((await git(repo, "rev-parse", "--abbrev-ref", "HEAD")).trim()).toBe(
       "main",
     );
-    await harness.experimental_dispose();
+    await harness.host.stop();
   });
 
   async function divergeOnReadme(repo: string): Promise<void> {
@@ -220,15 +227,15 @@ describe("checkout host entry", () => {
 
   async function attachRelease(repo: string, dataDir: string) {
     const harness = createHarness(dataDir);
-    const inspection = await harness.experimental_call("inspectCheckout", {
+    const inspection = await harness.inspectCheckout({
       path: repo,
     });
-    const result = await harness.experimental_call("attach", {
+    const result = await harness.attach({
       operationId: "refused",
       path: repo,
       branch: { kind: "existing", name: "release" },
     });
-    await harness.experimental_dispose();
+    await harness.host.stop();
     return { inspection, result };
   }
 
@@ -241,7 +248,7 @@ describe("checkout host entry", () => {
     expect(result).toEqual({
       status: "failed",
       message:
-        "Cannot checkout branch while the workspace is on a detached HEAD",
+        "Cannot checkout branch while the checkout is on a detached HEAD",
     });
     await expect(
       git(repo, "symbolic-ref", "--quiet", "HEAD"),
@@ -300,7 +307,7 @@ describe("checkout host entry", () => {
     expect(result).toEqual({
       status: "failed",
       message:
-        "Cannot checkout branch while the workspace is on a detached HEAD",
+        "Cannot checkout branch while the checkout is on a detached HEAD",
     });
     await expect(git(repo, "status")).resolves.toContain("rebase in progress");
   });
@@ -309,29 +316,25 @@ describe("checkout host entry", () => {
     const { repo, dataDir } = await createRepository();
     await writeFile(join(repo, "README.md"), "edited\n");
     const harness = createHarness(dataDir);
-    expect(
-      await harness.experimental_call("inspectCheckout", { path: repo }),
-    ).toMatchObject({
+    expect(await harness.inspectCheckout({ path: repo })).toMatchObject({
       isGitRepo: true,
       checkout: { kind: "branch", branchName: "main" },
       hasUncommittedChanges: true,
       operation: { kind: "none" },
     });
     await git(repo, "checkout", "--detach", "HEAD");
-    expect(
-      await harness.experimental_call("inspectCheckout", { path: repo }),
-    ).toMatchObject({
+    expect(await harness.inspectCheckout({ path: repo })).toMatchObject({
       isGitRepo: true,
       checkout: { kind: "detached" },
       operation: { kind: "none" },
     });
-    await harness.experimental_dispose();
+    await harness.host.stop();
   });
 
   it("fails a plain attach on a missing directory", async () => {
     const { dataDir } = await createRepository();
     const harness = createHarness(dataDir);
-    const result = await harness.experimental_call("attach", {
+    const result = await harness.attach({
       operationId: "missing",
       path: join(dataDir, "nope"),
       branch: null,
@@ -340,6 +343,41 @@ describe("checkout host entry", () => {
       status: "failed",
       message: expect.stringContaining("does not exist"),
     });
-    await harness.experimental_dispose();
+    await harness.host.stop();
+  });
+});
+
+describe("new branch base resolution", () => {
+  it.each(BRANCH_REF_CASES)("$name", async (testCase) => {
+    const root = await mkdtemp(join(tmpdir(), "bb-checkout-base-ref-"));
+    temporaryRoots.push(root);
+    const repo = join(root, "repo");
+    const dataDir = join(root, "plugin-data");
+    await mkdir(repo, { recursive: true });
+    await mkdir(dataDir, { recursive: true });
+    const fixture = await createBranchRefFixture(repo, testCase);
+    const harness = createHarness(dataDir);
+    const result = await harness.attach({
+      operationId: "new-from-base",
+      path: repo,
+      branch: {
+        kind: "new",
+        name: "bb/new-thr_1",
+        baseBranch: testCase.requested,
+      },
+    });
+    await harness.host.stop();
+    if (fixture.expectedCommit === null) {
+      expect(result.status).toBe("failed");
+      return;
+    }
+    expect(result).toMatchObject({
+      status: "attached",
+      branchName: "bb/new-thr_1",
+      mergeBaseBranch: testCase.expected.ref,
+    });
+    expect((await git(repo, "rev-parse", "HEAD")).trim()).toBe(
+      fixture.expectedCommit,
+    );
   });
 });

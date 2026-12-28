@@ -3,6 +3,7 @@ import { useThreadQueuedMessages } from "./thread-panel-queries";
 import {
   infiniteQueryOptions,
   queryOptions,
+  skipToken,
   useInfiniteQuery,
   useQuery,
   useQueryClient,
@@ -14,12 +15,10 @@ import type {
   ThreadListResponse,
   ThreadPendingInteractionsResponse,
   ThreadResponse,
-  ThreadSearchResponse,
   ThreadWithIncludesResponse,
   ThreadTimelineReadResponse,
   ThreadTimelineResponse,
 } from "@bb/server-contract";
-import { useDebouncedValue } from "../useDebouncedValue";
 import {
   applyThreadTimelineDelta,
   isThreadTimelineDelta,
@@ -59,16 +58,14 @@ import {
   threadListQueryKey,
   threadPendingInteractionsQueryKey,
   threadQueryKey,
-  threadSearchQueryKey,
   threadTimelineQueryKey,
   threadsQueryKey,
 } from "./query-keys";
 import { ARCHIVED_THREADS_PAGE_SIZE } from "./archived-threads-page-size";
 import { ingestThreadDetailBootstrap } from "../cache-owners/thread-detail-cache-owner";
-import { clearThreadTimelineUnseenEvents } from "../cache-owners/thread-timeline-unseen-events";
 import {
+  applyFetchedThreadTimeline,
   resolveThreadTimelineSegmentLimit,
-  syncThreadTimelineSubscriptionTag,
 } from "../cache-owners/thread-timeline-push-owner";
 import { markStreamTrace } from "@/lib/stream-trace";
 import { THREAD_OPEN_CACHE_GC_MS } from "../cache-owners/thread-open-cache-owner";
@@ -80,13 +77,8 @@ export interface QueryOptions {
 }
 
 export const THREAD_LIST_STALE_TIME_MS = 10_000;
-const THREAD_SEARCH_STALE_TIME_MS = 10_000;
 const THREAD_DETAIL_STALE_TIME_MS = 5_000;
 const THREAD_MENTION_CANDIDATE_LIMIT = 200;
-const THREAD_SEARCH_DEBOUNCE_MS = 150;
-export const THREAD_SEARCH_LIMIT_PER_GROUP = 20;
-const THREAD_SEARCH_MIN_NON_WHITESPACE_CHARS = 2;
-
 interface ThreadDetailBootstrapQueryOptions extends QueryOptions {
   timelinePrefetch?: boolean;
 }
@@ -108,7 +100,7 @@ type ThreadPendingInteractionsQueryOptions = QueryOptions;
 
 interface UseThreadsFilters extends Omit<
   ThreadListFilters,
-  "archived" | "projectId"
+  "archived" | "limit" | "offset" | "projectId"
 > {
   archived: boolean;
   projectId?: string;
@@ -140,22 +132,6 @@ interface UseThreadMentionCandidatesResult {
   isLoading: boolean;
 }
 
-interface UseThreadSearchArgs {
-  active: boolean;
-  limitPerGroup?: number;
-  query: string;
-}
-
-export interface UseThreadSearchResult {
-  data: ThreadSearchResponse | undefined;
-  debouncedQuery: string;
-  hasSearchableQuery: boolean;
-  isDebouncing: boolean;
-  isError: boolean;
-  isFetching: boolean;
-  isLoading: boolean;
-}
-
 interface BuildThreadSubsetListFiltersArgs {
   filters: ProjectThreadSubsetFilters;
   projectId: string | undefined;
@@ -175,7 +151,7 @@ interface GetThreadMentionCandidatePlaceholderArgs {
 const THREAD_MENTION_CANDIDATE_FILTERS = {
   archived: false,
   limit: THREAD_MENTION_CANDIDATE_LIMIT,
-} satisfies UseThreadsFilters;
+} satisfies ThreadListFilters;
 
 function buildThreadSubsetListFilters({
   filters,
@@ -276,16 +252,6 @@ function getThreadMentionCandidatePlaceholder({
   return candidates.length > 0 ? candidates : undefined;
 }
 
-function countNonWhitespaceChars(value: string): number {
-  return value.replace(/\s/g, "").length;
-}
-
-export function hasThreadSearchableQuery(value: string): boolean {
-  return (
-    countNonWhitespaceChars(value) >= THREAD_SEARCH_MIN_NON_WHITESPACE_CHARS
-  );
-}
-
 export interface UseArchivedThreadsFilters {
   projectId?: string;
   kind?: ArchivedThreadsKindFilter;
@@ -337,24 +303,42 @@ export function useArchivedThreads(
   return useInfiniteQuery(archivedThreadsQueryOptions(filters, options));
 }
 
-export function useThreads(filters: UseThreadsFilters, options?: QueryOptions) {
-  const { projectId, ...rest } = filters;
-  const enabled = (options?.enabled ?? true) && Boolean(projectId);
-  useThreadListRealtimeSubscription({ enabled });
-  const queryKey =
-    enabled && projectId
-      ? threadListQueryKey({ ...rest, projectId })
-      : disabledThreadListQueryKey(projectId ? { ...rest, projectId } : rest);
+const LIST_EVERY_THREAD_PAGE_SIZE = 500;
 
+interface ListEveryThreadArgs extends Omit<
+  ThreadListFilters,
+  "limit" | "offset"
+> {
+  signal: AbortSignal;
+}
+
+async function listEveryThread(
+  args: ListEveryThreadArgs,
+): Promise<ThreadListResponse> {
+  const threads: ThreadListResponse = [];
+  for (let offset = 0; ; offset += LIST_EVERY_THREAD_PAGE_SIZE) {
+    const page = await sdk.threads.list({
+      ...args,
+      limit: LIST_EVERY_THREAD_PAGE_SIZE,
+      offset,
+    });
+    threads.push(...page);
+    if (page.length < LIST_EVERY_THREAD_PAGE_SIZE) return threads;
+  }
+}
+
+export function useThreads(filters: UseThreadsFilters, options?: QueryOptions) {
+  const enabled =
+    (options?.enabled ?? true) &&
+    Boolean(filters.projectId || filters.parentThreadId);
+  useThreadListRealtimeSubscription({ enabled });
   return useQuery<ThreadListResponse>({
-    queryKey,
-    queryFn: ({ signal }) =>
-      sdk.threads.list({
-        ...rest,
-        projectId: requireThreadId(projectId ?? "", "useThreads"),
-        signal,
-      }),
-    enabled,
+    queryKey: enabled
+      ? threadListQueryKey(filters)
+      : disabledThreadListQueryKey(filters),
+    queryFn: enabled
+      ? ({ signal }) => listEveryThread({ ...filters, signal })
+      : skipToken,
     staleTime: THREAD_LIST_STALE_TIME_MS,
   });
 }
@@ -466,7 +450,7 @@ export function childThreadsFallbackQueryOptions({
         ? threadListQueryKey({ archived: false, parentThreadId })
         : disabledThreadListQueryKey({ archived: false }),
     queryFn: ({ signal }) =>
-      sdk.threads.list({
+      listEveryThread({
         archived: false,
         parentThreadId: requireThreadId(
           parentThreadId ?? "",
@@ -508,7 +492,6 @@ export function useProjectThreadSubset({
   filters,
   projectId,
 }: UseProjectThreadSubsetArgs): UseProjectThreadSubsetResult {
-  const queryClient = useQueryClient();
   const enabled = (enabledOption ?? true) && Boolean(projectId);
   useThreadListRealtimeSubscription({ enabled });
   const { hasParent, parentThreadId } = filters;
@@ -518,21 +501,15 @@ export function useProjectThreadSubset({
       : disabledThreadListQueryKey(
           projectId ? { archived: false, projectId } : { archived: false },
         );
-  const activeProjectThreadListIsCached =
-    enabled &&
-    projectId !== undefined &&
-    queryClient.getQueryData<ThreadListResponse>(
-      threadListQueryKey({ archived: false, projectId }),
-    ) !== undefined;
   const activeProjectThreadsQuery = useQuery<ThreadListResponse>({
     queryKey: activeProjectThreadListQueryKey,
     queryFn: ({ signal }) =>
-      sdk.threads.list({
+      listEveryThread({
         archived: false,
         projectId: requireThreadId(projectId ?? "", "useProjectThreadSubset"),
         signal,
       }),
-    enabled: enabled && activeProjectThreadListIsCached,
+    enabled: (query) => enabled && query.state.data !== undefined,
     staleTime: THREAD_LIST_STALE_TIME_MS,
   });
   const hasActiveProjectThreadList =
@@ -626,45 +603,6 @@ export function useThreadMentionCandidates({
   });
 }
 
-export function useThreadSearch({
-  active,
-  limitPerGroup = THREAD_SEARCH_LIMIT_PER_GROUP,
-  query,
-}: UseThreadSearchArgs): UseThreadSearchResult {
-  const debouncedRawQuery = useDebouncedValue(query, THREAD_SEARCH_DEBOUNCE_MS);
-  const trimmedQuery = query.trim();
-  const debouncedQuery = debouncedRawQuery.trim();
-  const liveQueryIsSearchable = hasThreadSearchableQuery(trimmedQuery);
-  const hasSearchableQuery = hasThreadSearchableQuery(debouncedQuery);
-  const isDebouncing =
-    active && liveQueryIsSearchable && trimmedQuery !== debouncedQuery;
-  const enabled = active && liveQueryIsSearchable && hasSearchableQuery;
-  const threadSearchQuery = useQuery<ThreadSearchResponse>({
-    queryKey: threadSearchQueryKey({
-      limitPerGroup,
-      query: debouncedQuery,
-    }),
-    queryFn: ({ signal }) =>
-      sdk.threads.search({
-        limitPerGroup: String(limitPerGroup),
-        query: debouncedQuery,
-        signal,
-      }),
-    enabled,
-    staleTime: THREAD_SEARCH_STALE_TIME_MS,
-  });
-
-  return {
-    data: threadSearchQuery.data,
-    debouncedQuery,
-    hasSearchableQuery,
-    isDebouncing,
-    isError: threadSearchQuery.isError,
-    isFetching: threadSearchQuery.isFetching,
-    isLoading: threadSearchQuery.isLoading,
-  };
-}
-
 export function threadQueryOptions(
   queryClient: QueryClient,
   id: string,
@@ -710,6 +648,7 @@ function liftThreadListPlaceholder(
     canRestoreEnvironment: false,
     canEditMessages: false,
     canSpawnChild: false,
+    failedTurn: null,
     queuedMessageCount: 0,
   };
 }
@@ -754,6 +693,17 @@ export function threadDetailBootstrapQueryOptions(
     retry: shouldRetryTransientReadQuery,
     retryDelay: TRANSIENT_READ_RETRY_DELAY_MS,
   });
+}
+
+export function startThreadOpenReads(
+  queryClient: QueryClient,
+  threadId: string,
+): void {
+  void queryClient.prefetchQuery(
+    threadDetailBootstrapQueryOptions(queryClient, threadId, {
+      timelinePrefetch: true,
+    }),
+  );
 }
 
 export function useThreadDetailBootstrap(
@@ -846,8 +796,7 @@ export async function fetchThreadTimeline({
   const pushed = queryClient.getQueryData<ThreadTimelineResponse>(queryKey);
   const timeline =
     pushed !== undefined && pushed.maxSeq > merged.maxSeq ? pushed : merged;
-  clearThreadTimelineUnseenEvents(queryClient, threadId, timeline.maxSeq);
-  syncThreadTimelineSubscriptionTag(queryClient, threadId, timeline.tag);
+  applyFetchedThreadTimeline(queryClient, threadId, timeline);
   markStreamTrace("bb:timeline-applied", {
     threadId,
     maxSeq: timeline.maxSeq,

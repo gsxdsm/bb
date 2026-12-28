@@ -1,12 +1,14 @@
 import { useState } from "react";
+import { useAtom, useAtomValue } from "jotai";
 import { Link } from "react-router-dom";
 import type { ProviderInfo } from "@bb/domain";
-import { Button } from "@bb/shared-ui/button";
+import { Button, buttonVariants } from "@bb/shared-ui/button";
 import {
   HoverCard,
   HoverCardContent,
   HoverCardTrigger,
 } from "@bb/shared-ui/hover-card";
+import { ActivityMotion } from "@bb/shared-ui/activity-motion";
 import { Icon } from "@bb/shared-ui/icon";
 import { Popover, PopoverContent, PopoverTrigger } from "@bb/shared-ui/popover";
 import { useResponsiveOverlayBehavior } from "@bb/shared-ui/responsive-overlay";
@@ -15,41 +17,45 @@ import { formatAppUpdateRevision } from "@/components/app-update/app-update-pres
 import { useStartAppUpdate } from "@/components/app-update/useStartAppUpdate";
 import { PluginIcon } from "@/components/plugin/PluginIcon";
 import { useProviderCliInstallRunner } from "@/components/provider-cli/provider-cli-install";
-import { resolveReleaseUpdateVersion } from "@/components/settings/release-notes-model";
-import { ProviderIconMark } from "@/components/settings/ProviderIconMark";
+import { resolveReleaseUpdateVersion } from "@/components/app-update/release-notes-model";
+import { ProviderIconMark } from "@/components/plugin/ProviderIconMark";
 import { BbLogo } from "@/components/ui/bb-logo";
 import { SIDEBAR_FOOTER_ACTION_CLASS } from "@bb/shared-ui/sidebar-row-classes";
 import { SidebarMenuButton, SidebarMenuItem } from "@/components/ui/sidebar.js";
 import { useAppUpdateStatus } from "@/hooks/queries/app-update-queries";
 import { usePluginUpdateJobs } from "@/hooks/queries/plugin-update-job-queries";
-import {
-  useSystemConfig,
-  useSystemProviders,
-} from "@/hooks/queries/system-queries";
+import { useSystemProviders } from "@/hooks/queries/system-queries";
 import { useDesktopUpdateInfo } from "@/hooks/useDesktopUpdateInfo";
 import { useMachineAttention } from "@/hooks/useMachineAttention";
 import { useStartPluginUpdates } from "@/hooks/useStartPluginUpdates";
 import { useUpdateInventory } from "@/hooks/useUpdateInventory";
+import { RECOMMENDED_MOBILE_APP } from "@/lib/native-shell/mobile-app-update";
 import { getProviderIconInfo } from "@/lib/provider-icon";
-import { getSettingsRoutePath } from "@/lib/route-paths";
 import {
   buildSidebarUpdateModel,
-  sidebarUpdateModelIsEmpty,
   type SidebarBbUpdate,
+  type SidebarMobileAppUpdate,
   type SidebarUpdateModel,
   type SidebarUpdateRow,
 } from "./sidebar-update-model";
+import {
+  showProviderCliUpdatesAtom,
+  skippedSidebarUpdatesAtom,
+} from "./sidebar-update-preferences";
+import { getSettingsTargetPath } from "@/lib/settings-sections";
 
-interface SidebarUpdatesBadgeProps {
+export interface SidebarUpdatesBadgeProps {
   onNavigate?: () => void;
 }
 
 export function SidebarUpdatesBadge({ onNavigate }: SidebarUpdatesBadgeProps) {
   const inventory = useUpdateInventory();
+  const showProviderCliUpdates = useAtomValue(showProviderCliUpdatesAtom);
+  const [skippedFingerprints, setSkippedFingerprints] = useAtom(
+    skippedSidebarUpdatesAtom,
+  );
   const providers = useSystemProviders().data;
   const appUpdate = useAppUpdateStatus().data;
-  const updateWhenIdle =
-    useSystemConfig().data?.experiments.updateWhenIdle === true;
   const { desktopApi, isDesktop } = useDesktopUpdateInfo();
   const providerJobs = useProviderCliInstallRunner();
   const pluginJobs = usePluginUpdateJobs().data ?? [];
@@ -68,8 +74,10 @@ export function SidebarUpdatesBadge({ onNavigate }: SidebarUpdatesBadgeProps) {
       appUpdate.desktopUpdateSupported === true);
   const desktopCanRelaunch =
     inventory.desktopUpdateReady && desktopApi !== null;
+  const bbNeedsAttention =
+    inventory.appUpdateAvailable || inventory.desktopUpdateReady;
   const bb: SidebarBbUpdate | null =
-    inventory.appUpdateAvailable || inventory.desktopUpdateReady
+    bbNeedsAttention || serverCanApply
       ? {
           version:
             appUpdate?.available != null
@@ -86,18 +94,23 @@ export function SidebarUpdatesBadge({ onNavigate }: SidebarUpdatesBadgeProps) {
               : (inventory.desktopInfo?.version ??
                 inventory.systemVersion?.currentVersion ??
                 null),
-          installsWhenIdle:
-            serverCanApply && updateWhenIdle && appUpdate.autoUpdate,
+          installsWhenIdle: serverCanApply && appUpdate.autoUpdate,
           restarting:
             appUpdate !== undefined && appUpdate.activity.phase !== "idle",
-          restartLabel:
-            serverCanApply || desktopCanRelaunch ? "Restart now" : null,
+          canRestart: serverCanApply || desktopCanRelaunch,
         }
       : null;
   const model = buildSidebarUpdateModel({
     bb,
+    bbFingerprint:
+      bb === null || !bbNeedsAttention
+        ? null
+        : `bb:${appUpdate?.available?.version ?? bb.version ?? "unknown"}`,
+    mobileApp: inventory.mobileApp,
+    skippedFingerprints,
     machines: inventory.machines,
     plugins: inventory.plugins,
+    showProviderCliUpdates,
     providerJobs,
     pluginJobs,
   });
@@ -122,7 +135,6 @@ export function SidebarUpdatesBadge({ onNavigate }: SidebarUpdatesBadgeProps) {
     }
   }
 
-  const showUpdates = !sidebarUpdateModelIsEmpty(model);
   return (
     <>
       {machineAttention.label !== null ? (
@@ -141,7 +153,7 @@ export function SidebarUpdatesBadge({ onNavigate }: SidebarUpdatesBadgeProps) {
             )}
           >
             <Link
-              to={getSettingsRoutePath("machines")}
+              to={getSettingsTargetPath({ section: "machines" })}
               onClick={() => {
                 machineAttention.acknowledge();
                 onNavigate?.();
@@ -153,7 +165,7 @@ export function SidebarUpdatesBadge({ onNavigate }: SidebarUpdatesBadgeProps) {
           </SidebarMenuButton>
         </SidebarMenuItem>
       ) : null}
-      {showUpdates ? (
+      {model.visible ? (
         <SidebarMenuItem
           className={cn(
             "shrink-0",
@@ -167,6 +179,7 @@ export function SidebarUpdatesBadge({ onNavigate }: SidebarUpdatesBadgeProps) {
             onNavigate={onNavigate}
             onUpdateAll={updateAll}
             onRestartBb={restartBb}
+            onSkip={() => setSkippedFingerprints(model.fingerprints)}
           />
           {appUpdateStart.confirmDialog}
         </SidebarMenuItem>
@@ -177,7 +190,10 @@ export function SidebarUpdatesBadge({ onNavigate }: SidebarUpdatesBadgeProps) {
 
 export function sidebarUpdateButtonLabel(model: SidebarUpdateModel): string {
   if (model.updating) return "Updating";
-  const count = model.rows.length + (model.bb === null ? 0 : 1);
+  const count =
+    model.rows.length +
+    (model.bb === null ? 0 : 1) +
+    (model.mobileApp === null ? 0 : 1);
   return count === 1 ? "1 update available" : `${count} updates available`;
 }
 
@@ -188,6 +204,7 @@ interface SidebarUpdateButtonProps {
   onNavigate?: () => void;
   onUpdateAll: () => void;
   onRestartBb: () => void;
+  onSkip: () => void;
 }
 
 export function SidebarUpdateButton({
@@ -197,14 +214,16 @@ export function SidebarUpdateButton({
   onNavigate,
   onUpdateAll,
   onRestartBb,
+  onSkip,
 }: SidebarUpdateButtonProps) {
   const { supportsHover } = useResponsiveOverlayBehavior();
-  const [tapOpen, setTapOpen] = useState(false);
+  const [open, setOpen] = useState(false);
   const label = sidebarUpdateButtonLabel(model);
   const icon = (
-    <Icon
-      name={model.updating ? "Loading" : "Download"}
-      className={cn(model.updating && "animate-spin")}
+    <ActivityMotion
+      motion="spin"
+      active={model.updating}
+      icon={model.updating ? "Loading" : "Download"}
     />
   );
   const cardBody = (
@@ -213,17 +232,21 @@ export function SidebarUpdateButton({
       providers={providers}
       restartPending={restartPending}
       onDetails={() => {
-        setTapOpen(false);
+        setOpen(false);
         onNavigate?.();
       }}
       onUpdateAll={onUpdateAll}
       onRestartBb={onRestartBb}
+      onSkip={() => {
+        setOpen(false);
+        onSkip();
+      }}
     />
   );
 
   if (!supportsHover) {
     return (
-      <Popover open={tapOpen} onOpenChange={setTapOpen}>
+      <Popover open={open} onOpenChange={setOpen}>
         <PopoverTrigger asChild>
           <SidebarMenuButton
             aria-label={label}
@@ -240,7 +263,7 @@ export function SidebarUpdateButton({
           sideOffset={8}
           mobileTitle="Updates"
           data-testid="sidebar-update-card"
-          className="w-76 p-3 text-xs"
+          className={UPDATE_CARD_CLASS}
         >
           {cardBody}
         </PopoverContent>
@@ -249,11 +272,16 @@ export function SidebarUpdateButton({
   }
 
   return (
-    <HoverCard openDelay={150} closeDelay={200}>
+    <HoverCard
+      open={open}
+      onOpenChange={setOpen}
+      openDelay={150}
+      closeDelay={200}
+    >
       <HoverCardTrigger asChild>
         <SidebarMenuButton asChild className={UPDATE_BUTTON_CLASS}>
           <Link
-            to={getSettingsRoutePath("updates")}
+            to={getSettingsTargetPath({ section: "updates" })}
             onClick={onNavigate}
             aria-label={label}
             data-testid="sidebar-update-button"
@@ -267,8 +295,9 @@ export function SidebarUpdateButton({
         side="top"
         align="end"
         sideOffset={8}
+        hideWhenDetached
         data-testid="sidebar-update-card"
-        className="w-76 p-3 text-xs"
+        className={UPDATE_CARD_CLASS}
       >
         {cardBody}
       </HoverCardContent>
@@ -276,11 +305,46 @@ export function SidebarUpdateButton({
   );
 }
 
+const UPDATE_CARD_CLASS =
+  "w-76 p-3 text-xs max-md:pointer-coarse:px-4 max-md:pointer-coarse:pb-4";
+
+const UPDATE_CARD_ICON_CLASS = "size-3.5 max-md:pointer-coarse:size-4";
+
+const UPDATE_CARD_LINK_CLASS = cn(
+  "shrink-0 cursor-pointer text-muted-foreground underline decoration-border underline-offset-3 hover:text-foreground hover:decoration-current",
+  "max-md:pointer-coarse:-my-3 max-md:pointer-coarse:py-3",
+);
+
+const UPDATE_CARD_BUTTON_CLASS =
+  "mt-3 h-7 w-full max-md:pointer-coarse:mt-4 max-md:pointer-coarse:h-9";
+
 const UPDATE_BUTTON_CLASS = cn(
   SIDEBAR_FOOTER_ACTION_CLASS,
   "rounded-full bg-sidebar-accent text-sidebar-foreground [&>[data-icon-root]]:opacity-100",
   "hover:bg-sidebar-border hover:text-sidebar-foreground active:bg-sidebar-border",
 );
+
+export function sidebarUpdateAllLabel(model: SidebarUpdateModel): string {
+  if (model.startableCount === 0) return "Updating…";
+  if (model.retryOnly) return "Try again";
+  const startable = model.rows.filter((row) =>
+    row.kind === "provider" ? row.start !== null : row.startable,
+  );
+  const count = startable.length;
+  const hasProviders = startable.some((row) => row.kind === "provider");
+  const hasPlugins = startable.some((row) => row.kind === "plugin");
+  const noun =
+    hasProviders && hasPlugins
+      ? "CLIs and plugins"
+      : hasProviders
+        ? count === 1
+          ? "agent CLI"
+          : "agent CLIs"
+        : count === 1
+          ? "plugin"
+          : "plugins";
+  return `Update ${String(count)} ${noun}`;
+}
 
 function SidebarUpdateCardBody({
   model,
@@ -289,6 +353,7 @@ function SidebarUpdateCardBody({
   onDetails,
   onUpdateAll,
   onRestartBb,
+  onSkip,
 }: {
   model: SidebarUpdateModel;
   providers: readonly ProviderInfo[] | null;
@@ -296,9 +361,31 @@ function SidebarUpdateCardBody({
   onDetails: () => void;
   onUpdateAll: () => void;
   onRestartBb: () => void;
+  onSkip: () => void;
 }) {
   return (
     <>
+      <div className="mb-3 flex items-center gap-3 max-md:pointer-coarse:mb-4">
+        <span className="min-w-0 flex-1 truncate font-medium text-foreground">
+          {sidebarUpdateButtonLabel(model)}
+        </span>
+        <Link
+          to={getSettingsTargetPath({ section: "updates" })}
+          onClick={onDetails}
+          className={UPDATE_CARD_LINK_CLASS}
+        >
+          Details
+        </Link>
+        {model.updating ? null : (
+          <button
+            type="button"
+            onClick={onSkip}
+            className={UPDATE_CARD_LINK_CLASS}
+          >
+            Skip
+          </button>
+        )}
+      </div>
       {model.bb === null ? null : (
         <SidebarBbUpdateSection
           bb={model.bb}
@@ -306,44 +393,78 @@ function SidebarUpdateCardBody({
           onRestart={onRestartBb}
         />
       )}
-      {model.bb !== null && model.rows.length > 0 ? (
-        <div className="-mx-3 my-3 border-t border-border" />
+      {model.bb !== null && model.mobileApp !== null ? (
+        <SidebarUpdateCardDivider />
+      ) : null}
+      {model.mobileApp === null ? null : (
+        <SidebarMobileAppUpdateSection mobileApp={model.mobileApp} />
+      )}
+      {(model.bb !== null || model.mobileApp !== null) &&
+      model.rows.length > 0 ? (
+        <SidebarUpdateCardDivider />
       ) : null}
       {model.rows.length === 0 ? null : (
-        <ul className="space-y-0.5" aria-label="Updates">
-          {model.rows.map((row) => (
-            <SidebarUpdateRowItem
-              key={row.key}
-              row={row}
-              providers={providers}
-            />
-          ))}
-        </ul>
-      )}
-      <div className="mt-3 flex gap-2">
-        <Button asChild variant="outline" size="sm" className="h-7 flex-1">
-          <Link to={getSettingsRoutePath("updates")} onClick={onDetails}>
-            Details
-          </Link>
-        </Button>
-        {model.rows.length === 0 ? null : (
+        <>
+          <ul className="space-y-0.5" aria-label="Updates">
+            {model.rows.map((row) => (
+              <SidebarUpdateRowItem
+                key={row.key}
+                row={row}
+                providers={providers}
+              />
+            ))}
+          </ul>
           <Button
             size="sm"
-            className="h-7 flex-1"
+            className={UPDATE_CARD_BUTTON_CLASS}
             disabled={model.startableCount === 0}
             onClick={onUpdateAll}
           >
-            {model.startableCount === 0
-              ? "Updating…"
-              : model.retryOnly
-                ? "Try again"
-                : model.startableCount === model.rows.length
-                  ? "Update all"
-                  : `Update ${String(model.startableCount)}`}
+            {sidebarUpdateAllLabel(model)}
           </Button>
-        )}
-      </div>
+        </>
+      )}
     </>
+  );
+}
+
+function SidebarUpdateCardDivider() {
+  return (
+    <div className="-mx-3 my-3 border-t border-border max-md:pointer-coarse:-mx-4" />
+  );
+}
+
+function SidebarMobileAppUpdateSection({
+  mobileApp,
+}: {
+  mobileApp: SidebarMobileAppUpdate;
+}) {
+  return (
+    <section aria-label="bb app update">
+      <div className="flex items-center gap-1.5 max-md:pointer-coarse:gap-2">
+        <BbLogo className={UPDATE_CARD_ICON_CLASS} />
+        <span className="text-sm font-medium max-md:pointer-coarse:text-base">
+          Update the bb app
+        </span>
+        <span className="truncate text-muted-foreground tabular-nums">
+          {mobileApp.installedLabel}
+        </span>
+      </div>
+      <p className="mt-2 text-muted-foreground">
+        {RECOMMENDED_MOBILE_APP.updateReason}
+      </p>
+      <a
+        href={mobileApp.downloadUrl}
+        target="_blank"
+        rel="noopener noreferrer"
+        className={cn(
+          buttonVariants({ variant: "outline", size: "sm" }),
+          UPDATE_CARD_BUTTON_CLASS,
+        )}
+      >
+        Get the latest app
+      </a>
+    </section>
   );
 }
 
@@ -358,21 +479,24 @@ function SidebarBbUpdateSection({
 }) {
   return (
     <section aria-label="bb update">
-      <div className="flex items-center gap-1.5">
-        <BbLogo className="size-3.5" />
-        <span className="text-sm font-medium">
+      <div className="flex items-center gap-1.5 max-md:pointer-coarse:gap-2">
+        <BbLogo className={UPDATE_CARD_ICON_CLASS} />
+        <span className="text-sm font-medium max-md:pointer-coarse:text-base">
           {bb.version === null ? "bb update" : `bb ${bb.version}`}
         </span>
         {bb.currentVersion === null || bb.version === null ? null : (
-          <span className="truncate font-mono text-muted-foreground">
+          <span className="truncate text-muted-foreground tabular-nums">
             from {bb.currentVersion}
           </span>
         )}
       </div>
-      <div className="mt-2 flex items-center gap-1.5 text-muted-foreground">
-        <Icon
-          name={bb.restarting ? "Loading" : "Clock"}
-          className={cn("size-3 shrink-0", bb.restarting && "animate-spin")}
+      <div className="mt-2 flex items-center gap-1.5 text-muted-foreground max-md:pointer-coarse:gap-2">
+        <ActivityMotion
+          motion="spin"
+          active={bb.restarting}
+          icon={bb.restarting ? "Loading" : "Clock"}
+          className="shrink-0 max-md:pointer-coarse:size-3.5"
+          iconClassName="size-3"
         />
         <span className="min-w-0 flex-1 truncate">
           {bb.restarting
@@ -381,17 +505,18 @@ function SidebarBbUpdateSection({
               ? "Installs itself when you're idle"
               : "Installs when bb restarts"}
         </span>
-        {bb.restartLabel === null || bb.restarting ? null : (
-          <button
-            type="button"
-            disabled={restartPending}
-            onClick={onRestart}
-            className="shrink-0 cursor-pointer text-foreground underline decoration-muted-foreground/60 underline-offset-3 hover:decoration-current disabled:opacity-50"
-          >
-            {bb.restartLabel}
-          </button>
-        )}
       </div>
+      {!bb.canRestart || bb.restarting ? null : (
+        <Button
+          variant="outline"
+          size="sm"
+          className={UPDATE_CARD_BUTTON_CLASS}
+          disabled={restartPending}
+          onClick={onRestart}
+        >
+          Restart bb now
+        </Button>
+      )}
     </section>
   );
 }
@@ -408,11 +533,16 @@ function SidebarUpdateRowItem({
       data-update-row={row.key}
       data-state={row.state}
       className={cn(
-        "flex h-6 items-center gap-2",
+        "flex h-6 items-center gap-2 max-md:pointer-coarse:h-8",
         row.state === "failed" && "text-muted-foreground",
       )}
     >
-      <span className="flex size-3.5 shrink-0 items-center justify-center">
+      <span
+        className={cn(
+          UPDATE_CARD_ICON_CLASS,
+          "flex shrink-0 items-center justify-center",
+        )}
+      >
         {row.kind === "provider" ? (
           <SidebarProviderMark
             providerId={row.provider}
@@ -423,7 +553,7 @@ function SidebarUpdateRowItem({
             pluginId={row.pluginId}
             icon={row.icon}
             fallbackIcon="Plug02"
-            className="size-3.5"
+            className={UPDATE_CARD_ICON_CLASS}
           />
         )}
       </span>
@@ -431,7 +561,11 @@ function SidebarUpdateRowItem({
       <span className="ml-auto flex shrink-0 items-center gap-1 text-muted-foreground tabular-nums">
         {row.state === "updating" ? (
           <>
-            <Icon name="Loading" className="size-3 animate-spin" />
+            <ActivityMotion
+              motion="spin"
+              icon="Loading"
+              iconClassName="size-3"
+            />
             Updating
           </>
         ) : row.state === "failed" ? (
@@ -456,12 +590,12 @@ function SidebarProviderMark({
   const iconInfo = getProviderIconInfo("agent", providerId, provider);
   if (iconInfo === undefined) return null;
   return provider === null ? (
-    <iconInfo.icon className="size-3.5" />
+    <iconInfo.icon className={UPDATE_CARD_ICON_CLASS} />
   ) : (
     <ProviderIconMark
       provider={provider}
       icon={iconInfo.icon}
-      className="size-3.5"
+      className={UPDATE_CARD_ICON_CLASS}
     />
   );
 }

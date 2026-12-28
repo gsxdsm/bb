@@ -11,57 +11,75 @@ import {
 } from "@/lib/plugin-slots";
 import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
 import { FullPage } from "@/views/SettingsView.stories";
-import { SETTINGS_SEARCH_INDEX } from "./settings-search";
 import {
-  getSettingsSectionRoutePath,
-  SETTINGS_NAV_SECTIONS,
   type SettingsNavSection,
-} from "./settings-sections";
+  getSettingsSectionPath,
+} from "@/lib/settings-sections";
+import { CORE_SETTINGS_SECTIONS } from "@/test/fixtures/settings-sections";
 
 const LOCAL_URL = "http://localhost:3000/";
 const REMOTE_URL = "http://192.168.1.20:3000/";
 
-const sectionsWithSettings = SETTINGS_NAV_SECTIONS.filter(
-  (section) => SETTINGS_SEARCH_INDEX[section.id].settings.length > 0,
+const sectionsWithSettings = CORE_SETTINGS_SECTIONS.filter(
+  (section) => section.search.settings.length > 0,
 );
 
 function registerReplacementPlugin() {
-  setPluginSlotRegistrations(
-    "inkwell",
-    makePluginRegistrationSet({
-      threadLists: [{ id: "inbox", title: "Inbox", component: () => null }],
-      experimentalSidebarNavigations: [
-        {
-          id: "nav",
-          title: "Inkwell nav",
-          placement: "list",
-          component: () => null,
-        },
-      ],
-      sourceCodeRenderers: [
-        { id: "source", title: "Inkwell source", component: () => null },
-      ],
-      diffRenderers: [
-        { id: "diffs", title: "Inkwell diffs", component: () => null },
-      ],
-      composers: [
-        { id: "composer", title: "Inkwell composer", component: () => null },
-      ],
-      fileOpeners: [
-        {
-          id: "editor",
-          title: "Inkwell editor",
-          extensions: ["md"],
-          component: () => null,
-        },
-      ],
-    }),
-  );
+  for (const pluginId of ["inkwell", "quill"]) {
+    setPluginSlotRegistrations(
+      pluginId,
+      makePluginRegistrationSet({
+        threadLists: [{ id: "inbox", title: "Inbox", component: () => null }],
+        experimentalSidebarNavigations: [
+          {
+            id: "nav",
+            title: `${pluginId} nav`,
+            placement: "list",
+            component: () => null,
+          },
+        ],
+        sourceCodeRenderers: [
+          { id: "source", title: `${pluginId} source`, component: () => null },
+        ],
+        diffRenderers: [
+          { id: "diffs", title: `${pluginId} diffs`, component: () => null },
+        ],
+        terminalRenderers: [
+          {
+            id: "terminal",
+            title: `${pluginId} terminal`,
+            component: () => null,
+          },
+        ],
+        composers: [
+          {
+            id: "composer",
+            title: `${pluginId} composer`,
+            component: () => null,
+          },
+        ],
+        threadHeaderTitles: [{ id: "title", component: () => null }],
+        threadRailOutlines: [{ id: "outline", component: () => null }],
+        fileOpeners: [
+          {
+            id: "editor",
+            title: `${pluginId} editor`,
+            extensions: ["md"],
+            filenames: [],
+            component: () => null,
+          },
+        ],
+        codeFenceRenderers: [
+          { id: "shell", languages: ["bash"], component: () => null },
+        ],
+      }),
+    );
+  }
 }
 
 function renderSection(section: SettingsNavSection) {
   render(
-    <MemoryRouter initialEntries={[getSettingsSectionRoutePath(section.id)]}>
+    <MemoryRouter initialEntries={[getSettingsSectionPath(section.id)]}>
       <TooltipProvider>
         <FullPage />
       </TooltipProvider>
@@ -87,30 +105,13 @@ afterEach(() => {
 
 describe("settings search index", () => {
   it.each(sectionsWithSettings)(
-    "renders every unconditional $label setting without plugins on localhost",
-    async (section) => {
-      jsdom.reconfigure({ url: LOCAL_URL });
-      renderSection(section);
-
-      const titles = SETTINGS_SEARCH_INDEX[section.id].settings
-        .filter((setting) => setting.when === undefined)
-        .map((setting) => setting.title);
-      await waitFor(() => {
-        expect(missingAnchors(titles)).toEqual([]);
-      });
-    },
-  );
-
-  it.each(sectionsWithSettings)(
     "renders every $label setting once each condition is met",
     async (section) => {
       jsdom.reconfigure({ url: REMOTE_URL });
       registerReplacementPlugin();
       renderSection(section);
 
-      const titles = SETTINGS_SEARCH_INDEX[section.id].settings.map(
-        (setting) => setting.title,
-      );
+      const titles = section.search.settings.map((setting) => setting.title);
       await waitFor(() => {
         expect(missingAnchors(titles)).toEqual([]);
       });

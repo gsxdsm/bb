@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { activeTurnDisplaySchema } from "./active-turn-display.js";
 import { completedTurnDisplaySchema } from "./completed-turn-display.js";
 import {
   permissionModeSchema,
@@ -29,6 +30,7 @@ export const availableModelSchema = z.object({
   model: z.string(),
   displayName: z.string(),
   routeProviderId: z.string().min(1).optional(),
+  routeProviderLabel: z.string().min(1).optional(),
   description: z.string(),
   reasoningDiscovery: z.enum(["unknown", "known"]).default("known"),
   supportedReasoningEfforts: z.array(modelReasoningEffortSchema),
@@ -135,7 +137,9 @@ export const providerInfoSchema = z.object({
   capabilities: providerCapabilitiesSchema,
   composerActions: z.array(providerComposerActionSchema),
   completedTurnDisplay: completedTurnDisplaySchema,
+  activeTurnDisplay: activeTurnDisplaySchema.optional(),
   available: z.boolean(),
+  placement: z.enum(["host", "server"]).optional(),
   strings: providerStringsSchema.optional(),
   serviceTiers: z.array(providerOptionDescriptorSchema).optional(),
   reasoningLevels: z.array(providerOptionDescriptorSchema).optional(),
@@ -181,10 +185,19 @@ export const toolCallResponseSchema = z.object({
 });
 export type ToolCallResponse = z.infer<typeof toolCallResponseSchema>;
 
+export const dynamicToolNamespaceSchema = z.object({
+  name: z.string(),
+  description: z.string(),
+});
+export type DynamicToolNamespace = z.infer<typeof dynamicToolNamespaceSchema>;
+
 export const dynamicToolSchema = z.object({
   name: z.string(),
   description: z.string(),
   inputSchema: z.unknown(),
   presentation: threadEventItemPresentationSchema.optional(),
+  alwaysListed: z.literal(true).optional(),
+  namespace: dynamicToolNamespaceSchema.optional(),
+  mcpFallback: z.object({ plugin: z.string() }).optional(),
 });
 export type DynamicTool = z.infer<typeof dynamicToolSchema>;

@@ -12,7 +12,7 @@ import {
   backgroundTaskItemStatus,
   isBackgroundAgentTaskType,
   isSettledBackgroundTaskStatus,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@get-bb/plugin/provider-bridge";
 import {
   claudeTaskNotificationMessageSchema,
   claudeTaskProgressMessageSchema,
@@ -208,6 +208,9 @@ function buildClaudeTaskShape(
     ...(task.summary !== undefined ? { summary: task.summary } : {}),
     ...(task.error !== undefined ? { error: task.error } : {}),
     ...(task.outputFile !== undefined ? { outputFile: task.outputFile } : {}),
+    ...(isSettledBackgroundTaskStatus(task.taskStatus)
+      ? {}
+      : { stoppable: true as const }),
   };
 }
 
@@ -355,8 +358,7 @@ export function translateClaudeTaskMessage(
     if (patch.error !== undefined) {
       task.error = patch.error;
     }
-    const movedToBackground =
-      patch.is_backgrounded === true && task.foreground;
+    const movedToBackground = patch.is_backgrounded === true && task.foreground;
     if (movedToBackground) {
       task.foreground = false;
     }

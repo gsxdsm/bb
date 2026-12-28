@@ -22,6 +22,7 @@ Listing:
     --section <id>                         Filter by section
     --unsectioned                          Show only threads outside sections
     --include-hidden                       Include hidden threads
+    --limit <n> / --offset <n>             Page through the threads (default 200)
 
   Like `bb thread count`, the list leaves out archived threads unless you
   pass --archived, --include-archived, or --thread IDs. The table prints ID,
@@ -29,6 +30,11 @@ Listing:
   title from the first prompt, then "-". Long titles are cut at 60
   characters. Project shows the project name; the personal project shows
   "-". Use --json for the full thread records.
+
+  The list prints one page: 200 threads unless --limit says otherwise.
+  When a page is full, the table is followed by a note on stderr
+  naming the --offset of the next page; --json prints only the page
+  (SDK: `threads.list({ limit, offset })`, where `limit` is required).
 
   bb thread search <query> [--limit <1-50>]
                                              Search threads and messages
@@ -41,13 +47,17 @@ Listing:
     --project <id>                         Count threads in this project
     --parent <id|none>                     Count one thread's children, or 'none' for threads with no parent
     --by <dimension>                       Group the count by host, provider, or project
+    --include-archived                     Count archived threads too
+    --include-hidden                       Count hidden threads too
 
   Counting happens in the database, so use it instead of listing threads and
   counting rows: `bb thread list` pages a bounded window and would miscount
-  (SDK: `threads.count({ status, hostId, providerId, projectId, parentThreadId, groupBy })`).
-  Archived, deleted, and hidden threads are excluded. Without --by the command
-  prints one number; with --by it prints a count per group (threads with no
-  host/provider/project group under "-") followed by the total.
+  (SDK: `threads.count({ status, hostId, providerId, projectId, parentThreadId, groupBy, includeArchived, includeHidden })`).
+  Archived threads are counted only with --include-archived and hidden
+  threads only with --include-hidden; deleted threads never are. Without
+  --by the command prints one number; with --by it prints a count per group
+  (threads with no host/provider/project group under "-") followed by the
+  total.
 
 Sections:
 
@@ -63,10 +73,39 @@ Inspecting:
   bb thread options [id]                   List the session options the agent reports, with current values (--self, --json)
     --set <option=value>                   Choose a value, applied on the thread's next turn (repeatable)
     --clear <option>                       Drop a choice that has not been applied yet (repeatable)
+  bb thread env list [id]                  List the environments a thread made or attached
+  bb thread env attach <environment-id> [id]
+                                           Attach an environment the thread did not make
+  bb thread env detach <environment-id> [id]
+                                           Remove the link; the environment is left alone
+    --self                                 Target current thread
+    --json                                 Print the thread's links as JSON
+
+  A thread's work environments are the ones it links besides the one it runs
+  in: those it made (`made`) and those attached to it (`attached`), such as a
+  worktree another thread runs in. Several threads can link the same one. bb
+  cleans up an environment it manages only when no thread that is neither
+  archived nor deleted runs in it or links it, after the provider's grace
+  period; one made to be kept (held by the user) is never cleaned up this way.
+  Attach is refused for a destroyed environment, one being removed or still
+  being prepared, one a plugin holds, the environment the thread runs in, and
+  for an archived thread.
+
   bb thread show [id]                      Show thread details and pull request status
     --self                                 Target current thread
 
   Shows pull request status for the attached environment branch when available.
+  A thread that runs in no environment, such as one whose agent runs on the bb
+  server, lists each environment it made or attached as `Work environment:`
+  with that environment's pull request (`workEnvironmentIds` and
+  `workEnvironments` in `--json`), ready ones first, then newest first. Pass
+  any of them to `bb git status`, `bb git diff` and
+  `bb terminal create --thread <id> --environment <environment-id>`.
+  `Provider:` is the thread's agent provider. `Model:` and `Reasoning level:`
+  are what the thread's next turn uses: the sticky choice from `bb thread
+  update --model`, else the last turn's, else the project default. `--json`
+  prints them with service tier and permission mode as `executionOptions`
+  (`null` when no model resolves).
   An archived thread's status line names the archive time, as in `Status: idle
   (archived 11/6/2026, 4:18:02 PM)`; status alone is the run state, so check
   `thread.archivedAt` in `--json`.
@@ -113,7 +152,6 @@ Inspecting:
     --status <status>                      Wait for this status
     --event <type>                         Wait for this event type
     --timeout <duration>                   Seconds, or a duration with a unit: 90s, 20m, 4h (default: 1200s / 20 min)
-    --poll-interval <duration>             Milliseconds, or a duration with a unit
 
   Exit codes: 2 on timeout, 3 on invalid arguments, 4 when waiting for idle on
   a thread in error with nothing queued to recover it. A failed thread whose
@@ -152,17 +190,19 @@ Opening threads and files in the app:
   pane and dims the others; clear-spotlight focuses it and removes split dimming.
   The app command `pane.maximize.toggle` (default `Mod+Shift+E`) maximizes or
   restores the focused split pane and can be rebound with `bb settings keyboard set`.
-  Paths can be thread-relative workspace paths, or absolute paths inside the
-  target thread workspace. Absolute paths under BB_THREAD_STORAGE open as
-  thread-storage files for the current thread. Use this for Markdown or HTML
-  artifacts you create for the user so they open in the BB IDE.
+  Paths can be thread-relative folder paths or absolute paths. Absolute
+  paths inside the target thread's folder open as folder files, absolute
+  paths under BB_THREAD_STORAGE open as thread-storage files for the current
+  thread, and any other absolute path opens from the thread's host, the same
+  way a file link in chat does. Use this for Markdown or HTML artifacts you
+  create for the user so they open in the BB IDE.
 
 Persisted panel tabs:
 
   bb thread tabs show <thread-id>
   bb thread tabs set <thread-id> --expected-revision <n> --tabs-json '<json>'
 
-Core Info uses plugin id `core` and tab id `info`; Diff belongs to the Git plugin, plugin id `bb--git` and tab id `diff`. Legacy `thread-info`, `git-diff` and `core` `diff` entries convert automatically without changing their order.
+Core Info uses plugin id `bb--core` and tab id `info`; Diff belongs to the Git plugin, plugin id `bb--git` and tab id `diff`. Legacy `thread-info`, `git-diff`, `core` `info` and `core` `diff` entries convert automatically without changing their order.
 
 Pinned plugin tabs use `{ "id": "plugin-fixed:<plugin-id>:<tab-id>", "kind": "plugin-fixed", "pluginId": "<plugin-id>", "tabId": "<tab-id>" }`.
 The id encodes each plugin/tab id with percent escapes. The app shows registered,
@@ -171,3 +211,20 @@ The SDK uses `threads.tabs.get({ threadId })` and
 `threads.tabs.update({ threadId, expectedRevision, tabs })` for the same state.
 Selection stays local to each client. Plugin authors can find registration and
 navigation details in the Plugin Guide's Thread side-panel tabs surface.
+
+### Page through the Custom sidebar
+
+In Settings → Experiments, Sidebar pagination is on for early adopters unless
+they switch it off. It applies to Custom with default sorting and grouping on
+desktop and mobile. To opt in independently, run
+`bb settings experiment sidebarPagination on`; use `off` to opt out.
+The SDK equivalent is `system.updateExperiments({ sidebarPagination: true })`.
+
+Use `bb thread sidebar-page --json` to read the first 50 unpinned active
+thread trees in sidebar order. Pass `--cursor <nextCursor>` for the next page
+until the result's `nextCursor` is null. Use `--limit <n>` to set the page
+size (default 50, max 100). Use `--section <id>` or `--unsectioned` to
+restrict the list, and keep the same filter across pages. The limit counts
+roots; visible children are returned with their parent. The app plugin hook
+`experimental_useSidebarThreads({ experimental_paginateActive: true, limit: 25 })`
+can set the size of the initial and subsequent active pages.

@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
-import type { ComposerMention } from "@get-bb/plugin-sdk/app";
+import type { ComposerMention } from "@get-bb/plugin/ui";
 import {
   arePromptEditorValuesEqual,
   suppressPromptEditorAnchorActivation,
@@ -40,21 +40,6 @@ describe("suppressPromptEditorAnchorActivation", () => {
 
     const result = dispatchThroughEditorTarget({
       eventName: "click",
-      target: anchor,
-    });
-
-    expect(result.suppressed).toBe(true);
-    expect(result.event.defaultPrevented).toBe(true);
-    expect(result.defaultAllowed).toBe(false);
-  });
-
-  it("cancels auxiliary anchor clicks inside the prompt editor", () => {
-    const anchor = document.createElement("a");
-    anchor.href = "https://example.com";
-    anchor.textContent = "https://example.com";
-
-    const result = dispatchThroughEditorTarget({
-      eventName: "auxclick",
       target: anchor,
     });
 

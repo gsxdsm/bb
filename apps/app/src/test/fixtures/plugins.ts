@@ -1,4 +1,8 @@
-import type { InstalledPlugin } from "@bb/server-contract";
+import {
+  toPluginShellSummary,
+  type InstalledPlugin,
+  type PluginShellSummary,
+} from "@bb/server-contract";
 import type { PluginListItem } from "@/hooks/queries/plugin-settings-queries";
 import type { PluginRegistrationSet } from "@/lib/plugin-slots";
 
@@ -34,11 +38,14 @@ export function makePluginRegistrationSet(
     sidebarFooterActions: [],
     threadLists: [],
     threadHeaderActions: [],
+    threadContextItems: [],
     threadContextSegments: [],
     threadInfoRows: [],
     threadRowMetadata: [],
     threadInfoSections: [],
     threadHeaderRows: [],
+    threadRails: [],
+    threadRailOutlines: [],
     threadHeaderTitles: [],
     threadContextCardRows: [],
     threadContextCardSections: [],
@@ -46,6 +53,7 @@ export function makePluginRegistrationSet(
     browserToolbarActions: [],
     fileOpeners: [],
     sourceCodeRenderers: [],
+    terminalRenderers: [],
     diffRenderers: [],
     composers: [],
     messageDirectives: [],
@@ -78,6 +86,7 @@ export function makePluginListItem(
     hasSettings: false,
     provenance: "direct",
     isOrphanedBuiltin: false,
+    offeredBy: null,
     catalogEntryId: null,
     catalogMarketplaceName: null,
     publisherLabel: null,
@@ -121,6 +130,7 @@ export function makeInstalledPlugin(
     version: "0.1.0",
     provenance: "direct",
     isOrphanedBuiltin: false,
+    offeredBy: null,
     publisherLabel: null,
     sourceDisplay: "path · /plugins/plugin-test",
     sourceNotice: null,
@@ -152,4 +162,10 @@ export function makeInstalledPlugin(
     app: { ...plugin.app, ...overrides.app },
     handlerStats: { ...plugin.handlerStats, ...overrides.handlerStats },
   };
+}
+
+export function makePluginShellSummary(
+  overrides: InstalledPluginOverrides = {},
+): PluginShellSummary {
+  return toPluginShellSummary(makeInstalledPlugin(overrides));
 }

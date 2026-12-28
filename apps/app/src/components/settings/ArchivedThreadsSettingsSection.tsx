@@ -13,17 +13,19 @@ import { EmptyStatePanel } from "@bb/shared-ui/empty-state";
 import { Icon, type IconName } from "@bb/shared-ui/icon";
 import { Input } from "@bb/shared-ui/input";
 import { Pill } from "@bb/shared-ui/pill";
-import { ThreadUnarchiveButton } from "@/components/thread/ThreadUnarchiveButton";
+import { ThreadUnarchiveButton } from "@bb/shared-ui/thread-unarchive-button";
 import { useUnarchiveThread } from "@/hooks/mutations/thread-state-mutations";
 import {
-  hasThreadSearchableQuery,
   useArchivedThreads,
-  useThreadSearch,
   type UseArchivedThreadsFilters,
 } from "@/hooks/queries/thread-queries";
+import {
+  hasThreadSearchableQuery,
+  useThreadSearch,
+} from "@/hooks/queries/thread-search-queries";
 import { useSidebarNavigation } from "@/hooks/queries/sidebar-navigation-query";
 import type { ArchivedThreadsKindFilter } from "@/hooks/queries/query-keys";
-import { getThreadRoutePath } from "@/lib/route-paths";
+import { getThreadLocationPath } from "@/lib/route-paths";
 import { formatRelativeTime } from "@/lib/relative-time";
 import { getThreadDisplayTitle } from "@/lib/thread-title";
 import {
@@ -184,15 +186,6 @@ export function ArchivedThreadsSettingsSection() {
 
   return (
     <section className="space-y-5">
-      <div>
-        <h2 className="text-lg font-semibold text-foreground">
-          Archived threads
-        </h2>
-        <p className="mt-1 text-xs text-subtle-foreground">
-          Find and restore archived threads from across your projects.
-        </p>
-      </div>
-
       <div className="flex flex-wrap items-center gap-2">
         <div className="relative min-w-56 flex-1">
           <Icon
@@ -256,7 +249,7 @@ export function ArchivedThreadsSettingsSection() {
                   >
                     <Link
                       className="min-w-0 flex-1"
-                      to={getThreadRoutePath({
+                      to={getThreadLocationPath({
                         projectId: thread.projectId,
                         threadId: thread.id,
                       })}

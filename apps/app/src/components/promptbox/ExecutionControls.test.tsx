@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { cleanup, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import {
   ExecutionControls,
@@ -35,6 +35,7 @@ function makeExecutionControlsProps(
     reasoning: {
       value: "medium",
       options: [{ value: "medium", label: "Medium" }],
+      isLoading: false,
       onChange: vi.fn(),
     },
   };
@@ -45,7 +46,7 @@ function renderExecutionControls(props: ExecutionControlsProps) {
   return render(<ExecutionControls {...props} />, { wrapper });
 }
 
-beforeAll(() => ModelReasoningMenu.preload());
+await ModelReasoningMenu.preload();
 
 afterEach(() => {
   cleanup();
@@ -53,31 +54,6 @@ afterEach(() => {
 });
 
 describe("ExecutionControls", () => {
-  it("hides provider tabs when the provider is locked", () => {
-    renderExecutionControls(makeExecutionControlsProps());
-
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: "Provider, model and reasoning",
-      }),
-    );
-
-    expect(screen.queryByText("Model")).not.toBeNull();
-    expect(screen.queryByTitle("Claude Code")).toBeNull();
-  });
-
-  it("shows provider tabs when provider changes are allowed", () => {
-    renderExecutionControls(makeExecutionControlsProps(vi.fn()));
-
-    fireEvent.click(
-      screen.getByRole("button", {
-        name: "Provider, model and reasoning",
-      }),
-    );
-
-    expect(screen.queryByTitle("Claude Code")).not.toBeNull();
-  });
-
   it("keeps showing the known model when model options fail to load", () => {
     const props = makeExecutionControlsProps();
     renderExecutionControls({

@@ -1,13 +1,14 @@
 import {
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
   type ComponentPropsWithoutRef,
   type Ref,
 } from "react";
-import type { MermaidConfig } from "mermaid";
+import type { Mermaid, MermaidConfig } from "mermaid";
 import {
   Dialog,
   DialogContent,
@@ -129,6 +130,76 @@ function toSrgbColor(color: string): string {
     : `rgba(${r}, ${g}, ${b}, ${(a / 255).toFixed(3)})`;
 }
 
+function opaqueColorLuminance(color: string): number | null {
+  const rgbPattern = /^rgb\((\d+), (\d+), (\d+)\)$/u;
+  const rgb =
+    rgbPattern.exec(color) ??
+    (globalThis.CSS?.supports("color", color)
+      ? rgbPattern.exec(toSrgbColor(color))
+      : null);
+  if (!rgb) return null;
+  const [red, green, blue] = rgb.slice(1).map((value) => {
+    const channel = Number(value) / 255;
+    return channel <= 0.04045
+      ? channel / 12.92
+      : ((channel + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+}
+
+function improveFlowchartLabelContrast(container: HTMLDivElement) {
+  const flowchart = container.querySelector(
+    'svg[aria-roledescription="flowchart-v2"]',
+  );
+  if (!flowchart) return;
+
+  const adjustments: {
+    style: CSSStyleDeclaration;
+    property: "color" | "fill";
+    color: "black" | "white";
+  }[] = [];
+  for (const group of flowchart.querySelectorAll("g.node, g.cluster")) {
+    const shape = group.querySelector<SVGElement>(
+      group.classList.contains("cluster")
+        ? ":scope > rect[style]"
+        : ".label-container[style]",
+    );
+    if (!shape?.style.fill) continue;
+
+    const label =
+      group.querySelector<HTMLElement>("foreignObject .nodeLabel") ??
+      group.querySelector<SVGTextElement>(":is(.label, .cluster-label) text");
+    if (!label) continue;
+    const property = label instanceof HTMLElement ? "color" : "fill";
+    if (label.style.getPropertyValue(property)) continue;
+
+    const shapeStyle = getComputedStyle(shape);
+    if (shapeStyle.fillOpacity && Number(shapeStyle.fillOpacity) !== 1)
+      continue;
+    const background = opaqueColorLuminance(shapeStyle.fill);
+    const foreground = opaqueColorLuminance(
+      getComputedStyle(label).getPropertyValue(property),
+    );
+    if (background === null || foreground === null) continue;
+
+    const contrast =
+      (Math.max(background, foreground) + 0.05) /
+      (Math.min(background, foreground) + 0.05);
+    if (contrast < 4.5) {
+      const blackContrast = (background + 0.05) / 0.05;
+      const whiteContrast = 1.05 / (background + 0.05);
+      adjustments.push({
+        style: label.style,
+        property,
+        color: blackContrast >= whiteContrast ? "black" : "white",
+      });
+    }
+  }
+  for (const { style, property, color } of adjustments) {
+    style.setProperty(property, color);
+  }
+}
+
 function resolveThemeColor(probe: HTMLElement, varName: string): string {
   const raw = getComputedStyle(document.documentElement)
     .getPropertyValue(varName)
@@ -179,10 +250,43 @@ function resolveMermaidThemePalette(): MermaidThemePalette {
   return palette;
 }
 
+function mermaidLayoutForDiagramType(diagramType: string | null): string {
+  return diagramType === "mindmap" ? "cose-bilkent" : "dagre";
+}
+
+function detectMermaidDiagramType(
+  mermaid: Mermaid,
+  source: string,
+): string | null {
+  try {
+    return mermaid.detectType(source);
+  } catch {
+    return null;
+  }
+}
+
+function initializeMermaidForSource(
+  mermaid: Mermaid,
+  preferredTheme: Theme,
+  source: string,
+) {
+  const config = buildMermaidConfig(preferredTheme);
+  mermaid.initialize(config);
+  const layout = mermaidLayoutForDiagramType(
+    detectMermaidDiagramType(mermaid, source),
+  );
+  if (layout !== config.layout) {
+    mermaid.initialize({ ...config, layout });
+  }
+}
+
 function buildMermaidConfig(preferredTheme: Theme): MermaidConfig {
   return {
     darkMode: preferredTheme === "dark",
+    flowchart: { minNodeWidth: 0, wrappingWidth: 200 },
     fontFamily: "Inter, sans-serif",
+    layout: mermaidLayoutForDiagramType(null),
+    look: "classic",
     securityLevel: "strict",
     startOnLoad: false,
     suppressErrorRendering: true,
@@ -216,6 +320,34 @@ function MermaidDiagramContainer({
   );
 }
 
+function MermaidSvg({
+  diagram,
+  className,
+  style,
+}: Pick<ComponentPropsWithoutRef<"div">, "className" | "style"> & {
+  diagram: RenderedMermaidDiagram;
+}) {
+  const ref = useRef<HTMLDivElement>(null);
+  const markup = useMemo(() => ({ __html: diagram.svg }), [diagram.svg]);
+  useLayoutEffect(() => {
+    if (ref.current) improveFlowchartLabelContrast(ref.current);
+  }, [markup]);
+  useEffect(() => {
+    if (ref.current) diagram.bindFunctions?.(ref.current);
+  }, [diagram]);
+
+  return (
+    <div
+      ref={ref}
+      className={className}
+      role="img"
+      aria-label="Mermaid diagram"
+      style={style}
+      dangerouslySetInnerHTML={markup}
+    />
+  );
+}
+
 function MermaidDiagramDialog({
   diagram,
   onOpenChange,
@@ -224,26 +356,12 @@ function MermaidDiagramDialog({
 }: MermaidDiagramDialogProps) {
   const [dialogViewportElement, setDialogViewportElement] =
     useState<HTMLDivElement | null>(null);
-  const dialogDiagramRef = useRef<HTMLDivElement>(null);
   const { isDragging, pointerHandlers, resetView, view, zoomAroundCenter } =
     usePanZoom({
       enabled: open,
       limits: MERMAID_DIAGRAM_SCALE_LIMITS,
       viewportElement: dialogViewportElement,
     });
-
-  useEffect(() => {
-    if (!open) {
-      return;
-    }
-
-    const diagramElement = dialogDiagramRef.current;
-    if (!diagramElement) {
-      return;
-    }
-
-    diagram.bindFunctions?.(diagramElement);
-  }, [diagram, open]);
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -299,16 +417,13 @@ function MermaidDiagramDialog({
           {...pointerHandlers}
         >
           <div className="flex h-full w-full items-center justify-center p-6">
-            <div
-              ref={dialogDiagramRef}
+            <MermaidSvg
+              diagram={diagram}
               className="flex h-full w-full select-none items-center justify-center [&_svg]:block [&_svg]:h-auto [&_svg]:max-h-full [&_svg]:max-w-full"
-              role="img"
-              aria-label="Mermaid diagram"
               style={{
                 transform: createPanZoomTransform(view),
                 transformOrigin: "center center",
               }}
-              dangerouslySetInnerHTML={{ __html: diagram.svg }}
             />
           </div>
         </div>
@@ -317,13 +432,19 @@ function MermaidDiagramDialog({
   );
 }
 
+interface PreparedMermaidRender {
+  cacheKey: string;
+  kind: "cached" | "immediate" | "debounced";
+  preferredTheme: MarkdownMermaidDiagramProps["preferredTheme"];
+  source: string;
+}
+
 export function MarkdownMermaidDiagram({
   preferredTheme,
   source,
 }: MarkdownMermaidDiagramProps) {
   const reactId = useId();
   const containerElementRef = useRef<HTMLDivElement>(null);
-  const diagramElementRef = useRef<HTMLDivElement>(null);
   const renderId = useMemo(() => buildMermaidRenderId(reactId), [reactId]);
   const renderAttemptRef = useRef(0);
   const appThemeEpoch = useAppThemeEpoch();
@@ -343,9 +464,51 @@ export function MarkdownMermaidDiagram({
   const [hasEnteredViewport, setHasEnteredViewport] = useState(
     initialCachedDiagram !== null,
   );
-  const renderedSourceRef = useRef<string | null>(
+  const [renderedSource, setRenderedSource] = useState<string | null>(
     initialCachedDiagram === null ? null : source,
   );
+  const [preparedRender, setPreparedRender] =
+    useState<PreparedMermaidRender | null>(null);
+  const cacheKey = buildMermaidRenderCacheKey({
+    appThemeEpoch,
+    preferredTheme,
+    source,
+  });
+
+  if (
+    hasEnteredViewport &&
+    (preparedRender === null || preparedRender.cacheKey !== cacheKey)
+  ) {
+    const cachedDiagram = peekMermaidRenderCache(cacheKey);
+    const isSourceUpdate = renderedSource !== null && renderedSource !== source;
+    setRenderedSource(source);
+    if (cachedDiagram !== null) {
+      setRenderState((currentState) =>
+        currentState.kind === "rendered" &&
+        currentState.diagram === cachedDiagram
+          ? currentState
+          : { kind: "rendered", diagram: cachedDiagram },
+      );
+      setDisplayMode("preview");
+      setPreparedRender({
+        cacheKey,
+        kind: "cached",
+        preferredTheme,
+        source,
+      });
+    } else {
+      if (!isSourceUpdate) {
+        setRenderState({ kind: "loading" });
+        setDisplayMode("preview");
+      }
+      setPreparedRender({
+        cacheKey,
+        kind: isSourceUpdate ? "debounced" : "immediate",
+        preferredTheme,
+        source,
+      });
+    }
+  }
 
   useEffect(() => {
     const containerElement = containerElementRef.current;
@@ -358,56 +521,44 @@ export function MarkdownMermaidDiagram({
   }, [hasEnteredViewport]);
 
   useEffect(() => {
-    if (!hasEnteredViewport) {
+    if (preparedRender === null) {
       return;
     }
-    const cacheKey = buildMermaidRenderCacheKey({
-      appThemeEpoch,
-      preferredTheme,
-      source,
-    });
-    const cachedDiagram = readMermaidRenderCache(cacheKey);
-    const isSourceUpdate =
-      renderedSourceRef.current !== null &&
-      renderedSourceRef.current !== source;
-    renderedSourceRef.current = source;
-    if (cachedDiagram !== null) {
-      setRenderState((currentState) =>
-        currentState.kind === "rendered" &&
-        currentState.diagram === cachedDiagram
-          ? currentState
-          : { kind: "rendered", diagram: cachedDiagram },
-      );
-      setDisplayMode("preview");
+    if (preparedRender.kind === "cached") {
+      readMermaidRenderCache(preparedRender.cacheKey);
       return;
     }
 
-    let isCurrentRender = true;
+    const lifecycle = { isCurrentRender: true };
     const runRender = () => {
       loadMermaid()
         .then((mermaid) => {
-          if (!isCurrentRender) {
+          if (!lifecycle.isCurrentRender) {
             return null;
           }
-          mermaid.initialize(buildMermaidConfig(preferredTheme));
+          initializeMermaidForSource(
+            mermaid,
+            preparedRender.preferredTheme,
+            preparedRender.source,
+          );
           return mermaid.render(
             `${renderId}-${++renderAttemptRef.current}`,
-            source,
+            preparedRender.source,
           );
         })
         .then((renderResult) => {
-          if (!isCurrentRender || renderResult === null) {
+          if (!lifecycle.isCurrentRender || renderResult === null) {
             return;
           }
           const diagram: RenderedMermaidDiagram = {
             bindFunctions: renderResult.bindFunctions,
             svg: renderResult.svg,
           };
-          storeMermaidRenderCache(cacheKey, diagram);
+          storeMermaidRenderCache(preparedRender.cacheKey, diagram);
           setRenderState({ kind: "rendered", diagram });
         })
         .catch(() => {
-          if (!isCurrentRender) {
+          if (!lifecycle.isCurrentRender) {
             return;
           }
           setRenderState((currentState) =>
@@ -418,12 +569,10 @@ export function MarkdownMermaidDiagram({
         });
     };
 
-    if (!isSourceUpdate) {
-      setRenderState({ kind: "loading" });
-      setDisplayMode("preview");
+    if (preparedRender.kind === "immediate") {
       runRender();
       return () => {
-        isCurrentRender = false;
+        lifecycle.isCurrentRender = false;
       };
     }
     const timeoutId = window.setTimeout(
@@ -431,23 +580,10 @@ export function MarkdownMermaidDiagram({
       MERMAID_SOURCE_RENDER_DEBOUNCE_MS,
     );
     return () => {
-      isCurrentRender = false;
+      lifecycle.isCurrentRender = false;
       window.clearTimeout(timeoutId);
     };
-  }, [appThemeEpoch, hasEnteredViewport, preferredTheme, renderId, source]);
-
-  useEffect(() => {
-    if (renderState.kind !== "rendered" || displayMode !== "preview") {
-      return;
-    }
-
-    const diagramElement = diagramElementRef.current;
-    if (!diagramElement) {
-      return;
-    }
-
-    renderState.diagram.bindFunctions?.(diagramElement);
-  }, [displayMode, renderState]);
+  }, [preparedRender, renderId]);
 
   const isRendered = renderState.kind === "rendered";
   const showRenderedDiagram = isRendered && displayMode === "preview";
@@ -496,12 +632,9 @@ export function MarkdownMermaidDiagram({
       </div>
       {showRenderedDiagram ? (
         <div className="overflow-x-auto px-3 pb-3 pt-2">
-          <div
-            ref={diagramElementRef}
+          <MermaidSvg
+            diagram={renderState.diagram}
             className="min-w-0 [&_svg]:mx-auto [&_svg]:h-auto [&_svg]:max-w-full"
-            role="img"
-            aria-label="Mermaid diagram"
-            dangerouslySetInnerHTML={{ __html: renderState.diagram.svg }}
           />
         </div>
       ) : null}

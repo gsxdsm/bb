@@ -2,6 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const native = vi.hoisted(() => ({
   entries: new Map<string, string>(),
+  direct: false,
+  deviceAuthFor: vi.fn<() => Promise<{ fetch: typeof fetch } | null>>(
+    async () => null,
+  ),
   cookies: vi.fn(async () => undefined),
   dismiss: vi.fn(async () => undefined),
   category: vi.fn(async () => null),
@@ -52,6 +56,9 @@ vi.mock("react-native", () => ({
   },
   AppState: native.appState,
 }));
+vi.mock("@/lib/native/device-auth", () => ({
+  getDeviceAuthRegistry: () => ({ forProfile: native.deviceAuthFor }),
+}));
 vi.mock("@/lib/native/cookie-store", () => ({
   nativeCookieStore: { set: native.cookies },
 }));
@@ -69,15 +76,26 @@ vi.mock("@/lib/native/preferences-storage", () => ({
 vi.mock("@/lib/native/profile-store", () => ({
   getProfileStore: () => ({
     load: async () => ({
-      profiles: [
-        {
-          id: "profile-1",
-          mode: "connect",
-          serverUrl: "https://bb.example.test",
-          handle: "bb",
-          credential: "test-credential",
-        },
-      ],
+      profiles: native.direct
+        ? [
+            {
+              id: "profile-1",
+              mode: "direct",
+              serverUrl: "https://bb.example.test",
+              label: "Direct",
+              createdAt: 1,
+              access: { credentialId: "device-1" },
+            },
+          ]
+        : [
+            {
+              id: "profile-1",
+              mode: "connect",
+              serverUrl: "https://bb.example.test",
+              handle: "bb",
+              credential: "test-credential",
+            },
+          ],
     }),
   }),
 }));
@@ -100,6 +118,8 @@ import "./background-notification-task";
 beforeEach(() => {
   vi.clearAllMocks();
   native.entries.clear();
+  native.direct = false;
+  native.deviceAuthFor.mockResolvedValue(null);
 });
 
 afterEach(() => {
@@ -109,6 +129,44 @@ afterEach(() => {
 });
 
 describe("native notification reply delivery", () => {
+  it.each([true, false])(
+    "honors saved device access (credential available: %s)",
+    async (available) => {
+      native.direct = true;
+      const authenticatedFetch = vi.fn<typeof fetch>(async () =>
+        Response.json({ ok: true, delivery: "sent" }),
+      );
+      native.deviceAuthFor.mockResolvedValue(
+        available ? { fetch: authenticatedFetch } : null,
+      );
+      const plainFetch = vi.fn<typeof fetch>();
+      vi.stubGlobal("fetch", plainFetch);
+      const result = handleNotificationReply({
+        actionIdentifier: "bb-reply",
+        userText: "Direct reply",
+        notification: {
+          request: {
+            identifier: `direct-${available}`,
+            content: {
+              data: { threadId: "thread-1", subscriptionId: "subscription-1" },
+            },
+          },
+        },
+      });
+      if (available) {
+        expect(await result).toBe(true);
+        expect(authenticatedFetch).toHaveBeenCalledWith(
+          "https://bb.example.test/api/v1/threads/thread-1/send",
+          expect.objectContaining({ signal: expect.any(AbortSignal) }),
+        );
+      } else {
+        await expect(result).rejects.toThrow("sign-in is no longer available");
+        expect(authenticatedFetch).not.toHaveBeenCalled();
+      }
+      expect(plainFetch).not.toHaveBeenCalled();
+    },
+  );
+
   it("renews Connect authentication and sends the reply through the normal SDK route", async () => {
     const requestFetch = vi.fn<typeof fetch>(async (input, init) => {
       const url = String(input);

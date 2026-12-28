@@ -17,7 +17,7 @@ import type {
 } from "@bb/server-contract";
 import {
   isBackgroundAgentTaskType,
-  readTerminalOutputLines,
+  isBackgroundScriptTaskType,
   type ActiveThinking,
   type CompletedTurnDisplay,
   type JsonValue,
@@ -27,6 +27,10 @@ import {
   type ThreadTimelineModelFallback,
   type ThreadTimelinePendingTodos,
 } from "@bb/domain";
+import {
+  getFileChangeDiffStats,
+  readTerminalOutputLines,
+} from "@bb/text-utils";
 import type {
   BuildEventProjectionMessagesOptions,
   EventProjectionFileEditChange,
@@ -41,7 +45,6 @@ import {
   durationToCompactString,
   getMessageStartedAt,
 } from "./format-helpers.js";
-import { getFileChangeDiffStats } from "./file-change-summary.js";
 import { getEventProjectionMessageScopeTurnId } from "./message-scope.js";
 import {
   buildEventProjection,
@@ -57,6 +60,7 @@ import {
   type AcceptedClientRequestContext,
 } from "./accepted-client-request-context.js";
 import {
+  isSteerRequest,
   parsePendingSteersFromClientRequest,
   parseRejectedUsersFromClientRequest,
 } from "./user-message-parsing.js";
@@ -90,7 +94,7 @@ interface ThreadTimelineFromEventsBaseOptions {
   workspaceRoot: string | null;
 }
 
-interface ThreadTimelineFromEventsOptions extends ThreadTimelineFromEventsBaseOptions {
+export interface ThreadTimelineFromEventsOptions extends ThreadTimelineFromEventsBaseOptions {
   includeNestedRows: boolean;
   omitSettledDelegationChildRows: boolean;
 }
@@ -136,11 +140,15 @@ export function startThreadTimelineProjectionFold(
   );
 }
 
-export interface ThreadTimelineFromEventsResult {
-  activePromptMode: ThreadTimelineActivePromptMode | null;
+export interface ThreadTimelineLiveStatus {
   activeThinking: ActiveThinking | null;
   activeWorkflows: TimelineWorkflowWorkRow[];
   activeBackgroundCommands: TimelineWorkflowWorkRow[];
+  pendingSteers: TimelineUserConversationRow[];
+}
+
+export interface ThreadTimelineFromEventsResult extends ThreadTimelineLiveStatus {
+  activePromptMode: ThreadTimelineActivePromptMode | null;
   contextWindowUsage: ThreadContextWindowUsage | null;
   extensionStates: Record<string, JsonValue>;
   modelFallback: ThreadTimelineModelFallback | null;
@@ -180,13 +188,19 @@ type ThreadTimelineTurnDetailsFromEventsResult =
       rows: TimelineRow[];
     };
 
-interface BuildTimelineRowsOptions {
+export interface BuildTimelineRowsOptions {
   completedTurnDisplay: CompletedTurnDisplay;
   includeNestedRows: boolean;
   omitSettledDelegationChildRows: boolean;
   rowIdPrefix: string;
   summarizeShellCommands: boolean;
   workspaceRoot: string | null;
+  convertedRows?: WeakMap<EventProjectionMessage, ConvertedMessageRows>;
+}
+
+export interface ConvertedMessageRows {
+  rowIdPrefix: string;
+  rows: TimelineSourceRow[];
 }
 
 interface BuildGenericOperationSystemRowArgs {
@@ -343,21 +357,69 @@ function buildWorkflowWorkRow(
     description: message.description,
     model: message.model,
     taskStatus: message.taskStatus,
+    stoppable: message.stoppable,
     workflow: message.workflow,
     usage: message.usage,
     summary: message.summary,
     error: message.error,
+    script:
+      message.script === null
+        ? null
+        : {
+            jobId: message.script.jobId,
+            startedAt: message.script.startedAt ?? null,
+            currentCall: message.script.currentCall ?? null,
+            lastNotice: message.script.lastNotice ?? null,
+            outputTail: message.script.outputTail ?? null,
+            outputBytes: message.script.outputBytes ?? 0,
+            result: message.script.result ?? null,
+          },
     completedAt: message.completedAt,
     ...rowPresentation(message),
   };
+}
+
+export function buildActiveTaskRows(
+  messages: readonly TimelineWorkflowMessage[],
+): TimelineWorkflowWorkRow[] {
+  return messages.flatMap((message) => {
+    const row = buildWorkflowWorkRow(message, ROOT_TIMELINE_ROW_ID_PREFIX);
+    return row ? [row] : [];
+  });
 }
 
 function isDelegationLifecycleChildRow(row: TimelineRow): boolean {
   return (
     row.kind === "work" &&
     row.workKind === "workflow" &&
-    isBackgroundAgentTaskType(row.taskType)
+    (isBackgroundAgentTaskType(row.taskType) ||
+      isBackgroundScriptTaskType(row.taskType))
   );
+}
+
+/**
+ * The background script a call went on as: the script's task hangs under
+ * the call, and the call's row stands for it, so the task has no row of
+ * its own there.
+ */
+function findBackgroundScriptOfCall(
+  projection: EventProjection,
+): TimelineWorkflowMessage | null {
+  let found: TimelineWorkflowMessage | null = null;
+  for (const entry of projection.entries) {
+    const messages =
+      entry.kind === "turn" ? (entry.turn.messages ?? []) : [entry.message];
+    for (const message of messages) {
+      if (
+        message.kind === "workflow" &&
+        isBackgroundScriptTaskType(message.taskType) &&
+        message.script !== null
+      ) {
+        found = message;
+      }
+    }
+  }
+  return found;
 }
 
 function filterDelegationChildRows(childRows: TimelineRow[]): TimelineRow[] {
@@ -446,7 +508,7 @@ function toTimelineFileChange(
         ? null
         : relativizeWorkspacePath(change.movePath, workspaceRoot),
     diff: change.diff ?? null,
-    diffStats: getFileChangeDiffStats(change),
+    diffStats: change.truncation?.diffStats ?? getFileChangeDiffStats(change),
   };
 }
 
@@ -527,7 +589,21 @@ function buildTimelineOperationDetail(
   return lines.length > 0 ? lines.join("\n") : null;
 }
 
-function convertMessage(
+export function convertMessage(
+  message: EventProjectionMessage,
+  options: BuildTimelineRowsOptions,
+): TimelineSourceRow[] {
+  const converted = options.convertedRows?.get(message);
+  if (converted?.rowIdPrefix === options.rowIdPrefix) return converted.rows;
+  const rows = buildMessageRows(message, options);
+  options.convertedRows?.set(message, {
+    rowIdPrefix: options.rowIdPrefix,
+    rows,
+  });
+  return rows;
+}
+
+function buildMessageRows(
   message: EventProjectionMessage,
   options: BuildTimelineRowsOptions,
 ): TimelineSourceRow[] {
@@ -759,11 +835,13 @@ function convertMessage(
         rowIdPrefix: `${base.id}:child:`,
         summarizeShellCommands: options.summarizeShellCommands,
         workspaceRoot: options.workspaceRoot,
+        convertedRows: options.convertedRows,
       };
       const omitChildRows =
         options.omitSettledDelegationChildRows &&
         base.turnId !== null &&
         message.status !== "pending";
+      const script = findBackgroundScriptOfCall(message.childProjection);
       return [
         {
           ...base,
@@ -776,14 +854,26 @@ function convertMessage(
           background: message.background,
           subagentType: message.subagentType ?? null,
           description: message.description ?? null,
-          output: message.output,
+          ...(message.toolArgs === undefined
+            ? {}
+            : { toolArgs: message.toolArgs }),
+          output: script?.script?.result ?? message.output,
           completedAt: message.completedAt,
+          backgroundScript:
+            script === null || script.script === null
+              ? null
+              : {
+                  itemId: script.itemId,
+                  jobId: script.script.jobId,
+                  status: script.status,
+                  completedAt: script.completedAt,
+                },
           childRows: omitChildRows
             ? hasDelegationChildRows(message.childProjection, childOptions)
               ? null
               : []
             : filterDelegationChildRows(
-                buildTimelineRows(message.childProjection, childOptions),
+                buildTimelineRows(message.childProjection, childOptions, []),
               ),
           ...rowPresentation(message),
         },
@@ -887,7 +977,7 @@ function convertMessage(
   }
 }
 
-function isSuppressedSystemMessage(
+export function isSuppressedSystemMessage(
   message: EventProjectionUserMessage,
 ): boolean {
   return (
@@ -897,7 +987,7 @@ function isSuppressedSystemMessage(
   );
 }
 
-function convertSteerMessage(
+export function convertSteerMessage(
   message: EventProjectionMessage,
   rowIdPrefix: string,
 ): TimelineUserConversationRow {
@@ -920,11 +1010,16 @@ function convertSteerMessage(
   };
 }
 
-export function buildPendingSteerMessagesFromEvents(
+export interface SteerRequestSettlement {
+  awaitsAnswer: boolean;
+  claimsNextCommandFailure: boolean;
+  settledSeq: number | null;
+}
+
+function resolveSteerRequests(
   acceptedClientRequestContext: AcceptedClientRequestContext,
   events: ThreadEventWithMeta[],
-  options: BuildEventProjectionMessagesOptions,
-): EventProjectionUserMessage[] {
+) {
   const orderedEvents = getOrderedThreadEvents(events);
   const acceptedClientRequestById = buildAcceptedClientRequestById({
     context: acceptedClientRequestContext,
@@ -947,11 +1042,7 @@ export function buildPendingSteerMessagesFromEvents(
   const unresolvedSteerRequestOrder: string[] = [];
   let explicitRejectionNeedsCompanionError = false;
   for (const { event, meta } of orderedEvents) {
-    if (
-      event.type === "client/turn/requested" &&
-      (event.target.kind === "auto" || event.target.kind === "steer") &&
-      event.target.expectedTurnId !== null
-    ) {
+    if (event.type === "client/turn/requested" && isSteerRequest(event)) {
       unresolvedSteerRequestIds.add(event.requestId);
       unresolvedSteerRequestOrder.push(event.requestId);
       explicitRejectionNeedsCompanionError = false;
@@ -984,6 +1075,55 @@ export function buildPendingSteerMessagesFromEvents(
     }
     explicitRejectionNeedsCompanionError = false;
   }
+  return {
+    acceptedClientRequestById,
+    inWindowRejectedClientRequestIds,
+    legacyRejectedRequestMetaById,
+    orderedEvents,
+    rejectedClientRequestById,
+    unresolvedSteerRequestIds,
+  };
+}
+
+export function collectSteerRequestSettlements(
+  acceptedClientRequestContext: AcceptedClientRequestContext,
+  events: ThreadEventWithMeta[],
+): Map<string, SteerRequestSettlement> {
+  const resolved = resolveSteerRequests(acceptedClientRequestContext, events);
+  const settlements = new Map<string, SteerRequestSettlement>();
+  for (const { event } of resolved.orderedEvents) {
+    if (event.type !== "client/turn/requested" || !isSteerRequest(event))
+      continue;
+    const answeredSeq =
+      resolved.acceptedClientRequestById.get(event.requestId)?.meta.seq ??
+      resolved.rejectedClientRequestById.get(event.requestId)?.seq;
+    const settledSeqs = [
+      answeredSeq,
+      resolved.legacyRejectedRequestMetaById.get(event.requestId)?.seq,
+    ].filter((seq) => seq !== undefined);
+    settlements.set(event.requestId, {
+      awaitsAnswer: answeredSeq === undefined,
+      claimsNextCommandFailure: resolved.unresolvedSteerRequestIds.has(
+        event.requestId,
+      ),
+      settledSeq: settledSeqs.length === 0 ? null : Math.max(...settledSeqs),
+    });
+  }
+  return settlements;
+}
+
+export function buildPendingSteerMessagesFromEvents(
+  acceptedClientRequestContext: AcceptedClientRequestContext,
+  events: ThreadEventWithMeta[],
+  options: BuildEventProjectionMessagesOptions,
+): EventProjectionUserMessage[] {
+  const {
+    acceptedClientRequestById,
+    inWindowRejectedClientRequestIds,
+    legacyRejectedRequestMetaById,
+    orderedEvents,
+    rejectedClientRequestById,
+  } = resolveSteerRequests(acceptedClientRequestContext, events);
   const pendingSteerMessages: EventProjectionUserMessage[] = [];
 
   for (const { event, meta } of orderedEvents) {
@@ -1107,62 +1247,6 @@ function isRootOwnedHumanSteerRow(row: TimelineRow): boolean {
   );
 }
 
-function collectExternalUserBoundarySeqs(
-  projection: EventProjection,
-): number[] {
-  const boundarySeqs = new Set<number>();
-  for (const entry of projection.entries) {
-    if (entry.kind !== "turn") {
-      continue;
-    }
-    for (const seq of entry.turn.externalUserBoundarySeqs ?? []) {
-      boundarySeqs.add(seq);
-    }
-  }
-  return [...boundarySeqs].sort((left, right) => left - right);
-}
-
-function compareTimelineRowsBySource(
-  left: TimelineRow,
-  right: TimelineRow,
-): number {
-  if (left.sourceSeqStart !== right.sourceSeqStart) {
-    return left.sourceSeqStart - right.sourceSeqStart;
-  }
-  if (left.sourceSeqEnd !== right.sourceSeqEnd) {
-    return left.sourceSeqEnd - right.sourceSeqEnd;
-  }
-  return 0;
-}
-
-function orderRowsAfterExternalUserBoundary(
-  rows: TimelineRow[],
-  boundarySeqs: readonly number[],
-): TimelineRow[] {
-  const firstBoundarySeq = boundarySeqs[0];
-  if (firstBoundarySeq === undefined) {
-    return rows;
-  }
-
-  const suffixStartIndex = rows.findIndex(
-    (row) => row.sourceSeqStart >= firstBoundarySeq,
-  );
-  if (suffixStartIndex === -1) {
-    return rows;
-  }
-
-  const suffix = rows.slice(suffixStartIndex);
-  const orderedSuffix = suffix
-    .map((row, index) => ({ index, row }))
-    .sort((left, right) => {
-      const sourceOrder = compareTimelineRowsBySource(left.row, right.row);
-      return sourceOrder === 0 ? left.index - right.index : sourceOrder;
-    })
-    .map(({ row }) => row);
-
-  return [...rows.slice(0, suffixStartIndex), ...orderedSuffix];
-}
-
 function materializeTimelineMessages(
   messages: readonly EventProjectionMessage[],
   options: BuildTimelineRowsOptions,
@@ -1174,7 +1258,7 @@ function materializeTimelineMessages(
   return rows;
 }
 
-function materializeTimelinePlan(
+export function materializeTimelinePlan(
   item: TimelineRowPlan,
   options: BuildTimelineRowsOptions,
 ): TimelineRow[] {
@@ -1213,20 +1297,25 @@ function hasDelegationChildRows(
 function buildTimelineRows(
   projection: EventProjection,
   options: BuildTimelineRowsOptions,
+  steerRows: readonly TimelineRow[],
 ): TimelineRow[] {
-  const rows: TimelineRow[] = [];
-  for (const item of planTimelineRows(
-    projection,
-    options.completedTurnDisplay,
-    options.rowIdPrefix,
-  )) {
-    appendRows(rows, materializeTimelinePlan(item, options));
-  }
+  return orderTimelineRows([
+    ...planTimelineRows(
+      projection,
+      options.completedTurnDisplay,
+      options.rowIdPrefix,
+    ).flatMap((item) => materializeTimelinePlan(item, options)),
+    ...steerRows,
+  ]);
+}
 
-  return orderRowsAfterExternalUserBoundary(
+export function orderTimelineRows(planned: TimelineRow[]): TimelineRow[] {
+  const rows: TimelineRow[] = [];
+  appendRows(
     rows,
-    collectExternalUserBoundarySeqs(projection),
+    planned.sort((left, right) => left.sourceSeqStart - right.sourceSeqStart),
   );
+  return rows;
 }
 
 export function projectThreadTimelineEvents(
@@ -1261,9 +1350,18 @@ export function buildThreadTimelineFromProjection(
   },
 ): ThreadTimelineFromEventsResult {
   const { projection } = args;
-
-  const rows = [
-    ...buildTimelineRows(projection, {
+  const steerRows = buildPendingSteerMessagesFromEvents(
+    args.acceptedClientRequestContext,
+    args.events,
+    args.options,
+  )
+    .filter((message) => !isSuppressedSystemMessage(message))
+    .map((message) =>
+      convertSteerMessage(message, ROOT_TIMELINE_ROW_ID_PREFIX),
+    );
+  const rows = buildTimelineRows(
+    projection,
+    {
       completedTurnDisplay: args.options.completedTurnDisplay,
       includeNestedRows: args.options.includeNestedRows,
       omitSettledDelegationChildRows:
@@ -1271,17 +1369,9 @@ export function buildThreadTimelineFromProjection(
       rowIdPrefix: ROOT_TIMELINE_ROW_ID_PREFIX,
       summarizeShellCommands: args.options.summarizeShellCommands,
       workspaceRoot: args.options.workspaceRoot,
-    }),
-    ...buildPendingSteerMessagesFromEvents(
-      args.acceptedClientRequestContext,
-      args.events,
-      args.options,
-    )
-      .filter((message) => !isSuppressedSystemMessage(message))
-      .map((message) =>
-        convertSteerMessage(message, ROOT_TIMELINE_ROW_ID_PREFIX),
-      ),
-  ];
+    },
+    steerRows.filter((row) => row.turnRequest.status !== "pending"),
+  );
 
   return {
     activePromptMode: !args.options.isLatestPage
@@ -1293,15 +1383,9 @@ export function buildThreadTimelineFromProjection(
           threadStatus: args.options.threadStatus,
         }),
     activeThinking: projection.state.activeThinking,
-    activeWorkflows: projection.state.activeWorkflows.flatMap((message) => {
-      const row = buildWorkflowWorkRow(message, ROOT_TIMELINE_ROW_ID_PREFIX);
-      return row ? [row] : [];
-    }),
-    activeBackgroundCommands: projection.state.activeBackgroundCommands.flatMap(
-      (message) => {
-        const row = buildWorkflowWorkRow(message, ROOT_TIMELINE_ROW_ID_PREFIX);
-        return row ? [row] : [];
-      },
+    activeWorkflows: buildActiveTaskRows(projection.state.activeWorkflows),
+    activeBackgroundCommands: buildActiveTaskRows(
+      projection.state.activeBackgroundCommands,
     ),
     contextWindowUsage: extractThreadContextWindowUsage(
       args.contextWindowEvents,
@@ -1321,6 +1405,9 @@ export function buildThreadTimelineFromProjection(
     modelFallback: !args.options.isLatestPage
       ? null
       : extractThreadTimelineModelFallback(args.events),
+    pendingSteers: steerRows.filter(
+      (row) => row.turnRequest.status === "pending",
+    ),
     pendingTodos: !args.options.isLatestPage
       ? null
       : extractThreadTimelinePendingTodos(
@@ -1401,7 +1488,7 @@ export function buildThreadTimelineTurnDetailsFromEvents(
   }
   return {
     kind: "ungrouped",
-    rows: buildTimelineRows(projection, options).filter(
+    rows: buildTimelineRows(projection, options, []).filter(
       (row) => !isRootOwnedHumanSteerRow(row),
     ),
   };

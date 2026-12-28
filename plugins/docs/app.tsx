@@ -1,3 +1,23 @@
+import { Navigate, Shell, ThreadsView, type Live } from "@get-bb/plugin";
+import {
+  definePlugin,
+  useObserve,
+  useRefresh,
+  useService,
+} from "@get-bb/plugin/app";
+import {
+  FileLink,
+  copyToClipboard,
+  useAppPanel,
+  type FileLinkProps,
+  type ThreadActionTabProps,
+} from "@get-bb/plugin/experimental-ui";
+import {
+  useComposer,
+  type FileOpenerProps,
+  type MessageDirectiveProps,
+  type NavPanelProps,
+} from "@get-bb/plugin/ui";
 import {
   useCallback,
   useEffect,
@@ -8,22 +28,7 @@ import {
   type DragEvent as ReactDragEvent,
   type MouseEvent as ReactMouseEvent,
 } from "react";
-import {
-  experimental_useAppPanel,
-  definePluginApp,
-  experimental_FileLink as FileLink,
-  experimental_copyToClipboard,
-  experimental_useRpcMutation as useRpcMutation,
-  experimental_useRpcQuery as useRpcQuery,
-  useBbNavigate,
-  useComposer,
-  useRpc,
-  type PluginFileOpenerProps,
-  type PluginMessageDirectiveProps,
-  type PluginNavPanelProps,
-  type ExperimentalThreadActionTabProps,
-  type ExperimentalLiveFileTarget,
-} from "@get-bb/plugin-sdk/app";
+import { observeSharedResize } from "@/lib/shared-resize-observer";
 import {
   DOMParser as ProseMirrorDOMParser,
   type Node as ProseMirrorNode,
@@ -37,6 +42,7 @@ import {
   type DocumentState,
 } from "./document-session.js";
 import type { Proposal } from "./proposals.js";
+import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Icon } from "@/components/ui/icon";
 import {
   Tooltip,
@@ -44,7 +50,7 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from "@/components/ui/tooltip";
-import { docsRpcContract, errorMessage } from "./contract.js";
+import { Docs, errorMessage } from "./contract.js";
 import {
   documentHeading,
   isRecord,
@@ -57,16 +63,19 @@ import {
   Node,
   mergeAttributes,
 } from "@tiptap/core";
-import StarterKit from "@tiptap/starter-kit";
-import Link from "@tiptap/extension-link";
-import Image from "@tiptap/extension-image";
-import TaskItem from "@tiptap/extension-task-item";
-import Placeholder from "@tiptap/extension-placeholder";
-import TableCell from "@tiptap/extension-table-cell";
-import TableHeader from "@tiptap/extension-table-header";
-import TableRow from "@tiptap/extension-table-row";
+import { TaskItem } from "@tiptap/extension-list";
+import { Placeholder } from "@tiptap/extensions";
+import { TableRow } from "@tiptap/extension-table";
 import { Markdown } from "tiptap-markdown";
-import { MarkdownTable, TightTaskList } from "./editor-extensions.js";
+import {
+  MarkdownImage,
+  MarkdownLink,
+  MarkdownStarterKit,
+  MarkdownTableCell,
+  MarkdownTableHeader,
+  MarkdownTable,
+  TightTaskList,
+} from "./editor-extensions.js";
 import {
   loadMarkdownBlocks,
   saveMarkdownBlocks,
@@ -111,6 +120,8 @@ import {
 } from "@/components/ui/select";
 import { cn } from "@/lib/utils";
 import { usePortalScopeProps } from "@/lib/portal-scope";
+import { isNonImeKey } from "@/lib/ime-keyboard";
+import { handleEditorLinkClick, isAllowedEditorLink } from "./editor-links.js";
 
 interface Vault {
   id: string;
@@ -160,6 +171,21 @@ function encodePath(value: string): string {
 function dirname(value: string): string {
   const index = value.lastIndexOf("/");
   return index < 0 ? "" : value.slice(0, index);
+}
+
+function documentLinkPath(notePath: string, href: string): string | null {
+  if (/^[/#?]/.test(href) || href.includes("\\")) return null;
+  try {
+    const target = new URL(
+      href,
+      `https://docs.invalid/${encodePath(notePath)}`,
+    );
+    if (target.search || target.hash) return null;
+    const path = decodeURIComponent(target.pathname.slice(1));
+    return /\.(md|mdx|markdown)$/i.test(path) ? path : null;
+  } catch {
+    return null;
+  }
 }
 
 function normalizeRelative(base: string, relative: string): string {
@@ -437,12 +463,16 @@ function TiptapEditor(props: {
   notePath: string;
   onUpload(file: File): Promise<{ markdownPath: string }>;
   onMarkdownChange(markdown: string): void;
+  onOpenDocument?(path: string): void;
   value: string;
   baseMarkdown?: string | null;
   inline?: boolean;
   disabled?: boolean;
   active?: boolean;
 }) {
+  const navigate = useService(Navigate);
+  const navigateRef = useRef(navigate);
+  navigateRef.current = navigate;
   const {
     previewBaseUrl,
     notePath,
@@ -516,10 +546,15 @@ function TiptapEditor(props: {
     editor = new Editor({
       element: rootRef.current,
       extensions: [
-        StarterKit,
+        MarkdownStarterKit,
         createProposalDiff({ getBaseDocument: () => baselineRef.current }),
-        Link.configure({ openOnClick: false, autolink: true }),
-        Image.configure({ allowBase64: false }),
+        MarkdownLink.configure({
+          openOnClick: false,
+          autolink: true,
+          isAllowedUri: (href, { defaultValidate }) =>
+            isAllowedEditorLink(href, defaultValidate),
+        }),
+        MarkdownImage.configure({ allowBase64: false }),
         TightTaskList,
         TaskItem.configure({ nested: true }),
         MarkdownTable.configure({
@@ -527,8 +562,8 @@ function TiptapEditor(props: {
           lastColumnResizable: false,
         }),
         TableRow,
-        TableHeader,
-        TableCell,
+        MarkdownTableHeader,
+        MarkdownTableCell,
         MarkdownTaskInput,
         HtmlBlock,
         HtmlSource,
@@ -549,8 +584,21 @@ function TiptapEditor(props: {
           "aria-label": "Document content",
           "aria-multiline": "true",
         },
+        handleDOMEvents: {
+          click: (_view, event) =>
+            handleEditorLinkClick(event, {
+              url: (href) => navigateRef.current.openUrl(href),
+              relative: (href) => {
+                const path = documentLinkPath(latest.current.notePath, href);
+                const openDocument = latest.current.onOpenDocument;
+                if (path === null || !openDocument) return false;
+                openDocument(path);
+                return true;
+              },
+            }),
+        },
         handleKeyDown(view, event) {
-          if (!inline || event.key !== "Escape") return false;
+          if (!inline || !isNonImeKey(event, "Escape")) return false;
           view.dom.blur();
           return true;
         },
@@ -638,7 +686,8 @@ function TiptapEditor(props: {
     editorRef.current?.setEditable(!disabled, false);
   }, [disabled]);
   useEffect(() => {
-    if (active && !inline) editorRef.current?.commands.focus("end");
+    if (active && !inline)
+      editorRef.current?.commands.focus("end", { scrollIntoView: false });
   }, [active, inline]);
 
   const focusFromWhitespace = (event: ReactMouseEvent<HTMLDivElement>) => {
@@ -690,18 +739,25 @@ const defaultVault = (() => {
   };
 })();
 
+function useDocsRead<T>(read: Live<T>) {
+  const current = useObserve(read);
+  const { refresh } = useRefresh(read);
+  return {
+    data: "data" in current ? current.data : undefined,
+    error: current.status === "error" ? current.error : null,
+    refetch: () => refresh(),
+  };
+}
+
 function useNotebook(vaultId: string | null) {
+  const docs = useService(Docs);
   const defaultVaultId = useSyncExternalStore(
     defaultVault.subscribe,
     defaultVault.get,
     defaultVault.get,
   );
   const usesDefault = vaultId === null || vaultId === defaultVaultId;
-  const query = useRpcQuery({
-    contract: docsRpcContract,
-    method: "listNotes",
-    input: usesDefault ? {} : { vaultId },
-  });
+  const query = useDocsRead(docs.listNotes(usesDefault ? {} : { vaultId }));
   const loadedVaultId = query.data?.vault.id ?? null;
   useEffect(() => {
     if (usesDefault && loadedVaultId !== null) defaultVault.set(loadedVaultId);
@@ -754,29 +810,14 @@ function useVaultDocument(
     vaultError = null,
   }: { showsProposals: boolean; vaultError?: string | null },
 ) {
+  const docs = useService(Docs);
   const session = vaultDocumentSession(vaultId, path, showsProposals);
   const currentPath = useSyncExternalStore(
     session.subscribe,
     () => session.getSnapshot().path,
     () => session.getSnapshot().path,
   );
-  const query = useRpcQuery({
-    contract: docsRpcContract,
-    method: "readDocument",
-    input: { vaultId, path: currentPath },
-  });
-  const save = useRpcMutation({
-    contract: docsRpcContract,
-    method: "saveDocument",
-  });
-  const update = useRpcMutation({
-    contract: docsRpcContract,
-    method: "updateProposal",
-  });
-  const resolve = useRpcMutation({
-    contract: docsRpcContract,
-    method: "resolveProposal",
-  });
+  const query = useDocsRead(docs.readDocument({ vaultId, path: currentPath }));
   const snapshot = useMemo(
     () => (query.data ? toSnapshot(query.data) : undefined),
     [query.data],
@@ -787,7 +828,7 @@ function useVaultDocument(
     writer: {
       renamesToTitle: !showsProposals,
       save: (target, content, expectedSha256, renameToTitle) =>
-        save.mutate({
+        docs.saveDocument({
           vaultId,
           path: target,
           content,
@@ -795,9 +836,19 @@ function useVaultDocument(
           renameToTitle,
         }),
       updateProposal: (target, content, expectedVersion) =>
-        update.mutate({ vaultId, path: target, content, expectedVersion }),
+        docs.updateProposal({
+          vaultId,
+          path: target,
+          content,
+          expectedVersion,
+        }),
       resolveProposal: (target, action, expectedVersion) =>
-        resolve.mutate({ vaultId, path: target, action, expectedVersion }),
+        docs.resolveProposal({
+          vaultId,
+          path: target,
+          action,
+          expectedVersion,
+        }),
       refetch: query.refetch,
     },
   });
@@ -869,14 +920,11 @@ function DocumentNotices({
 }
 
 function useSaveCopy(vaultId: string, state: DocumentState) {
-  const createNote = useRpcMutation({
-    contract: docsRpcContract,
-    method: "createNote",
-  });
+  const docs = useService(Docs);
   return async () => {
     const name = state.path.split("/").at(-1)?.replace(/\.md$/i, "") ?? "Copy";
     try {
-      const created = await createNote.mutate({
+      const created = await docs.createNote({
         vaultId,
         parent: dirname(state.path),
         name: `${name} copy`,
@@ -1012,9 +1060,9 @@ function InlineDocument({
   const saveCopy = useSaveCopy(document.vaultId, state);
   const title =
     (state.loaded ? documentHeading(state.draft) : null) ?? document.title;
-  const rpc = useRpc<typeof docsRpcContract>();
+  const docs = useService(Docs);
   const composer = useComposer();
-  const navigate = useBbNavigate();
+  const navigate = useService(Navigate);
   const [asking, setAsking] = useState(false);
   const [askError, setAskError] = useState<string | null>(null);
   const contentRef = useRef<HTMLDivElement>(null);
@@ -1022,12 +1070,12 @@ function InlineDocument({
   useEffect(() => {
     const content = contentRef.current;
     if (!openInTab || !content) return;
-    const measure = () =>
-      setTruncated(content.getBoundingClientRect().height > 400);
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(content);
-    return () => observer.disconnect();
+    const measure = () => content.getBoundingClientRect().height > 400;
+    setTruncated(measure());
+    return observeSharedResize(content, {
+      read: measure,
+      write: setTruncated,
+    });
   }, [state.loaded, openInTab]);
   const proposal = state.base?.proposal ?? null;
   const sha256 = state.base?.sha256 ?? "";
@@ -1039,7 +1087,7 @@ function InlineDocument({
       (proposal.status === "rejected" && proposal.baseSha256 === sha256));
   const redo = proposal?.status === "undone" && proposal.baseSha256 === sha256;
   const copy = async () => {
-    if (await experimental_copyToClipboard({ text: state.draft })) {
+    if (await copyToClipboard({ text: state.draft })) {
       toast.success("Document copied");
     } else {
       toast.error("Could not copy the document");
@@ -1095,7 +1143,11 @@ function InlineDocument({
               role="status"
               className="inline-flex size-5 shrink-0 items-center justify-center"
             >
-              <Icon name="Loading" className="size-3 animate-spin" />
+              <ActivityMotion
+                motion="spin"
+                icon="Loading"
+                iconClassName="size-3"
+              />
               <span className="sr-only">Updating document…</span>
             </span>
           )}
@@ -1224,6 +1276,11 @@ function InlineDocument({
                 )}
                 <TiptapEditor
                   value={state.draft}
+                  onOpenDocument={(path) =>
+                    navigate.toPluginPanel("docs", {
+                      subPath: `${document.vaultId}/${path}`,
+                    })
+                  }
                   baseMarkdown={pending?.baseContent ?? null}
                   inline
                   disabled={state.busy || state.missing || truncated}
@@ -1231,7 +1288,7 @@ function InlineDocument({
                   notePath={state.path}
                   onMarkdownChange={session.edit}
                   onUpload={async (file) => {
-                    const result = await rpc.call("uploadAttachment", {
+                    const result = await docs.uploadAttachment({
                       vaultId: document.vaultId,
                       notePath: state.path,
                       name: file.name,
@@ -1259,9 +1316,9 @@ function InlineDocument({
   );
 }
 
-function DocsDirectiveCard({ attributes }: PluginMessageDirectiveProps) {
-  const navigate = useBbNavigate();
-  const panel = experimental_useAppPanel();
+function DocsDirectiveCard({ attributes }: MessageDirectiveProps) {
+  const navigate = useService(Navigate);
+  const panel = useAppPanel();
   const document = parseDocumentRef(attributes);
   if (!document) {
     return (
@@ -1325,11 +1382,8 @@ function HtmlPreview({
   title,
   panel = false,
 }: DocumentRef & { panel?: boolean }) {
-  const lease = useRpcQuery({
-    contract: docsRpcContract,
-    method: "preparePreview",
-    input: { vaultId, path },
-  });
+  const docs = useService(Docs);
+  const lease = useDocsRead(docs.preparePreview({ vaultId, path }));
   if (!lease.data) {
     if (!lease.error) return <DocumentSkeleton />;
     return (
@@ -1352,8 +1406,8 @@ function HtmlPreview({
 
 function DocumentPicker() {
   const [subPath, setSubPath] = useState("");
-  const navigate = useBbNavigate();
-  const panel = experimental_useAppPanel();
+  const navigate = useService(Navigate);
+  const panel = useAppPanel();
   return (
     <div className="flex h-full min-h-0 flex-col gap-3 overflow-y-auto p-4">
       <p className="text-sm text-muted-foreground">
@@ -1386,9 +1440,9 @@ function DocumentPicker() {
   );
 }
 
-function DocumentPanel({ params }: ExperimentalThreadActionTabProps) {
+function DocumentPanel({ params }: ThreadActionTabProps) {
   const document = parseDocumentRef(params);
-  const navigate = useBbNavigate();
+  const navigate = useService(Navigate);
   if (!document) return <DocumentPicker />;
   if (!/\.html?$/i.test(document.path))
     return <InlineDocument document={document} panel />;
@@ -1421,6 +1475,7 @@ function SavedDocumentEditor({
   session,
   onUpload,
   onSaveCopy,
+  onOpenDocument,
   errorHint = "",
   active = true,
 }: {
@@ -1428,6 +1483,7 @@ function SavedDocumentEditor({
   session: DocumentSession;
   onUpload(file: File): Promise<{ markdownPath: string }>;
   onSaveCopy?(): void;
+  onOpenDocument?(path: string): void;
   errorHint?: string;
   active?: boolean;
 }) {
@@ -1453,6 +1509,7 @@ function SavedDocumentEditor({
       />
       <TiptapEditor
         value={state.draft}
+        onOpenDocument={onOpenDocument}
         active={active}
         disabled={state.busy || state.missing}
         previewBaseUrl={state.base?.previewBaseUrl ?? ""}
@@ -1481,7 +1538,7 @@ function NotePane({
   onRenamed(path: string): void;
   onOpen(path: string): void;
 }) {
-  const rpc = useRpc<typeof docsRpcContract>();
+  const docs = useService(Docs);
   const { state, session } = useVaultDocument(vaultId, notePath, {
     showsProposals: false,
     vaultError,
@@ -1508,13 +1565,14 @@ function NotePane({
       state={state}
       session={session}
       active={active}
+      onOpenDocument={onOpen}
       onSaveCopy={() =>
         void saveCopy().then((created) => {
           if (created !== null) onOpen(created);
         })
       }
       onUpload={async (file) => {
-        const result = await rpc.call("uploadAttachment", {
+        const result = await docs.uploadAttachment({
           vaultId,
           notePath: state.path,
           name: file.name,
@@ -1578,9 +1636,10 @@ function NoteSwitcher({
   });
 }
 
-function DocsFileOpener({ path: filePath, source }: PluginFileOpenerProps) {
-  const navigate = useBbNavigate();
-  const liveFileTarget = useMemo<ExperimentalLiveFileTarget | null>(() => {
+function DocsFileOpener({ path: filePath, source }: FileOpenerProps) {
+  const docs = useService(Docs);
+  const navigate = useService(Navigate);
+  const liveFileTarget = useMemo<FileLinkProps["target"] | null>(() => {
     switch (source.kind) {
       case "workspace":
         return source.environmentId === null
@@ -1591,11 +1650,11 @@ function DocsFileOpener({ path: filePath, source }: PluginFileOpenerProps) {
               path: filePath,
             };
       case "host":
-        return source.experimental_hostId === undefined
+        return source.hostId === undefined
           ? null
           : {
               kind: source.kind,
-              hostId: source.experimental_hostId,
+              hostId: source.hostId,
               path: filePath,
             };
       case "thread-storage":
@@ -1610,13 +1669,13 @@ function DocsFileOpener({ path: filePath, source }: PluginFileOpenerProps) {
       threadId: source.threadId,
       environmentId: source.environmentId,
       projectId: source.projectId,
-      ...(source.experimental_hostId === undefined
+      ...(source.hostId === undefined
         ? {}
-        : { experimental_hostId: source.experimental_hostId }),
+        : { experimental_hostId: source.hostId }),
     }),
     [
       source.environmentId,
-      source.experimental_hostId,
+      source.hostId,
       source.kind,
       source.projectId,
       source.threadId,
@@ -1627,15 +1686,9 @@ function DocsFileOpener({ path: filePath, source }: PluginFileOpenerProps) {
     filePath,
     { showsProposals: false, delay: 700 },
   );
-  const query = useRpcQuery({
-    contract: docsRpcContract,
-    method: "openFile",
-    input: { source: openerSource, path: filePath },
-  });
-  const save = useRpcMutation({
-    contract: docsRpcContract,
-    method: "saveOpenedFile",
-  });
+  const query = useDocsRead(
+    docs.openFile({ source: openerSource, path: filePath }),
+  );
   const snapshot = useMemo<DocumentSnapshot | undefined>(
     () =>
       query.data && {
@@ -1653,7 +1706,7 @@ function DocsFileOpener({ path: filePath, source }: PluginFileOpenerProps) {
     writer: {
       renamesToTitle: false,
       save: async (target, content, expectedSha256) => {
-        const result = await save.mutate({
+        const result = await docs.saveOpenedFile({
           source: openerSource,
           path: target,
           content,
@@ -1680,7 +1733,7 @@ function DocsFileOpener({ path: filePath, source }: PluginFileOpenerProps) {
             className="size-7 shrink-0"
             aria-label="Open file externally"
             onClick={() =>
-              navigate.experimental_openFileExternally({
+              navigate.openFileExternally({
                 target: liveFileTarget,
                 location: null,
               })
@@ -1703,6 +1756,11 @@ function DocsFileOpener({ path: filePath, source }: PluginFileOpenerProps) {
     </div>
   );
 }
+
+const entryNameCollator = new Intl.Collator(undefined, {
+  numeric: true,
+  sensitivity: "base",
+});
 
 function orderEntries(
   entries: VaultEntry[],
@@ -1730,12 +1788,9 @@ function orderEntries(
           if (leftOrder !== rightOrder) return leftOrder - rightOrder;
         }
       }
-      const leftName = left.path.split("/").at(-1) ?? left.path;
-      const rightName = right.path.split("/").at(-1) ?? right.path;
-      return leftName.localeCompare(rightName, undefined, {
-        numeric: true,
-        sensitivity: "base",
-      });
+      const leftName = left.path.slice(left.path.lastIndexOf("/") + 1);
+      const rightName = right.path.slice(right.path.lastIndexOf("/") + 1);
+      return entryNameCollator.compare(leftName, rightName);
     });
   }
   const ordered: VaultEntry[] = [];
@@ -1778,7 +1833,7 @@ function NotesSidebarNavigation(props: NotesSidebarNavigationProps) {
               value={props.query}
               onChange={(event) => props.onQueryChange(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key !== "Escape") return;
+                if (!isNonImeKey(event, "Escape")) return;
                 props.onQueryChange("");
                 props.onSearchOpenChange(false);
               }}
@@ -2228,35 +2283,12 @@ function NotesWorkspace({
   subPath,
   navigationOnly,
   onNavigate,
-}: PluginNavPanelProps & {
+}: NavPanelProps & {
   navigationOnly: boolean;
   onNavigate?(subPath: string, replace?: boolean): void;
 }) {
-  const navigate = useBbNavigate();
-  const createNoteMutation = useRpcMutation({
-    contract: docsRpcContract,
-    method: "createNote",
-  });
-  const createFolderMutation = useRpcMutation({
-    contract: docsRpcContract,
-    method: "createFolder",
-  });
-  const createVaultMutation = useRpcMutation({
-    contract: docsRpcContract,
-    method: "createVault",
-  });
-  const deletePathMutation = useRpcMutation({
-    contract: docsRpcContract,
-    method: "deletePath",
-  });
-  const reorderFilesMutation = useRpcMutation({
-    contract: docsRpcContract,
-    method: "reorderFiles",
-  });
-  const movePathMutation = useRpcMutation({
-    contract: docsRpcContract,
-    method: "movePath",
-  });
+  const docs = useService(Docs);
+  const navigate = useService(Navigate);
   const navigateTo = useCallback(
     (next: string, replace?: boolean) => {
       if (onNavigate) onNavigate(next, replace);
@@ -2338,8 +2370,8 @@ function NotesWorkspace({
 
   const selectedFolder = filePath ? dirname(filePath) : "";
   const newNote = () =>
-    void createNoteMutation
-      .mutate({
+    void docs
+      .createNote({
         vaultId: activeVaultId,
         parent: selectedFolder,
         name: "Untitled",
@@ -2356,7 +2388,7 @@ function NotesWorkspace({
     setFolderError(null);
     const target = selectedFolder ? `${selectedFolder}/${name}` : name;
     try {
-      await createFolderMutation.mutate({
+      await docs.createFolder({
         vaultId: activeVaultId,
         path: target,
       });
@@ -2374,7 +2406,7 @@ function NotesWorkspace({
     if (!name || !rootPath) return;
     setVaultError(null);
     try {
-      const value = await createVaultMutation.mutate({
+      const value = await docs.createVault({
         name,
         rootPath,
         ...(vaultHostId === "primary" ? {} : { hostId: vaultHostId }),
@@ -2392,7 +2424,7 @@ function NotesWorkspace({
 
   const deleteFile = async (path: string) => {
     try {
-      await deletePathMutation.mutate({
+      await docs.deletePath({
         vaultId: activeVaultId,
         path,
       });
@@ -2408,7 +2440,7 @@ function NotesWorkspace({
 
   const reorderFiles = async (parent: string, paths: string[]) => {
     try {
-      await reorderFilesMutation.mutate({
+      await docs.reorderFiles({
         vaultId: activeVaultId,
         parent,
         paths,
@@ -2431,14 +2463,14 @@ function NotesWorkspace({
       let orderPreserved = true;
       if (filePath === sourcePath)
         await vaultDocumentSession(activeVaultId, sourcePath, false).flush();
-      await movePathMutation.mutate({
+      await docs.movePath({
         vaultId: activeVaultId,
         from: sourcePath,
         to: destinationPath,
       });
       if (targetOrder) {
         try {
-          await reorderFilesMutation.mutate({
+          await docs.reorderFiles({
             vaultId: activeVaultId,
             parent: targetFolder,
             paths: targetOrder,
@@ -2625,45 +2657,51 @@ function NotesWorkspace({
   );
 }
 
-function NotesPanel(props: PluginNavPanelProps) {
+function NotesPanel(props: NavPanelProps) {
   return <NotesWorkspace {...props} navigationOnly={false} />;
 }
 
-function NotesNavigationPanel(props: PluginNavPanelProps) {
+function NotesNavigationPanel(props: NavPanelProps) {
   return <NotesWorkspace {...props} navigationOnly />;
 }
 
-export default definePluginApp((app) => {
-  app.slots.navPanel({
-    id: "docs",
-    title: "Docs",
-    icon: "FileText",
-    path: "docs",
-    component: NotesPanel,
-  });
-  app.slots.experimental_tab({
-    context: { kind: "nav-panel", panelId: "docs" },
-    availability: "fixed",
-    id: "navigation",
-    title: "Navigation",
-    icon: "FileText",
-    component: NotesNavigationPanel,
-    layout: "flush",
-  });
-  app.slots.experimental_tab({
-    context: { kind: "thread" },
-    availability: "action",
-    id: "document",
-    title: "Document",
-    icon: "FileText",
-    component: DocumentPanel,
-    layout: "flush",
-  });
-  app.slots.fileOpener({
-    id: "docs",
-    title: "Markdown",
-    extensions: ["md", "mdx", "markdown"],
-    component: DocsFileOpener,
-  });
-  app.slots.messageDirective({ id: "docs", component: DocsDirectiveCard });
+export default definePlugin({
+  inject: [Docs, Navigate, Shell, ThreadsView],
+  apply(ctx) {
+    ctx.shell.navPanel.add({
+      id: "docs",
+      title: "Docs",
+      icon: "FileText",
+      path: "docs",
+      component: NotesPanel,
+    });
+    ctx.shell.tab.add({
+      context: { kind: "nav-panel", panelId: "docs" },
+      availability: "fixed",
+      id: "navigation",
+      title: "Navigation",
+      icon: "FileText",
+      component: NotesNavigationPanel,
+      layout: "flush",
+    });
+    ctx.shell.tab.add({
+      context: { kind: "thread" },
+      availability: "action",
+      id: "document",
+      title: "Document",
+      icon: "FileText",
+      component: DocumentPanel,
+      layout: "flush",
+    });
+    ctx.shell.fileOpener.add({
+      id: "docs",
+      title: "Markdown",
+      extensions: ["md", "mdx", "markdown"],
+      component: DocsFileOpener,
+    });
+    ctx.threadsView.messageDirective.add({
+      id: "docs",
+      component: DocsDirectiveCard,
+    });
+  },
 });

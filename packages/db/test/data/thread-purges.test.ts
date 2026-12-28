@@ -15,6 +15,7 @@ import { noopNotifier } from "../../src/notifier.js";
 import { promptHistoryEntries, threads } from "../../src/schema.js";
 import { createMigratedConnection } from "../../src/testing.js";
 
+import { getOwnerUserId } from "../../src/data/users.js";
 function setup() {
   const db = createMigratedConnection();
   const host = upsertHost(db, noopNotifier, { name: "test-host" });
@@ -38,6 +39,7 @@ function seedThread(
   args: { eventBytes: number[]; lifecycleOwnerThreadId: string | null },
 ) {
   const thread = createThread(context.db, noopNotifier, {
+    createdByUserId: getOwnerUserId(context.db),
     projectId: context.project.id,
     providerId: "codex",
     environmentId: context.environment.id,
@@ -135,24 +137,24 @@ describe("thread purges", () => {
     requestThreadPurge(context.db, { now: 2, threadId: owned.id });
     requestThreadPurge(context.db, { now: 3, threadId: later.id });
 
-    expect(nextThreadPurge(context.db, { excludedThreadIds: new Set() })).toBe(
+    expect(nextThreadPurge(context.db, { excludedThreadIds: new Set() })?.threadId).toBe(
       owned.id,
     );
     expect(
-      nextThreadPurge(context.db, { excludedThreadIds: new Set([owned.id]) }),
+      nextThreadPurge(context.db, { excludedThreadIds: new Set([owned.id]) })?.threadId,
     ).toBe(later.id);
     context.db
       .delete(threads)
       .where(sql`${threads.id} = ${owned.id}`)
       .run();
-    expect(nextThreadPurge(context.db, { excludedThreadIds: new Set() })).toBe(
+    expect(nextThreadPurge(context.db, { excludedThreadIds: new Set() })?.threadId).toBe(
       owner.id,
     );
     context.db
       .delete(threads)
       .where(sql`${threads.id} = ${owner.id}`)
       .run();
-    expect(nextThreadPurge(context.db, { excludedThreadIds: new Set() })).toBe(
+    expect(nextThreadPurge(context.db, { excludedThreadIds: new Set() })?.threadId).toBe(
       later.id,
     );
     context.db

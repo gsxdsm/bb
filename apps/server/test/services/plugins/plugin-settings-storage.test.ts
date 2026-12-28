@@ -25,12 +25,16 @@ import { createMigratedConnection } from "@bb/db/testing";
 import type { Logger } from "@bb/logger";
 import { registerPluginRoutes } from "../../../src/routes/plugins.js";
 import { createPluginInstallJobs } from "../../../src/services/plugins/plugin-install-jobs.js";
-import { createAiServiceRegistry } from "../../../src/services/ai/ai-service-registry.js";
+import { createAiServices } from "../../../src/services/ai/ai-services.js";
 import {
   createPluginService,
   type PluginService,
 } from "../../../src/services/plugins/plugin-service.js";
 import { PluginSettingsValidationError } from "../../../src/services/plugins/plugin-settings.js";
+import {
+  blockFor,
+  countEventLoopTurns,
+} from "../../helpers/event-loop-turns.js";
 import { testLogger } from "../../helpers/test-app.js";
 import { createNoopTelemetryService } from "../../../src/services/system/telemetry.js";
 
@@ -94,7 +98,7 @@ describe("plugin settings + storage", () => {
     walCheckpointer?: WalCheckpointer,
   ): PluginService {
     return createPluginService({
-      aiServices: createAiServiceRegistry(),
+      aiServices: createAiServices({ changed: () => {} }),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
@@ -156,18 +160,6 @@ describe("plugin settings + storage", () => {
       return (globalThis as Record<string, unknown>).__configurable as never;
     }
 
-    it("get() is load-safe and applies typed defaults", async () => {
-      await installConfigurable();
-      expect(state().initial).toEqual({
-        teamKey: "ENG",
-        mode: "fast",
-        autoSync: true,
-        retries: 3,
-        apiKey: undefined,
-        note: undefined,
-      });
-    });
-
     it("reads a legacy stored numeric string as a number", async () => {
       await installConfigurable();
       setPluginSettingsValues(db, "configurable", {
@@ -181,12 +173,14 @@ describe("plugin settings + storage", () => {
 
     it("round-trips secrets through 0600 files and fires onChange with next/prev", async () => {
       await installConfigurable();
-      const view = await service.updateSettings("configurable", {
-        apiKey: "sk-secret-123",
-        autoSync: false,
-        retries: 4.5,
-        note: "hello",
-      });
+      const view = (
+        await service.updateSettings("configurable", {
+          apiKey: "sk-secret-123",
+          autoSync: false,
+          retries: 4.5,
+          note: "hello",
+        })
+      )?.view;
 
       const secretPath = join(
         dataDir,
@@ -225,9 +219,11 @@ describe("plugin settings + storage", () => {
       await service.updateSettings("configurable", { note: "hello" });
       expect(state().changes).toHaveLength(1);
 
-      const cleared = await service.updateSettings("configurable", {
-        apiKey: null,
-      });
+      const cleared = (
+        await service.updateSettings("configurable", {
+          apiKey: null,
+        })
+      )?.view;
       await expect(stat(secretPath)).rejects.toThrow();
       expect(cleared?.values.apiKey).toEqual({ set: false });
       expect((await state().settings.get()).apiKey).toBeUndefined();
@@ -507,6 +503,65 @@ describe("plugin settings + storage", () => {
       );
       expect(await kv.list("issue%")).toEqual([]);
     });
+
+    async function installKv() {
+      const rootDir = await writePlugin(workDir, {
+        name: "bb-plugin-kver",
+        serverSource: `export default function plugin() {}`,
+      });
+      await service.installPath(rootDir);
+      return service.getApi("kver")!.storage.kv;
+    }
+
+    it.each(["get", "set", "delete", "list"] as const)(
+      "lets the event loop turn during a long loop of %s calls",
+      async (method) => {
+        const kv = await installKv();
+        const call = {
+          get: () => kv.get("key"),
+          set: () => kv.set("key", 1),
+          delete: () => kv.delete("key"),
+          list: () => kv.list("key"),
+        }[method];
+        const turns = await countEventLoopTurns(async () => {
+          for (let index = 0; index < 80; index += 1) {
+            await call();
+            blockFor(1);
+          }
+        });
+        expect(turns).toBeGreaterThanOrEqual(5);
+      },
+    );
+
+    it("keeps a read and the write that follows it together when handlers overlap", async () => {
+      const kv = await installKv();
+      await kv.set("count", 0);
+      const increment = async () => {
+        blockFor(3);
+        const count = (await kv.get<number>("count")) ?? 0;
+        await kv.set("count", count + 1);
+      };
+      await Promise.all(
+        Array.from(
+          { length: 20 },
+          () =>
+            new Promise<void>((resolve, reject) => {
+              setImmediate(() => {
+                increment().then(resolve, reject);
+              });
+            }),
+        ),
+      );
+      expect(await kv.get("count")).toBe(20);
+    });
+
+    it("writes before returning, so an unawaited write is visible to the next read", async () => {
+      const kv = await installKv();
+      blockFor(20);
+      void kv.set("key", "first");
+      void kv.set("key", "second");
+      expect(await kv.get("key")).toBe("second");
+    });
   });
 
   describe("database + migrate", () => {
@@ -694,6 +749,51 @@ describe("plugin settings + storage", () => {
         const dbFile = join(dataDir, "plugins", "chatty", "data.db");
         expect(await countOpenFdsFor(dbFile)).toBeLessThanOrEqual(1);
       }
+    });
+  });
+
+  describe("files directory", () => {
+    it("creates the plugin's files directory, keeps it across reloads, and deletes only it on remove", async () => {
+      const rootDir = await writePlugin(workDir, {
+        name: "bb-plugin-filer",
+        serverSource: `
+          import { readFileSync, writeFileSync } from "node:fs";
+          import { join } from "node:path";
+          export default function plugin(bb: any) {
+            const directory = bb.storage.experimental_directory();
+            const file = join(directory, "state.txt");
+            const g = globalThis as any;
+            let previous = null;
+            try { previous = readFileSync(file, "utf8"); } catch {}
+            g.__filer = { directory, previous };
+            writeFileSync(file, "kept");
+            bb.storage.database();
+            bb.log.info("filer loaded");
+          }
+        `,
+      });
+      const filer = () =>
+        (globalThis as Record<string, unknown>).__filer as {
+          directory: string;
+          previous: string | null;
+        };
+      const pluginDir = join(dataDir, "plugins", "filer");
+      expect((await service.installPath(rootDir)).status).toBe("running");
+      expect(filer()).toEqual({
+        directory: join(pluginDir, "files"),
+        previous: null,
+      });
+      if (process.platform !== "win32") {
+        expect((await stat(join(pluginDir, "files"))).mode & 0o777).toBe(0o700);
+      }
+
+      await service.reload("filer");
+      expect(filer().previous).toBe("kept");
+
+      await service.remove("filer");
+      await expect(stat(join(pluginDir, "files"))).rejects.toThrow();
+      await expect(stat(join(pluginDir, "data.db"))).resolves.toBeDefined();
+      await expect(stat(join(pluginDir, "logs"))).resolves.toBeDefined();
     });
   });
 

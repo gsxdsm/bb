@@ -6,10 +6,7 @@ import remarkDirective from "remark-directive";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { expect } from "vitest";
-import {
-  repairStreamingMarkdownTail,
-  splitStreamingMarkdown,
-} from "@/components/thread/timeline/streaming-markdown-split";
+import { resolveStreamingMarkdown } from "@/components/thread/timeline/streaming-markdown-split";
 import {
   createMarkdownPieceCache,
   resolveMarkdownPieces,
@@ -32,13 +29,26 @@ interface RenderedMarkdownDocument {
   mounts: readonly string[];
 }
 
-const registry = buildMessageDirectiveRegistry([
-  { id: "inline-vis", pluginId: "demo", generation: 1, component: () => null },
-]);
+const registry = buildMessageDirectiveRegistry(
+  [
+    {
+      id: "inline-vis",
+      pluginId: "demo",
+      generation: 1,
+      component: () => null,
+    },
+  ],
+  {
+    unclaimed: "literal",
+    picks: {},
+    boot: { bbPluginIds: new Set(), settledOnce: true },
+  },
+);
 
 export const config: MarkdownPieceRenderConfig = {
   codeFenceRendererRegistry: null,
   components: {},
+  html: null,
   messageDirectiveRegistry: registry,
   rehypePlugins: [rehypeKatex],
   remarkPlugins: [
@@ -61,9 +71,28 @@ export function describeMarkdownChildren(
       isValidElement(child) ? `key:${String(child.key)}` : "text",
     ),
     mounts: mounts.map(
-      (mount) => `${mount.index}:${mount.slot.id}:${mount.source}`,
+      (mount) =>
+        `${mount.index}:${mount.kind === "plugin" ? mount.slot.id : mount.name}:${mount.source}`,
     ),
   };
+}
+
+export function wholeDocumentRemarkPlugins(
+  renderConfig: MarkdownPieceRenderConfig,
+  mounts: MountedMessageDirective[],
+): MarkdownPieceRenderConfig["remarkPlugins"] {
+  return [
+    ...renderConfig.remarkPlugins,
+    [
+      remarkMessageDirectives,
+      {
+        indexBase: 0,
+        limit: MESSAGE_DIRECTIVE_MOUNT_LIMIT,
+        mounts,
+        registry,
+      },
+    ],
+  ];
 }
 
 export function renderWholeDocument(
@@ -75,18 +104,7 @@ export function renderWholeDocument(
     children: body,
     components: renderConfig.components,
     rehypePlugins: renderConfig.rehypePlugins,
-    remarkPlugins: [
-      ...renderConfig.remarkPlugins,
-      [
-        remarkMessageDirectives,
-        {
-          indexBase: 0,
-          limit: MESSAGE_DIRECTIVE_MOUNT_LIMIT,
-          mounts,
-          registry,
-        },
-      ],
-    ],
+    remarkPlugins: wholeDocumentRemarkPlugins(renderConfig, mounts),
     urlTransform: renderConfig.urlTransform,
   });
   const children = (element.props as { children?: ReactNode }).children;
@@ -154,30 +172,16 @@ export function expectStreamedFixtureMatchesWholeDocument({
   text: string;
 }): void {
   const expectedDocuments = new Map<string, RenderedMarkdownDocument>();
-  const settledCache = createMarkdownPieceCache();
-  const tailCache = createMarkdownPieceCache();
+  const streamingCache = createMarkdownPieceCache();
   const completedCache = createMarkdownPieceCache();
   for (const end of chunkEnds(text, name.length)) {
-    const streamed = text.slice(0, end);
-    const split = splitStreamingMarkdown(streamed);
-    const live = repairStreamingMarkdownTail(split?.tail ?? streamed);
-    if (split === null) {
-      expectPiecesMatchWholeDocument(
-        settledCache,
-        live,
-        name,
-        expectedDocuments,
-      );
-    } else {
-      expectPiecesMatchWholeDocument(
-        settledCache,
-        split.settled,
-        name,
-        expectedDocuments,
-      );
-      expectPiecesMatchWholeDocument(tailCache, live, name, expectedDocuments);
-    }
+    expectPiecesMatchWholeDocument(
+      streamingCache,
+      resolveStreamingMarkdown(text.slice(0, end), true),
+      name,
+      expectedDocuments,
+    );
   }
-  expectPiecesMatchWholeDocument(settledCache, text, name, expectedDocuments);
+  expectPiecesMatchWholeDocument(streamingCache, text, name, expectedDocuments);
   expectPiecesMatchWholeDocument(completedCache, text, name, expectedDocuments);
 }

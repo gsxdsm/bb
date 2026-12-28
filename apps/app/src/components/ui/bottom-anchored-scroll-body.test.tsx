@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { getDefaultStore } from "jotai";
 import { useContext, useEffect, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -14,6 +14,7 @@ import { TimelineWindowedItems } from "@/components/thread/timeline/TimelineWind
 import { scrollPageToTop } from "@/lib/page-scroll-to-top";
 import { threadTimelineScrollAnchorAtomFamily } from "@/lib/thread-timeline-scroll-anchor";
 import { installFakeFlowLayout } from "@/test/fake-flow-layout";
+import { MarkdownPreview } from "./markdown-preview";
 
 const VIEWPORT_HEIGHT = 600;
 const FOOTER_HEIGHT = 80;
@@ -112,7 +113,8 @@ function setup(threadId: string, keys: string[]) {
   });
   restoreLayout = layout.restore;
   const view = render(<Shell threadId={threadId} keys={keys} />);
-  act(() => layout.flushResizeObservers());
+  act(() => layout.frame());
+  act(() => layout.frame());
   const topOf = (key: string) => {
     const row = document.querySelector(`[data-timeline-row-id="${key}"]`);
     if (row === null) throw new Error(`${key} is not mounted`);
@@ -141,6 +143,7 @@ describe("BottomAnchoredScrollBody", () => {
     const keysA = rowKeys("thread-a", 120);
     const first = setup("thread-a", keysA);
     act(() => first.layout.userScrollTo(first.layout.maxScrollTop() - 2_500));
+    act(() => first.layout.frame());
     const reader = first.firstVisible();
     const before = first.topOf(reader);
 
@@ -169,6 +172,7 @@ describe("BottomAnchoredScrollBody", () => {
     const keysA = rowKeys("thread-a", 120);
     const first = setup("thread-a", keysA);
     act(() => first.layout.userScrollTo(400));
+    act(() => first.layout.frame());
     const reader = first.firstVisible();
     const before = first.topOf(reader);
     first.view.unmount();
@@ -176,6 +180,7 @@ describe("BottomAnchoredScrollBody", () => {
     const second = setup("thread-a", keysA.slice(60));
     expect(second.layout.scrollTop).toBe(second.layout.maxScrollTop());
     act(() => second.view.rerender(<Shell threadId="thread-a" keys={keysA} />));
+    act(() => second.layout.frame());
 
     expect(second.topOf(reader)).toBe(before);
     expect(handles.bottomAnchor?.isAtBottom).toBe(false);
@@ -185,13 +190,14 @@ describe("BottomAnchoredScrollBody", () => {
     const keysA = rowKeys("thread-a", 120);
     const first = setup("thread-a", keysA);
     act(() => first.layout.userScrollTo(400));
+    act(() => first.layout.frame());
     first.view.unmount();
 
     const second = setup("thread-a", keysA.slice(60));
     expect(second.layout.scrollTop).toBe(second.layout.maxScrollTop());
     act(() => handles.bottomAnchor?.scrollToBottom());
     act(() => second.view.rerender(<Shell threadId="thread-a" keys={keysA} />));
-    act(() => second.layout.flushResizeObservers());
+    act(() => second.layout.frame());
 
     expect(second.layout.scrollTop).toBe(second.layout.maxScrollTop());
     expect(handles.bottomAnchor?.isAtBottom).toBe(true);
@@ -210,13 +216,13 @@ describe("BottomAnchoredScrollBody", () => {
     act(() => {
       vi.advanceTimersByTime(1_500);
     });
-    act(() => layout.flushResizeObservers());
+    act(() => layout.frame());
     act(() =>
       view.rerender(
         <Shell threadId="thread-a" keys={rowKeys("thread-a", 64)} />,
       ),
     );
-    act(() => layout.flushResizeObservers());
+    act(() => layout.frame());
 
     expect(layout.scrollTop).toBe(layout.maxScrollTop());
     expect(handles.bottomAnchor?.isAtBottom).toBe(true);
@@ -262,10 +268,13 @@ describe("BottomAnchoredScrollBody", () => {
     const end = layout.maxScrollTop();
 
     act(() => layout.userScrollTo(end - 400));
+    act(() => layout.frame());
     expect(handles.bottomAnchor?.isAtBottom).toBe(false);
     act(() => layout.userScrollTo(end - 100));
+    act(() => layout.frame());
     expect(handles.bottomAnchor?.isAtBottom).toBe(false);
     act(() => layout.userScrollTo(end));
+    act(() => layout.frame());
     expect(handles.bottomAnchor?.isAtBottom).toBe(true);
   });
 
@@ -275,7 +284,9 @@ describe("BottomAnchoredScrollBody", () => {
     const { layout, view, scrollElement } = setup("thread-a", keys);
     const end = layout.maxScrollTop();
     act(() => layout.userScrollTo(end - 500));
+    act(() => layout.frame());
     act(() => layout.userScrollTo(end));
+    act(() => layout.frame());
     expect(handles.bottomAnchor?.isAtBottom).toBe(true);
 
     act(() => {
@@ -286,7 +297,7 @@ describe("BottomAnchoredScrollBody", () => {
     act(() => {
       scrollElement.dispatchEvent(new Event("scroll"));
     });
-    act(() => layout.flushResizeObservers());
+    act(() => layout.frame());
 
     expect(layout.maxScrollTop()).toBe(end + 8 + heightOf(grown.at(-1) ?? ""));
     expect(layout.scrollTop).toBe(layout.maxScrollTop());
@@ -323,7 +334,7 @@ describe("BottomAnchoredScrollBody", () => {
         <Shell threadId="thread-a" keys={rowKeys("thread-a", 62)} />,
       ),
     );
-    act(() => layout.flushResizeObservers());
+    act(() => layout.frame());
     expect(layout.scrollTop).toBe(0);
     expect(topOf(keys[0] ?? "")).toBe(0);
     view.unmount();
@@ -352,6 +363,7 @@ describe("BottomAnchoredScrollBody", () => {
         keys,
       );
       act(() => layout.userScrollTo(layout.maxScrollTop() - 1_500));
+      act(() => layout.frame());
       act(() => {
         vi.advanceTimersByTime(500);
       });
@@ -368,7 +380,7 @@ describe("BottomAnchoredScrollBody", () => {
       act(() => {
         scrollElement.dispatchEvent(new Event("scroll"));
       });
-      act(() => layout.flushResizeObservers());
+      act(() => layout.frame());
 
       expect(layout.maxScrollTop() - layout.scrollTop).toBe(fromEnd);
       expect(topOf(reader)).toBe(before);
@@ -388,15 +400,16 @@ describe("BottomAnchoredScrollBody", () => {
       .querySelector(`[data-timeline-row-id="${last}"]`)
       ?.setAttribute("data-fake-height", "20");
     act(() => layout.layoutScrollTo(layout.maxScrollTop()));
-    act(() => layout.flushResizeObservers());
+    act(() => layout.frame());
     expect(handles.bottomAnchor?.isAtBottom).toBe(true);
     document
       .querySelector(`[data-timeline-row-id="${last}"]`)
       ?.setAttribute("data-fake-height", String(heightOf(last)));
-    act(() => layout.flushResizeObservers());
+    act(() => layout.frame());
     expect(layout.scrollTop).toBe(layout.maxScrollTop());
 
     act(() => layout.userScrollTo(layout.maxScrollTop() - 1_500));
+    act(() => layout.frame());
     act(() => {
       vi.advanceTimersByTime(500);
     });
@@ -410,6 +423,47 @@ describe("BottomAnchoredScrollBody", () => {
 
     expect(topOf(reader)).toBe(before);
     expect(handles.bottomAnchor?.isAtBottom).toBe(false);
+  });
+
+  it("keeps the code header in place when wrapping a partially visible reply above another row", () => {
+    const layout = installFakeFlowLayout({
+      scrollElement: () =>
+        document.querySelector<HTMLElement>("[data-page-scroll-viewport]"),
+      viewportHeight: 300,
+      heightOf: (element) => {
+        if (element.tagName !== "PRE") return null;
+        return element.classList.contains("whitespace-pre-wrap") ? 120 : 60;
+      },
+    });
+    restoreLayout = layout.restore;
+    const view = render(
+      <BottomAnchoredScrollBody footer={null} maxWidthClassName="max-w-none">
+        <div data-timeline-row-id="reply">
+          <div data-fake-height="100" />
+          <MarkdownPreview
+            content={
+              "```sh\npnpm exec playwright test tests/checkout.spec.ts --project=chromium\n```"
+            }
+          />
+        </div>
+        <div data-timeline-row-id="next" data-fake-height="400">
+          Next message
+        </div>
+      </BottomAnchoredScrollBody>,
+    );
+    act(() => layout.frame());
+    act(() => layout.userScrollTo(70));
+    const wrap = view.getByRole("button", { name: "Wrap lines" });
+    const next = view.getByText("Next message");
+    const nextTop = layout.topOf(next);
+    expect(layout.topOf(wrap)).toBe(30);
+
+    fireEvent.click(wrap);
+    act(() => layout.frame());
+
+    expect(wrap.getAttribute("aria-pressed")).toBe("true");
+    expect(layout.topOf(wrap)).toBe(30);
+    expect(layout.topOf(next)).toBe(nextTop + 60);
   });
 
   it("keeps the end and the composer still while an attached row expands", () => {
@@ -426,23 +480,18 @@ describe("BottomAnchoredScrollBody", () => {
         heights.set(toggled, heightOf(toggled) + growth),
       ),
     );
-    act(() => layout.flushResizeObservers());
+    act(() => layout.frame());
 
     expect(topOf(last)).toBe(lastBefore);
     expect(topOf(toggled)).toBe(toggledBefore - growth);
     expect(handles.bottomAnchor?.isAtBottom).toBe(true);
   });
 
-  it("renders the composer inside the timeline's scroll area, so wheel and gutter scrolling over it scroll the timeline", () => {
-    const { scrollElement } = setup("thread-a", rowKeys("thread-a", 5));
-
-    expect(scrollElement.contains(screen.getByText("composer"))).toBe(true);
-  });
-
   it("holds a collapsing row's bottom edge when the reader holds it", () => {
     const keys = rowKeys("thread-a", 60);
     const { layout, topOf, firstVisible } = setup("thread-a", keys);
     act(() => layout.userScrollTo(layout.maxScrollTop() - 1_200));
+    act(() => layout.frame());
     const key = firstVisible();
     const row = document.querySelector<HTMLElement>(
       `[data-timeline-row-id="${key}"]`,
@@ -459,7 +508,7 @@ describe("BottomAnchoredScrollBody", () => {
         update: () => handles.setHeights((heights) => heights.set(key, 40)),
       }),
     );
-    act(() => layout.flushResizeObservers());
+    act(() => layout.frame());
 
     expect(topOf(key) + 40).toBe(bottomBefore);
   });

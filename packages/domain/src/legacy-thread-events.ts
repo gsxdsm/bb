@@ -1,5 +1,6 @@
 import type { ThreadEventItemPresentation } from "./item-presentation.js";
 import type { ThreadEventType } from "./provider-event.js";
+import { sliceUtf16Head } from "@bb/text-utils";
 
 export const LEGACY_CODEX_GOAL_EXTENSION_KIND = "provider-codex/goal";
 
@@ -112,9 +113,34 @@ export function convertLegacyStoredThreadEvent(
         data: { interaction: legacyInteractionLifecycleRecord(rest, payload) },
       };
     }
+    case "provider.env-resolved": {
+      const entries = stored.data.entries;
+      if (!Array.isArray(entries) || !entries.some(isLegacyEnvEntry)) {
+        return stored;
+      }
+      return {
+        type: stored.type,
+        data: {
+          ...stored.data,
+          entries: entries.map((entry) => {
+            if (!isRecord(entry)) return entry;
+            const { value: _value, ...rest } = entry;
+            return rest;
+          }),
+        },
+      };
+    }
     default:
       return stored;
   }
+}
+
+function isLegacyEnvEntry(entry: unknown): boolean {
+  return (
+    isRecord(entry) &&
+    entry.value !== undefined &&
+    (entry.source === "shell" || typeof entry.value !== "string")
+  );
 }
 
 function legacyInteractionLifecycleRecord(
@@ -205,7 +231,7 @@ export function formatToolCallCommand(
   const compact = entries
     .map(([k, v]) => {
       const vs = typeof v === "string" ? v.trim() : JSON.stringify(v);
-      const display = vs.length > 40 ? `${vs.slice(0, 37)}...` : vs;
+      const display = vs.length > 40 ? `${sliceUtf16Head(vs, 37)}...` : vs;
       return `${k}: ${display}`;
     })
     .join(", ");

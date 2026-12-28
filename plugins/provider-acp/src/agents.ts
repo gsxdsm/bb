@@ -1,7 +1,7 @@
 import { z } from "zod";
-import type { PluginProviderReasoningLevel } from "@get-bb/plugin-sdk";
-import { experimental_acpLaunchSpecSchema } from "@get-bb/plugin-sdk/provider-bridge/acp";
-import type { AcpLaunchSpec } from "@get-bb/plugin-sdk/provider-bridge/acp";
+import type { ProviderReasoningLevel } from "@get-bb/plugin/server";
+import { acpLaunchSpecSchema } from "@get-bb/plugin/provider-bridge/acp";
+import type { AcpLaunchSpec } from "@get-bb/plugin/provider-bridge/acp";
 import type { AcpNativeRootsResolver } from "./native-roots/resolver.js";
 import { registryAgentIcon } from "./registry-icons.js";
 
@@ -19,17 +19,13 @@ export interface AcpAgentDefinition {
   icon?: string;
   launch: AcpLaunchSpec;
   dialect?: string;
-  parameterizedModelPicker?: boolean;
-  primaryModels?: readonly string[];
-  reasoningProbePriorityModelIds?: readonly string[];
   visibility?: "always" | "installed";
   signInCommand?: string;
-  guidedSignIn?: boolean;
   installUrl?: string;
   iconTint?: { light: string; dark: string };
   supportsManualCompaction?: boolean;
   fork?: "none" | "tip";
-  reasoningLevels?: readonly PluginProviderReasoningLevel[];
+  reasoningLevels?: readonly ProviderReasoningLevel[];
   providerUsage?: boolean;
   providerInstallation?: boolean;
   nativeRootsResolver?: AcpNativeRootsResolver;
@@ -39,7 +35,7 @@ export interface AcpAgentDefinition {
 const SLUG_PATTERN = /^[a-z0-9][a-z0-9-]*$/u;
 const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/u;
 
-const launchSpecFields = experimental_acpLaunchSpecSchema.shape;
+const launchSpecFields = acpLaunchSpecSchema.shape;
 
 export const customAcpAgentSchema = z
   .object({
@@ -63,12 +59,17 @@ export type CustomAcpAgent = z.infer<typeof customAcpAgentSchema>;
 
 const CUSTOM_AGENT_GLYPH = "Toolbox";
 
+const REGISTRY_AGENT_DIALECTS: Readonly<Record<string, string>> = {
+  "grok-build": "grok",
+};
+
 export function customAcpAgentDefinition(
   agent: CustomAcpAgent,
   shipped?: AcpAgentDefinition,
 ): AcpAgentDefinition {
   const nativeSkillRoots =
     agent.nativeSkillRoots ?? shipped?.launch.nativeSkillRoots;
+  const dialect = agent.dialect ?? REGISTRY_AGENT_DIALECTS[agent.id];
   return {
     id: formatCustomAcpProviderId(agent.id),
     displayName: agent.displayName,
@@ -92,7 +93,7 @@ export function customAcpAgentDefinition(
         : { permissionCli: agent.permissionCli }),
     },
     ...(agent.providerUsage ? { providerUsage: true } : {}),
-    ...(agent.dialect === undefined ? {} : { dialect: agent.dialect }),
+    ...(dialect === undefined ? {} : { dialect }),
     ...(shipped?.nativeRootsResolver === undefined
       ? {}
       : { nativeRootsResolver: shipped.nativeRootsResolver }),
@@ -132,7 +133,7 @@ export function parseCustomAcpAgents(args: {
       problems.push(`agent "${parsed.data.id}" is configured more than once`);
       continue;
     }
-    const launch = experimental_acpLaunchSpecSchema.safeParse(
+    const launch = acpLaunchSpecSchema.safeParse(
       customAcpAgentDefinition(parsed.data).launch,
     );
     if (!launch.success) {

@@ -1,7 +1,5 @@
-import {
-  experimental_PluginRpcRefusal,
-  type BbPluginApi,
-} from "@get-bb/plugin-sdk";
+import { HttpError, Refusal, type ServerContext } from "@get-bb/plugin/server";
+import type { Environments, Storage } from "@get-bb/plugin";
 import { z } from "zod";
 import {
   GIT_VIEWED_MAX_PATHS,
@@ -66,11 +64,11 @@ function targetKey(target: WorkspaceDiffTarget): string {
 }
 
 export function createGitViewed(
-  bb: BbPluginApi,
+  ctx: ServerContext<readonly [typeof Environments, typeof Storage]>,
   changed: (environmentId: string) => void,
 ): GitViewed {
-  const db = bb.storage.database();
-  bb.storage.migrate(db, VIEWED_MIGRATIONS);
+  const db = ctx.storage.sqlite();
+  ctx.storage.migrate(db, VIEWED_MIGRATIONS);
   const insert = db.prepare(
     `INSERT INTO viewed_files (environment_id, target_key, path, revision, updated_at)
      VALUES (?, ?, ?, ?, ?)
@@ -79,7 +77,7 @@ export function createGitViewed(
   );
 
   async function importCoreMarks(): Promise<void> {
-    const stored = await bb.storage.kv.get(VIEWED_MARKS_FROM_CORE_KEY);
+    const stored = await ctx.storage.kv.get(VIEWED_MARKS_FROM_CORE_KEY);
     if (stored === undefined) return;
     const marks = coreMarksSchema.parse(stored);
     db.transaction(() => {
@@ -93,7 +91,19 @@ export function createGitViewed(
         );
       }
     })();
-    await bb.storage.kv.delete(VIEWED_MARKS_FROM_CORE_KEY);
+    await ctx.storage.kv.delete(VIEWED_MARKS_FROM_CORE_KEY);
+  }
+
+  async function environmentExists(environmentId: string): Promise<boolean> {
+    try {
+      await ctx.environments.get(environmentId);
+      return true;
+    } catch (error) {
+      if (error instanceof HttpError && error.status === 404) {
+        return false;
+      }
+      throw error;
+    }
   }
 
   async function forgetDeletedEnvironments(): Promise<void> {
@@ -105,27 +115,23 @@ export function createGitViewed(
           .pluck()
           .all(),
       );
-    if (marked.length === 0) return;
-    const [listed, destroyed] = await Promise.all([
-      bb.sdk.environments.list(),
-      bb.sdk.environments.list({ status: "destroyed" }),
-    ]);
-    const existing = new Set(
-      [...listed, ...destroyed].map((environment) => environment.id),
-    );
     const remove = db.prepare(
       "DELETE FROM viewed_files WHERE environment_id = ?",
     );
-    for (const id of marked) if (!existing.has(id)) remove.run(id);
+    for (const id of marked) {
+      if (!(await environmentExists(id))) remove.run(id);
+    }
   }
 
   const ready = importCoreMarks().catch((error: unknown) =>
-    bb.log.warn(`Could not import Viewed marks: ${String(error)}`),
+    ctx.log.warn(`Could not import Viewed marks: ${String(error)}`),
   );
   void ready
     .then(forgetDeletedEnvironments)
     .catch((error: unknown) =>
-      bb.log.warn(`Could not forget deleted environments' Viewed marks: ${String(error)}`),
+      ctx.log.warn(
+        `Could not forget deleted environments' Viewed marks: ${String(error)}`,
+      ),
     );
 
   async function scopeKey(
@@ -133,14 +139,14 @@ export function createGitViewed(
     target: WorkspaceDiffTarget,
   ): Promise<string> {
     await ready;
-    await requireGitEnvironment(bb, environmentId);
+    await requireGitEnvironment(ctx.environments, environmentId);
     return targetKey(target);
   }
 
   return {
     async list(environmentId, target, paths) {
       if (paths !== undefined && paths.length > GIT_VIEWED_MAX_PATHS) {
-        throw new experimental_PluginRpcRefusal({
+        throw new Refusal({
           code: "invalid",
           message: `At most ${GIT_VIEWED_MAX_PATHS} paths can be listed at once.`,
         });

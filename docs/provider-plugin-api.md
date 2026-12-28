@@ -11,7 +11,7 @@ provider plugin is in the bb-plugin-authoring skill
 wire grammar is [provider-bridge-protocol.md](provider-bridge-protocol.md).
 
 A "provider" is a coding agent BB can run a thread on (Claude Code, Codex, Pi,
-ACP agents such as Cursor or Amp). The design goal is that **everything a
+ACP agents such as Grok Build or Amp). The design goal is that **everything a
 provider touches is owned by its plugin** — translating the agent's native
 output into BB's data model, projecting that data onto the timeline, and how
 its tools are represented — with the smallest possible provider-agnostic core.
@@ -41,7 +41,7 @@ timeline projection (core)  ─►  renderers (core + optional plugin web render
 ## 1. Registration (plugin server code)
 
 A plugin registers one or more providers through `bb.providers.register`. One
-plugin may own several providers (the ACP plugin owns Cursor and the
+plugin may own several providers (the ACP plugin owns Grok Build and the
 user-configured agents); user-configured instances are rows in the plugin's
 own settings that produce registrations at runtime.
 
@@ -73,6 +73,9 @@ bb.providers.register({
   },
   reasoningLevels: [
     // picker options; model/list is precise
+    // experimental_icon marks a mutually
+    // exclusive mode button beside the reasoning slider.
+    // Example: { id: "persistent", label: "Persistent", experimental_icon: "Infinity" }
     { id: "low", label: "Low" },
     { id: "high", label: "High" },
   ],
@@ -125,7 +128,7 @@ or when a probe fails transiently; a non-empty list has exactly one
 `models.scope` across daemon reconnects and server restarts, serves it
 immediately, and refreshes it in the background once it is 10 minutes old.
 `"host"` scope means the bridge answers from account or agent state and
-ignores the workspace path, so bb probes once per machine. A stored answer is
+ignores the folder path, so bb probes once per machine. A stored answer is
 discarded when the bridge fingerprint changes (plugin bundle digest, bridge
 options, env passthrough, contributed provider environment). A list that depends on login state, CLI version, or
 environment values is corrected only by the next refresh.
@@ -151,6 +154,12 @@ resolved with a `null` thread and project and expanded like a session's
 `options.envVars`. A bridge whose catalog depends on credentials or routing,
 such as Codex behind the Account Pooler, launches its listing process with
 these values so the picker matches what new threads can use.
+`commands/list`, `provider/health`, and `provider/installation/*` carry the
+same host-scoped `envVars`, so a contributed executable such as
+`BB_CLAUDE_CODE_EXECUTABLE` is the one bb lists commands from, reports as
+installed, and updates. `provider/usage` carries no `envVars`: it reports the
+machine's own sign-in, which routing env such as the Account Pooler's would
+replace.
 
 Still experimental on the declaration (see api_to_audit.md):
 
@@ -169,16 +178,16 @@ Still experimental on the declaration (see api_to_audit.md):
   `{ path, recursive?, ancestors?, namePrefix?, skipIfManifest? }`:
   `recursive` scans nested skill
   directories, `ancestors` (project roots only) also scans the same relative
-  directory in every ancestor of the workspace up to the repository root,
+  directory in every ancestor of the thread's folder up to the repository root,
   `namePrefix` is prepended to every name under the root, and `skipIfManifest`
   names the marker file whose presence makes bb skip a directory as a vendor
   plugin rather than a skill. A symlink out of a project root is followed
-  within the workspace for a plain root and within the repository root for a
+  within the folder for a plain root and within the repository root for a
   root that walks ancestors or that the plugin resolved. Declared roots are
-  relative to the host home (`user`) or the workspace (`project`) only.
+  relative to the host home (`user`) or the thread's folder (`project`) only.
 - `experimental_resolvesNativeRoots` — the plugin's `bb.host` entry answers
   `resolveNativeRoots({ providerId, cwd })` with the roots only that host
-  and workspace know: a moved config directory, installed vendor plugins,
+  and folder know: a moved config directory, installed vendor plugins,
   config-file entries. A host-absolute directory is always the resolver's
   answer. An answer lists each path once per side, and the
   `@get-bb/plugin-sdk/host` vendor-plugin readers keep the first root per path
@@ -248,12 +257,15 @@ semantics in [provider-bridge-protocol.md](provider-bridge-protocol.md),
   fork: "none" | "tip" | "checkpoint",
   approvalEnforcedBy: "runtime" | "provider",
   steerMode: "inject" | "queue", // declared and recorded; nothing acts on it yet
-  skills: { configure: boolean }, // the bridge handles skills/configure
+  skills: { configure: boolean, reconfigure?: boolean }, // handles skills/configure; reconfigure: a repeat applies to open sessions
+  mcpServers: { http: boolean }, // takes plugin-contributed HTTP MCP servers on thread/{start,resume,fork}
 }
 ```
 
 **Runtime → bridge**: `initialize`, `model/list`,
 `thread/{start,resume,fork,stop,discard,archive,unarchive,name/set,goal/clear}`,
+`thread/backgroundTask/stop` (only for a pending `backgroundTask` item the
+bridge marked `stoppable: true`),
 `turn/{start,steer}`, `skills/configure {roots}` (only when the handshake
 declares `skills.configure`),
 `provider/{health,usage,installation/status,installation/run}`.
@@ -271,8 +283,8 @@ bridge published as `bb/session-options`
 
 **Bridge → runtime**: notifications `thread/delta` (one streaming dialect, one
 usage dialect), `thread/identity`, `session/replaced`, `provider/recovery`,
-`provider/raw`, and `error`, plus the request channels `item/tool/call` and
-`interaction/request`.
+`provider/raw`, `notifications/cancelled`, and `error`, plus the request
+channels `item/tool/call` and `interaction/request`.
 
 Recovery is typed, never text-matched:
 
@@ -422,10 +434,31 @@ back as `{ kind: "request_answer", value }` — the form's submitted value,
 capped at 64 KiB (`PLUGIN_INTERACTION_MAX_PAYLOAD_BYTES`, the same cap on the
 request's `data`). The server accepts a request only while the plugin named
 by the prefix is loaded; a request for an unknown plugin is refused with an
-error the bridge sees. A provider's request has no cancel; backing out stops
-the turn, as with a provider's question. `value` is untrusted input to the
+error the bridge sees. The user cannot cancel a provider's request; backing out
+stops the turn, as with a provider's question. When the provider stops waiting
+on its own (a hook answered it, it timed out, or the provider resolved it), the
+bridge sends `notifications/cancelled` (`BRIDGE_NOTIFICATION_METHODS.requestCancelled`)
+with `{ requestId }`, the JSON-RPC id of its `interaction/request`, and
+does not expect a response. bb closes the card as interrupted, and the next
+queued message can dispatch. `value` is untrusted input to the
 bridge: no form schema exists for the server to validate it against, so a
 bridge parses it as it would any client-supplied JSON.
+
+**Answering without the user.** Sometimes a bridge must answer the provider
+with something the user did not choose: it cannot show the request, the
+runtime answers `interaction/request` with an error (bb stopped waiting), the
+resolution does not parse, the answer does not fit the provider's question,
+or the bridge withdraws a question it can no longer deliver. Every such answer
+sends the `provider.warning` delta that
+`experimental_unansweredInteractionWarning({ cause, answer })` builds, whatever
+the provider receives. A JSON-RPC error alone is not enough, because some
+providers report an error to the model as the user declining. Answer with the
+protocol's error where it has one, carrying
+`experimental_unansweredInteractionErrorMessage(cause)`, and with its cancel
+otherwise. A stopped turn needs no warning: the server marks the open question
+interrupted with the stop's reason. `src/contract-tests/unanswered-interactions.test.ts`
+in `@bb/provider-bridge-protocol` runs every first-party bridge through each
+case, one row per question kind the bridge routes.
 
 ## 5. Projection and rendering
 
@@ -451,7 +484,7 @@ app.slots.experimental_timelineRenderer({ kind, component });
 
 Core kinds always use core renderers, customized through `presentation` only.
 A provider plugin's frontend bundle loads like every other plugin's: in the
-deferred boot pass after the first route paints, not on first paint and not
+deferred boot pass after the first screen paints, not on first paint and not
 only when one of its providers is in use. Everything its `app.tsx` registers —
 a settings section, nav panel, palette action, provider icon,
 pending-interaction form, or `app.composer.customize` chrome — is present from
@@ -474,7 +507,9 @@ instead of answered from cache; a failure of that retry is reported in
 `modelLoadError`. Concurrent reads share one discovery request. Interactive
 pickers pass `preferCached: true` to answer immediately from the cache,
 including a recent model-load failure, while discovery refreshes in the
-background.
+background. A model with `reasoningDiscovery: "unknown"` has no reasoning
+levels yet. Pass its id as `selectedModel` (`--selected-model` in the CLI) to
+wait for that model's reasoning discovery; the result is cached.
 
 ## 6. Distribution
 

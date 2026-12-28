@@ -24,6 +24,8 @@ import type * as z from "zod";
 import type { ProviderFork } from "@bb/domain/provider-fork";
 import type {
   BbSdk,
+  EnvironmentCreateArgs,
+  EnvironmentCreateResult,
   PluginThreadMetadataListArgs,
   PluginThreadMetadataListResult,
   ThreadPluginMetadataArgs,
@@ -36,6 +38,10 @@ import type {
   TerminalSession,
 } from "@bb/server-contract";
 import type { JsonValue, ReadonlyJsonValue } from "./json-value.js";
+import type {
+  PluginProviderPlacement,
+  PluginServerBridgeFactory,
+} from "./server-bridge-contract.js";
 import type {
   ExperimentalPluginRpcHandlersWithContext,
   PluginRpcContract,
@@ -69,7 +75,7 @@ export interface PluginLogger {
 }
 
 // ---------------------------------------------------------------------------
-// Settings (design §4.2).
+// Settings.
 // ---------------------------------------------------------------------------
 
 export type PluginSettingDescriptor =
@@ -171,7 +177,7 @@ export interface PluginSettings {
 }
 
 // ---------------------------------------------------------------------------
-// Storage (design §4.3).
+// Storage.
 // ---------------------------------------------------------------------------
 
 export interface PluginKvStorage {
@@ -202,11 +208,42 @@ export interface PluginStorage {
    * Append-only — never reorder or edit shipped statements.
    */
   migrate(db: Database.Database, statements: string[]): void;
+  /**
+   * The plugin's own directory for files, at
+   * <dataDir>/plugins/<id>/files. Created (mode 0700) on each call if it does
+   * not exist, so call it where the path is needed. bb snapshots it with
+   * `data.db` and secrets before a git: or npm: update, restores it on
+   * rollback, and deletes it when the plugin is uninstalled; `data.db` and
+   * logs survive uninstall. Experimental: see docs/api_to_audit.md.
+   */
+  experimental_directory(): string;
 }
 
 // ---------------------------------------------------------------------------
-// Thread lifecycle events (design §4.5).
+// Thread lifecycle events.
 // ---------------------------------------------------------------------------
+
+/**
+ * One terminal outcome of the work on a thread, in a single union so a plugin
+ * that keeps a record per run handles every way that work can end in one
+ * exhaustive `switch`. Experimental: see docs/api_to_audit.md.
+ *
+ * - `completed`: the thread went idle; `lastAssistantText` as on `thread.idle`.
+ * - `failed`: the thread landed in `error`; `error` as on `thread.failed`.
+ * - `cancelled`: a queued message was removed before it dispatched; `entry`
+ *   is that message, so `entry.originPluginId` says whose it was.
+ * - `archived` / `deleted`: the thread itself is gone.
+ */
+export type PluginThreadSettledEvent =
+  | {
+      outcome: "completed";
+      thread: ThreadResponse;
+      lastAssistantText: string | null;
+    }
+  | { outcome: "failed"; thread: ThreadResponse; error: string | null }
+  | { outcome: "cancelled"; thread: ThreadResponse; entry: ThreadQueuedMessage }
+  | { outcome: "archived"; thread: ThreadResponse }
+  | { outcome: "deleted"; thread: ThreadResponse };
 
 /**
  * Why a turn failed, assembled by core from the failed turn's own records so a
@@ -267,7 +304,7 @@ export interface PluginTurnFailedEvent {
 }
 
 /**
- * Lifecycle events a plugin can observe with `bb.events.on` (design §4.5).
+ * Lifecycle events a plugin can observe with `bb.events.on`.
  *
  * **Events are announcements core makes.** Something already happened; a
  * handler is told about it and whatever it returns is IGNORED. Handlers run
@@ -350,11 +387,13 @@ export interface PluginThreadEventPayloads {
    *
    * A re-queue fires this again with the new wait, because a row that moved
    * from one wait to another is news to whoever was waiting on the old one.
+   * A grouped dispatch that is re-queued fires it once for every row.
    */
   "message.queued": { entry: ThreadQueuedMessage };
   /**
-   * Fired after a queued row's waits all cleared and it dispatched. The turn
-   * it carried runs after this, so a handler must not assume it has started.
+   * Fired after a queued row's waits all cleared and it dispatched. Rows
+   * grouped into one dispatch each fire it, in queue order. The turn it
+   * carried runs after this, so a handler must not assume it has started.
    */
   "message.dispatched": { entry: ThreadQueuedMessage };
   /**
@@ -370,7 +409,8 @@ export interface PluginThreadEventPayloads {
   "turn.failed": PluginTurnFailedEvent;
   /**
    * Fired after a queued row is removed before it ever dispatched — the user
-   * deleted it from the queued card or `bb thread queue`. This is the only
+   * deleted it from the queued card or `bb thread queue`, or an edit of an
+   * earlier message discarded a queued retry of a turn it replaced. This is the only
    * signal for that removal: a plugin holding external resources for a
    * waiting message (a sandbox mid-provision, a reserved slot) releases them
    * here. Rows that dispatch fire `message.dispatched` instead, and rows that
@@ -378,6 +418,13 @@ export interface PluginThreadEventPayloads {
    * event, not this one.
    */
   "message.cancelled": { entry: ThreadQueuedMessage };
+  /**
+   * Fired with every `thread.idle`, `thread.failed`, `thread.archived` and
+   * `thread.deleted`, and with every `message.cancelled` whose thread still
+   * exists, as one {@link PluginThreadSettledEvent}. Experimental: see
+   * docs/api_to_audit.md.
+   */
+  "experimental_thread.settled": PluginThreadSettledEvent;
 }
 
 export type PluginThreadEventName = keyof PluginThreadEventPayloads;
@@ -443,7 +490,9 @@ export type PluginEnvironmentProviderDeclaration<
 export interface PluginEnvironments {
   /**
    * Offer a place threads can run. Registering an id this plugin already
-   * registered replaces it. Experimental: see docs/api_to_audit.md.
+   * registered replaces it. Providers receive the environment being created,
+   * so core can also create environments before any thread exists.
+   * Experimental: see docs/api_to_audit.md.
    */
   register<
     const Requires extends PluginEnvironmentProviderRequirements,
@@ -488,17 +537,35 @@ export interface ServerAccessGrant {
   headers?: Record<string, string>;
 }
 
+export type ServerAccessRouteKind =
+  | "local-network"
+  | "private-overlay"
+  | "relay"
+  | "custom";
+
 export interface ServerAccessProviderDeclaration {
   id: string;
   displayName: string;
   description: string;
+  /**
+   * How machines and apps travel to this server over the provider's address.
+   * Core ranks enabled routes by kind (local network, private overlay such as
+   * a tailnet, relay, then custom) until the user orders them in Settings.
+   * New machines install on a `"relay"` or `"custom"` route before a
+   * `"local-network"` or `"private-overlay"` one. Plugins built against an SDK
+   * before 0.6.188 may omit it; core treats those as `"custom"`.
+   */
+  routeKind: ServerAccessRouteKind;
   availability():
     | (import("./machine-provider.js").PluginMachineProviderAvailability & {
         serverUrl?: string;
+        /** More addresses of the same route, for a computer on several networks. */
+        otherUrls?: string[];
       })
     | Promise<
         import("./machine-provider.js").PluginMachineProviderAvailability & {
           serverUrl?: string;
+          otherUrls?: string[];
         }
       >;
   acquire(context: {
@@ -514,6 +581,21 @@ export interface ServerAccessProviderDeclaration {
   }): Promise<void>;
 }
 
+/** What bb answers on this computer's own network. */
+export interface ServerAccessListening {
+  /**
+   * Whether bb may answer there. The user decides in Settings → Machines, and
+   * bb also needs Require sign-in to be on.
+   */
+  permission: "allowed" | "off" | "sign-in-required";
+  /** The port that bb answers on. */
+  port: number;
+  /** Where bb answers now, without the addresses it could not open. */
+  addresses: string[];
+  /** Why bb could not open some addresses. */
+  error: string | null;
+}
+
 export interface PluginServerAccess {
   register(declaration: ServerAccessProviderDeclaration): void;
   /**
@@ -522,6 +604,12 @@ export interface PluginServerAccess {
    * which re-checks availability for Machines settings and creation banners.
    */
   recheck(): void;
+  /**
+   * Open bb's port on private IPv4 addresses of this computer, in place of the
+   * ones this plugin asked for before. bb opens them only while the user
+   * allows it, and closes them when the plugin stops.
+   */
+  listenOn(addresses: readonly string[]): ServerAccessListening;
 }
 
 export interface PluginMachines extends MachineBootstrapApi {
@@ -566,19 +654,21 @@ export type PluginDispatchEnvironmentIntent =
  *
  * `proceed` lets the attempt continue. `wait` QUEUES the message as a row
  * whose `waitingOn` names this plugin and carries `reason` verbatim; the
- * row stays queued until `sendAt` comes due, capacity frees, the user sends
+ * row stays queued until `recheckAt` comes due, capacity frees, the user sends
  * it now, or the orphan sweep clears it because this plugin is no longer
- * running. `sendAt` (epoch ms) sets the row's own `sendAt`, so core's due sweep
- * re-attempts at that instant without the plugin holding a timer of its own —
- * which is what a rate-limit window wants. `reject` refuses the attempt
- * outright: `message` is shown to the user verbatim.
+ * running. `recheckAt` (epoch ms) is when core's due sweep re-asks, without
+ * the plugin holding a timer of its own — which is what a rate-limit window
+ * wants. It is not the message's schedule: the row's `sendAt` stays the
+ * sender's time, and a message the sender scheduled never dispatches before
+ * that time, even when this hook proceeds earlier. `reject` refuses the attempt outright:
+ * `message` is shown to the user verbatim.
  *
  * There is deliberately no "handled it myself" answer and no amendment arm —
  * a hook is a decision, never an owner or an author of the work.
  */
 export type MessageDispatchHookDecision =
   | { action: "proceed" }
-  | { action: "wait"; reason: string; sendAt?: number | null }
+  | { action: "wait"; reason: string; recheckAt?: number | null }
   | { action: "reject"; message: string };
 
 /**
@@ -644,7 +734,9 @@ export type PluginDispatchAttemptKind = "start-turn" | "join-turn";
  * of core's own notices to a thread (a child finished, needs attention, or
  * changed owner), which arrives with `initiator: "system"`. Compaction and an
  * edited message's re-send operate on the existing conversation and do not
- * pass through it. A handler must therefore be idempotent for one logical
+ * pass through it. A send that asks to compact first is decided before the
+ * compaction runs: a `wait` holds the compaction with the message, and a
+ * `reject` leaves the context uncompacted. A handler must therefore be idempotent for one logical
  * dispatch: passes re-run on every drain, on restart, and on retry.
  */
 export interface MessageDispatchHookContext {
@@ -673,7 +765,10 @@ export interface MessageDispatchHookContext {
   environmentIntent: PluginDispatchEnvironmentIntent | null;
   input: PluginDispatchInput;
   requestedExecution: PluginDispatchExecution;
-  /** Where each execution value came from. */
+  /**
+   * Where each execution value came from. A queued re-attempt reports what
+   * its first attempt was sent with.
+   */
   executionSources: PluginDispatchExecutionSources;
   /** Whether this attempt starts a turn or joins a running one. */
   attempt: PluginDispatchAttemptKind;
@@ -734,19 +829,50 @@ export interface MessageDispatchHookContext {
  * derive from this map — and so does the server's hook registry — so a
  * half-added hook does not compile.
  *
- * One hook today: `message.dispatch`, THE admission checkpoint, run identically
- * for a thread's first message, a follow-up, a steer, a retry, and every
- * re-attempt a drain makes. It replaced the earlier `thread.create` +
- * `turn.submit` pair, whose split was an accident of where the code happened to
- * branch rather than a difference a plugin needed to see — the attempt's own
- * `attempt` kind carries what actually differs.
+ * `message.dispatch` is THE admission checkpoint, run identically for a
+ * thread's first message, a follow-up, a steer, a retry, and every re-attempt a
+ * drain makes. It replaced the earlier `thread.create` + `turn.submit` pair,
+ * whose split was an accident of where the code happened to branch rather than
+ * a difference a plugin needed to see — the attempt's own `attempt` kind
+ * carries what actually differs.
+ *
+ * `thread.delete_finalize` runs before core finishes deleting a thread by
+ * removing its rows from the database, so a plugin can copy the thread first.
  */
 export interface PluginHookSignatures {
   "message.dispatch": {
     context: MessageDispatchHookContext;
     decision: MessageDispatchHookDecision;
   };
+  "thread.delete_finalize": {
+    context: ThreadDeleteFinalizeHookContext;
+    decision: ThreadDeleteFinalizeHookDecision;
+  };
 }
+
+/**
+ * A deleted thread core is about to remove from the database. The thread is
+ * already hidden and can no longer change, and every read that works on a
+ * thread id, such as `bb.sdk.threads.experimental_export`, still works until
+ * the removal starts.
+ */
+export interface ThreadDeleteFinalizeHookContext {
+  threadId: string;
+  projectId: string;
+}
+
+/**
+ * `proceed` lets core remove the rows. `wait` keeps them: core asks again
+ * about every 10 seconds and on every restart, until every plugin answers
+ * `proceed`. Once the removal starts core never asks about that thread again.
+ *
+ * A handler that throws, times out or returns something else counts as
+ * `wait`. A plugin that is disabled or uninstalled is not asked, so its
+ * threads are removed without it.
+ */
+export type ThreadDeleteFinalizeHookDecision =
+  | { action: "proceed" }
+  | { action: "wait" };
 
 export type PluginHookName = keyof PluginHookSignatures;
 
@@ -767,6 +893,9 @@ export interface PluginHooks {
    * pre-commit and post-commit hooks, and the reason the two live in separate
    * namespaces rather than behind one `on`.
    *
+   * The rules below describe `message.dispatch`; `thread.delete_finalize`
+   * has its own, on {@link ThreadDeleteFinalizeHookDecision}.
+   *
    * Handlers for a hook run as a deterministic chain in plugin install order,
    * a `reject` short-circuits the pass, and `wait` decisions are COLLECTED
    * across the whole pass rather than short-circuiting. The attempt proceeds
@@ -778,7 +907,7 @@ export interface PluginHooks {
    *
    * Fail-closed: a handler that throws or exceeds the 10 second decision box
    * FAILS THE ATTEMPT with this plugin named. Decide in milliseconds — if the
-   * answer needs real work, return `wait` with a `sendAt` and answer again on
+   * answer needs real work, return `wait` with a `recheckAt` and answer again on
    * the re-attempt.
    *
    * The whole pass runs under one server-wide lock, so a counting handler never
@@ -798,7 +927,7 @@ export interface PluginHooks {
    *
    * **The pair to `on`.** `on` answers the question core asks; `recheck`
    * asks core to ask it again. Core owns the re-draining and the clock — the
-   * `sendAt` due sweep is still core's — and a plugin owns every other
+   * `recheckAt` due sweep is still core's — and a plugin owns every other
    * condition its own waits depend on. When that condition changes, say so
    * here and answer the hook again on the re-attempt; there is no way to
    * release a specific row, and there does not need to be.
@@ -818,12 +947,15 @@ export interface PluginHooks {
    * rows, exactly as the due sweep's do. Awaiting completion would also mean
    * awaiting a full hook pass from inside whatever called this, which for a
    * handler holding the evaluation lock could not complete. Fire and forget.
+   *
+   * `thread.delete_finalize` needs no recheck: core asks it again about every
+   * 10 seconds.
    */
   recheck(hook: PluginHookName): Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
-// Wire surfaces: HTTP, rpc, realtime (design §4.6/§4.7).
+// Wire surfaces: HTTP, rpc, realtime.
 // ---------------------------------------------------------------------------
 
 export type PluginHttpAuthMode = "local" | "token" | "none";
@@ -861,11 +993,33 @@ export type ExperimentalPluginWebSocketHandler = (
   context: ExperimentalPluginWebSocketContext,
 ) => ExperimentalPluginWebSocketHandlers;
 
+export interface PluginHttpRouteOptions {
+  auth?: PluginHttpAuthMode;
+  /**
+   * Also admit OAuth clients that a gate in front of bb (bb connect, or a
+   * tunnel plugin using `bb.server.experimental_tunnelMarker`) let in with
+   * this scope in `x-bb-gate-oauth-scope`. Only with auth "local". Core
+   * answers a client whose grant lacks the scope with 403 before the
+   * handler runs.
+   */
+  experimental_oauthScope?: string;
+}
+
+export type ExperimentalPluginHttpCaller =
+  | { kind: "machine"; hostId: string | null }
+  | { kind: "owner"; serverHostId: string | null }
+  | { kind: "other" };
+
 export interface PluginHttp {
+  /** Identity resolved by core, not by the route or its token. An unmapped Connect machine has no hostId. */
+  experimental_caller(context: Context): ExperimentalPluginHttpCaller;
+
   /**
    * Register an HTTP route, mounted at
    * `/api/v1/plugins/<id>/http/<path>`. Auth modes (default "local"):
-   * - "local": Origin/Host must be a local BB app origin; non-GET requires
+   * - "local": the caller must be signed in to bb (this machine, a signed-in
+   *   device, or an enrolled machine), or any caller while Require sign-in
+   *   is off. A browser Origin must be a bb app origin, and non-GET requires
    *   content-type application/json (forces a CORS preflight).
    * - "token": requires the per-plugin token (`bb plugin token <id>`) via
    *   the x-bb-plugin-token header or ?token=.
@@ -875,7 +1029,7 @@ export interface PluginHttp {
     method: string,
     path: string,
     handler: PluginHttpHandler,
-    opts?: { auth?: PluginHttpAuthMode },
+    opts?: PluginHttpRouteOptions,
   ): void;
 
   /**
@@ -912,6 +1066,7 @@ export interface PluginRpc {
    * `{ ok: false, error: { code, message, issues? } }`. Each handler gets
    * the call's context as its second argument; `experimental_caller` names
    * the plugin that called through `bb.sdk.plugins.callRpc`, or `client`,
+   * `experimental_user` is the bb user the call acts for,
    * and `experimental_signal` aborts when the caller stops waiting or this
    * plugin instance is reloaded, disabled or removed.
    */
@@ -936,7 +1091,7 @@ export interface PluginRealtime {
 }
 
 // ---------------------------------------------------------------------------
-// Background services and schedules (design §4.8).
+// Background services and schedules.
 // ---------------------------------------------------------------------------
 
 export interface PluginBackground {
@@ -956,16 +1111,26 @@ export interface PluginBackground {
   ): void;
   /**
    * Register a cron schedule (5-field expression, server-local time). The
-   * durable row keyed (pluginId, name) is upserted at load; the periodic
-   * sweep claims due rows with a CAS on next_run_at, but only while this
-   * plugin is loaded. Failures land in last_status/last_error, visible in
+   * durable row keyed (pluginId, name) is upserted at load and keeps its
+   * next due time across reloads and server restarts while the cron is
+   * unchanged; a changed cron starts from the next time it matches. The
+   * periodic sweep (every 10 s) claims due rows with a CAS on next_run_at,
+   * but only while this plugin is loaded.
+   *
+   * Missed runs are caught up once: due times that pass while the server is
+   * down, the plugin is not loaded, or this schedule's previous run is still
+   * going produce a single run at the next sweep, not one per missed time.
+   * Runs of one schedule never overlap. Runs are not awaited by the sweep,
+   * so a slow run delays neither other schedules nor core's own sweeps;
+   * there is no time limit, and a reload or disable releases a run still
+   * going. Failures land in last_status/last_error, visible in
    * `bb plugin list`.
    */
   schedule(name: string, cron: string, fn: () => void | Promise<void>): void;
 }
 
 // ---------------------------------------------------------------------------
-// Agent-facing CLI subcommands (design §4.4).
+// Agent-facing CLI subcommands.
 // ---------------------------------------------------------------------------
 
 export interface PluginCliCommandInfo {
@@ -1104,11 +1269,11 @@ export interface PluginCli {
 }
 
 // ---------------------------------------------------------------------------
-// Agent surfaces: per-turn context and native tools (design §4.4).
+// Agent surfaces: per-turn context and native tools.
 // ---------------------------------------------------------------------------
 
-/** Per-turn context handed to bb.agents context providers (design §4.4). */
-/** MCP-style content parts a native tool may return (design §4.4). */
+/** Per-turn context handed to bb.agents context providers. */
+/** MCP-style content parts a native tool may return. */
 export type PluginAgentToolContentPart =
   | { type: "text"; text: string }
   | { type: "image"; data: string; mimeType: string };
@@ -1117,10 +1282,16 @@ export type PluginAgentToolResult =
   | string
   | { content: PluginAgentToolContentPart[]; isError?: boolean };
 
-/** Per-call context handed to a native tool's execute (design §4.4). */
+/** Per-call context handed to a native tool's execute. */
 export interface PluginAgentToolContext {
   threadId: string;
   projectId: string;
+  /**
+   * The id of this call's timeline row: the `callId` an
+   * `experimental_timelineRenderer` component receives for that row. Use it
+   * to tie what the plugin keeps about the call to the row that shows it.
+   */
+  callId: string;
   /**
    * Aborts when the tool-call request is cancelled, the thread is stopped or
    * deleted, or this plugin is disposed. Opening a form with `bb.ui.requestInput`
@@ -1128,7 +1299,11 @@ export interface PluginAgentToolContext {
    * and request cancellation no longer aborts this signal. The tool's eventual
    * result is delivered as a system message (success steers a running turn or
    * starts a new one; an `isError` result only steers). Thread stop/delete and
-   * plugin disposal still abort the signal after detachment.
+   * plugin disposal still abort the signal after detachment. When this plugin
+   * is disposed (reloaded, updated, disabled or removed), BB ignores the
+   * tool's later result and tells the agent at once that the call failed,
+   * starting a new turn if the agent is idle, so it can call the tool again.
+   * When BB shuts down, it tells the agent the same when BB next starts.
    */
   signal: AbortSignal;
 }
@@ -1188,6 +1363,16 @@ export interface PluginAgentToolRegistrationBase {
    * BB's standard rendering. See docs/api_to_audit.md.
    */
   presentation?: PluginRowPresentation;
+  /**
+   * Some agents keep only part of a long tool list (Antigravity caps the total
+   * size of its MCP tool definitions). For those, bb lists only a few tools
+   * directly and serves the rest through `bb_search_tools` and
+   * `bb_call_tool`. Set this for a tool the agent must see without searching,
+   * such as a question tool. Keep it small: bb lists marked tools only while
+   * they fit its direct-listing budget, and defers the rest. Other agents list
+   * every tool either way.
+   */
+  experimental_alwaysListed?: boolean;
 }
 
 /** Stable, plain-data context resolved by the server for one agent session. */
@@ -1211,6 +1396,11 @@ export interface PluginAgentConfigurationContext {
     name: string;
     gitRemoteUrl: string | null;
   };
+  /**
+   * `null` for a thread of a provider whose agent runs in the bb server
+   * (`experimental_placement: "server"`): such a thread has no environment.
+   * Experimental: `null` appears only with those providers.
+   */
   environment: {
     id: string;
     name: string | null;
@@ -1218,11 +1408,15 @@ export interface PluginAgentConfigurationContext {
     branchName: string | null;
     /** @deprecated Use environment provider identity and capabilities instead. */
     workspaceProvisionType: WorkspaceProvisionType | null;
-  };
+  } | null;
+  /**
+   * `null` for a thread of a provider whose agent runs in the bb server: it
+   * runs on no host. Experimental, as for `environment`.
+   */
   host: {
     id: string;
     name: string;
-  };
+  } | null;
   provider: {
     id: string;
     model: string;
@@ -1275,6 +1469,107 @@ export interface PluginAgentConfiguration {
   /** Optional dynamic instructions. Output is truncated to 32768 characters. */
   instructions?: string;
 }
+
+/**
+ * A group of tools a plugin's tool source offers. See
+ * {@link PluginAgents.experimental_registerToolSource}.
+ */
+export interface ExperimentalPluginSourceToolNamespace {
+  /** 1 to 64 characters of `[a-zA-Z0-9_-]`, unique within the result.
+   * `plugins` is bb's own and refused. */
+  name: string;
+  /** One line about the group, written by the plugin, not by a service it
+   * reaches. Whitespace is collapsed and text past 120 characters is cut. */
+  description: string;
+}
+
+/**
+ * One tool a plugin's tool source offers a thread's agent. See
+ * {@link PluginAgents.experimental_registerToolSource}.
+ */
+export interface ExperimentalPluginSourceTool {
+  /** 1 to 64 characters of `[a-zA-Z0-9_-]`, unique within the result. */
+  name: string;
+  /** What the tool does, for the model. At most 4096 characters. */
+  description: string;
+  /** JSON-schema object (root `type: "object"`, at most 128 KiB serialized)
+   * for the arguments. Arguments reach {@link ExperimentalPluginToolSource.execute}
+   * unvalidated. */
+  inputSchema: Record<string, unknown>;
+  /** The `name` of one of the result's `namespaces`. A tool naming
+   * no listed namespace is left out. */
+  namespace?: string;
+}
+
+/** What a tool source's `list` returns. */
+export interface ExperimentalPluginToolSourceListing {
+  /** At most 128. */
+  tools: readonly ExperimentalPluginSourceTool[];
+  /**
+   * Groups for agents that group their tools: bb harness names each in its
+   * prompt and finds its tools on demand, so a namespace keeps its line while
+   * its tools change or while it has none. Agents that run on a machine get
+   * the tools without them. At most 128.
+   */
+  namespaces?: readonly ExperimentalPluginSourceToolNamespace[];
+}
+
+/** A plugin's per-thread tools. See
+ * {@link PluginAgents.experimental_registerToolSource}. */
+export interface ExperimentalPluginToolSource {
+  /** The tools for this thread's agent, or `null` for none. Synchronous; runs
+   * where `configure` runs, with the same context. */
+  list(
+    context: PluginAgentConfigurationContext,
+  ): ExperimentalPluginToolSourceListing | null;
+  /** Run one of the tools `list` offered this thread, by its name. */
+  execute(
+    name: string,
+    params: unknown,
+    ctx: PluginAgentToolContext,
+  ): PluginAgentToolResult | Promise<PluginAgentToolResult>;
+  /** How the transcript shows a call of any of these tools. */
+  presentation?: PluginRowPresentation;
+}
+
+/**
+ * One HTTP MCP server a plugin adds to an agent session. See
+ * {@link PluginAgents.experimental_contributeMcpServers}.
+ */
+export type ExperimentalPluginMcpServer = {
+  /**
+   * The server's name in the agent: 1 to 64 characters of `[a-zA-Z0-9_-]`.
+   * Agents build tool names from it (`mcp__<name>__<tool>` in Claude Code).
+   */
+  name: string;
+  /**
+   * Headers the agent sends with every request to the server. Values reach
+   * the agent's process and its MCP client, so send a credential that is
+   * scoped to the thread and expires, not a long-lived secret.
+   */
+  headers?: Readonly<Record<string, string>>;
+} & (
+  | {
+      /**
+       * Path of one of this plugin's `bb.http.route` routes, such as
+       * `"/mcp"`, optionally with a query string. bb turns it into an
+       * address the agent's machine can reach: on a machine that is not the
+       * server's, requests go through that machine's bb daemon, which signs
+       * them as the machine. The daemon sets `Authorization` itself, so that
+       * header is refused here; identify the thread with a header of your own.
+       */
+      route: string;
+      url?: never;
+    }
+  | {
+      /**
+       * An absolute `http:` or `https:` address, used as given. It must be
+       * reachable from the machine the agent runs on.
+       */
+      url: string;
+      route?: never;
+    }
+);
 
 // ---------------------------------------------------------------------------
 // Agent provider declarations.
@@ -1388,9 +1683,9 @@ export interface PluginProviderOptionDescriptor {
   description?: string;
   /** Host glyph name (`"Zap"`) or declared icon (`"<pluginId>/<name>"`, an
    * entry of this plugin's `bb.branding.experimental_icons`; any other plugin
-   * id or an undeclared name fails the load) shown beside a selected service
-   * tier. Host glyphs draw filled. Ignored for reasoning levels. Defaults to
-   * `"Zap"`. */
+   * id or an undeclared name fails the load). Service tiers default to
+   * `"Zap"`. On a reasoning level, an icon marks a separate mode button
+   * beside the effort slider. */
   experimental_icon?: string;
 }
 
@@ -1441,6 +1736,9 @@ export type PluginProviderModelCatalogScope = "host" | "workspace";
 
 /** See {@link PluginProviderDeclaration.completedTurnDisplay}. */
 export type PluginProviderCompletedTurnDisplay = "collapse" | "flat";
+
+/** See {@link PluginProviderDeclaration.experimental_activeTurnDisplay}. */
+export type PluginProviderActiveTurnDisplay = "rows" | "rollup";
 
 /**
  * One cold-cache fallback model. The provider's live `model/list` result is
@@ -1548,6 +1846,23 @@ export interface PluginProviderDeclaration {
    */
   experimental_visibility?: "always" | "installed";
   /**
+   * Where the provider's agent runs. `"host"` (the default) is the plugin's
+   * `bb.host` provider bridge on the machine of the thread's environment.
+   * `"server"` runs `experimental_serverBridge` in the bb server process: a
+   * thread on the provider is created with no environment, needs no machine
+   * to start, and keeps working with no daemon connected. A server-placed
+   * provider needs no `bb.host` entry.
+   */
+  experimental_placement?: PluginProviderPlacement;
+  /**
+   * The in-process bridge of a `"server"`-placed provider. Core calls the
+   * factory once per registration with the host object the bridge emits
+   * `thread/delta` batches through, and routes the provider's thread
+   * commands to the returned handlers. Required when
+   * `experimental_placement` is `"server"`, refused otherwise.
+   */
+  experimental_serverBridge?: PluginServerBridgeFactory;
+  /**
    * The sessionless maintenance requests the provider's bridge implements
    * (docs/provider-plugin-api.md §1). Each defaults to false when omitted.
    */
@@ -1568,6 +1883,16 @@ export interface PluginProviderDeclaration {
    * `bb settings completed-turns`, and that choice wins.
    */
   completedTurnDisplay?: PluginProviderCompletedTurnDisplay;
+  /**
+   * How the thread timeline shows this provider's turn while it runs.
+   * `"rows"` (the default) shows each piece of work as it happens, with
+   * consecutive work of one kind bundled into a row the timeline opens.
+   * `"rollup"` folds the work since the agent last spoke into one closed
+   * row whose title is the row the agent is working on now, so it changes in
+   * place as the agent moves on; opening it shows the rows. A finished turn
+   * is shown as {@link completedTurnDisplay} says either way.
+   */
+  experimental_activeTurnDisplay?: PluginProviderActiveTurnDisplay;
   // -------------------------------------------------------------------------
   // Target-state declaration fields (docs/provider-plugin-api.md §1). Each is
   // validated and carried on the normalized declaration; WS2a projects them
@@ -1707,7 +2032,7 @@ export interface PluginAgents {
     ) => PluginAgentConfiguration,
   ): void;
   /**
-   * Register a native dynamic tool (design §4.4). `parameters` is either a
+   * Register a native dynamic tool. `parameters` is either a
    * zod schema (validated per call; execute receives the parsed value) or a
    * plain JSON-schema object (no validation; execute receives the raw
    * arguments as `unknown`). Tool-set changes apply on the NEXT session
@@ -1753,6 +2078,58 @@ export interface PluginAgents {
   contributeInstructions(
     provider: (ctx: { threadId: string; projectId: string }) => string | null,
   ): void;
+  /**
+   * Add HTTP MCP servers to agent sessions. The callback gets the context
+   * `configure` gets and returns the servers for that thread, or `null` for
+   * none. It is synchronous and runs where `configure` runs (`thread.start`
+   * and `turn.submit`), and the result takes effect when the provider session
+   * is next constructed: a running session keeps the servers and headers it
+   * started with, so a credential in a header must outlive the session.
+   * Return the same value for the same thread while nothing changed: some
+   * providers rebuild a session whose servers differ on resume.
+   *
+   * The servers reach providers that run an agent on a machine and whose
+   * bridge accepts HTTP MCP servers: Claude Code, Codex, and ACP agents that
+   * declare HTTP MCP support. Other providers get nothing, and a provider
+   * whose agent runs in the bb server is never asked. Decide per
+   * `context.provider.id` which providers to serve.
+   *
+   * At most 16 servers, with names unique within the result. A name another
+   * plugin already contributed for the same session is dropped and logged. A
+   * throw or a malformed result contributes nothing for that resolution and
+   * is logged against the plugin. One callback per factory execution.
+   * Experimental: see docs/api_to_audit.md.
+   */
+  experimental_contributeMcpServers(
+    provider: (
+      context: PluginAgentConfigurationContext,
+    ) => readonly ExperimentalPluginMcpServer[] | null,
+  ): void;
+  /**
+   * Offer tools that differ per thread, such as the tools of the services a
+   * thread may use. `list` runs where `configure` runs (`thread.start` and
+   * `turn.submit`) with the same context, and its tools join the thread's
+   * dynamic tools as if registered with {@link registerTool}: a running
+   * session keeps the tools it started with, and bb harness takes a changed
+   * list at its next turn. A call of one of them goes to `execute` with the
+   * tool's name; bb routes it by the list it last got for that thread.
+   *
+   * Never both: a tool is not given to an agent session that also gets an MCP
+   * server from the same plugin through
+   * {@link experimental_contributeMcpServers} (the runtime drops it where the
+   * bridge takes HTTP MCP servers), so an agent with its own MCP client uses
+   * that and others use these tools.
+   *
+   * bb sorts the tools by namespace and name, and the namespaces by name, so
+   * the same listing gives the same tools in the same order every time.
+   *
+   * At most 128 tools and 128 namespaces. An entry that breaks a rule, or
+   * whose name another plugin's tool or source already uses, is dropped and
+   * logged, and so are a namespace another plugin's source already listed and
+   * the tools in it; a throw contributes nothing for that resolution. One
+   * source per factory execution. Experimental: see docs/api_to_audit.md.
+   */
+  experimental_registerToolSource(source: ExperimentalPluginToolSource): void;
 }
 
 /**
@@ -1810,6 +2187,12 @@ export interface ExperimentalPluginProviderEnvEntry {
   name: string;
   value: string | { serverPath: string };
   reason: string;
+  /**
+   * Record the value in `provider.env-resolved` timeline events. Values are
+   * left out by default; set this only for values that are not secret, such
+   * as URLs and paths, and never for a value that embeds a credential.
+   */
+  recordValue?: boolean;
 }
 
 export interface ExperimentalPluginProviderEnvHealthContext {
@@ -1822,18 +2205,26 @@ export interface ExperimentalPluginProviderEnvHealth {
 }
 
 // ---------------------------------------------------------------------------
-// Host-rendered UI contributions (design §4.9).
+// Host-rendered UI contributions.
 // ---------------------------------------------------------------------------
 
 export type PluginMentionTrigger = "@" | "#" | "$" | "!" | "~";
 
-/** Search context handed to a mention provider (design §4.9). `projectId`/
+/** Search context handed to a mention provider. `projectId`/
  * `threadId` are null when the composer has not committed one yet. */
 export interface PluginMentionSearchContext {
   trigger: PluginMentionTrigger;
   query: string;
   projectId: string | null;
   threadId: string | null;
+  /**
+   * Aborts when the search is no longer wanted: the person typed past it and
+   * the composer cancelled the request, the 2s time box ran out, or this
+   * plugin instance is reloaded, disabled or removed. Pass it to `fetch` or
+   * check it between steps; the host ignores whatever a search returns after
+   * its signal aborts.
+   */
+  experimental_signal: AbortSignal;
 }
 
 /** One row a mention provider returns from `search`. `id` is the provider's
@@ -1872,7 +2263,11 @@ export interface PluginMentionProviderRegistration {
    * Runs server-side as the user types after one of this provider's triggers
    * in the composer. Each call is time-boxed (2s) and failure-isolated: a slow
    * or throwing provider contributes an empty list — it can never break the
-   * mention menu.
+   * mention menu. A provider runs one search at a time: a query typed while a
+   * search is running waits for it, and only the newest waiting query runs.
+   * A search still running after its time box keeps the provider out of
+   * results until it settles. Stop work when `ctx.experimental_signal` aborts
+   * so the next query starts sooner.
    */
   search(
     ctx: PluginMentionSearchContext,
@@ -1908,7 +2303,7 @@ export interface PluginUi {
     options?: { signal?: AbortSignal },
   ): Promise<PluginInteractionResult>;
   /**
-   * Register a mention provider for the shipped app's composer (design §4.9).
+   * Register a mention provider for the shipped app's composer.
    * Providers default to the `@` trigger and may opt into `#`, `$`, `!`, or
    * `~` with `triggers`. Items group under `label` in the mention menu; a
    * picked item becomes a `{ kind: "plugin" }` mention resource whose context
@@ -1921,7 +2316,12 @@ export interface PluginUi {
 export interface PluginEvents {
   /**
    * Add a thread lifecycle listener. Multiple listeners for the same event are
-   * additive and run independently in registration order.
+   * additive and run independently in registration order. Events for a thread
+   * that this plugin's own `bb.sdk.threads.spawn` or `bb.sdk.threads.fork`
+   * call may have created wait until that call has returned to the plugin,
+   * and keep their order. Record the returned thread before your next
+   * `await` and its `thread.idle` or `thread.failed` finds the record, even
+   * when the turn ends before the call returns.
    */
   on<E extends PluginThreadEventName>(
     event: E,
@@ -1943,11 +2343,29 @@ export interface PluginServerApi {
   /**
    * This BB server's own loopback base URL (e.g. "http://127.0.0.1:38886"),
    * which serves the SPA + /api + /ws. For plugins that proxy or relay
-   * traffic back to the server itself (e.g. a tunnel). Bind-gated like
-   * `bb.sdk`: reading it before the server is listening throws, so prefer
-   * reading it from handlers, services, and timers.
+   * traffic back to the server itself (e.g. a tunnel). The server trusts no
+   * request for coming from loopback: call its API through `bb.sdk`, which
+   * signs requests as this plugin, or pass the server's credentials along.
+   * Bind-gated like `bb.sdk`: reading it before the server is listening
+   * throws, so prefer reading it from handlers, services, and timers.
    */
   readonly loopbackBaseUrl: string;
+
+  /**
+   * For plugins that run a gate in front of bb and tunnel what it admits to
+   * `loopbackBaseUrl`. The server makes `value` at start. Stamp `header:
+   * value` on every request the tunnel forwards: the server then honours the
+   * gate's `x-bb-gate-*` verdict on it (`x-bb-gate-auth: session` for the
+   * owner's browser, `machine` with `x-bb-gate-machine-id`, or `oauth` with
+   * `x-bb-gate-oauth-scope`), and treats a forwarded request without a
+   * verdict as signed out. On any request without the current value, the
+   * server deletes every `x-bb-gate-*` header before routes or plugins see
+   * it. Never send the value anywhere but `loopbackBaseUrl`.
+   */
+  readonly experimental_tunnelMarker: {
+    readonly header: string;
+    readonly value: string;
+  };
 
   /**
    * This server's data directory — the one holding `config.json`, `bb.db` and
@@ -1955,46 +2373,12 @@ export interface PluginServerApi {
    * its repo root and instance id, so a plugin that guesses `~/.bb` reads the
    * production file while the dev server reads another one.
    *
-   * For reading bb-managed files a plugin is migrating away from. A plugin's
-   * OWN storage is `bb.storage`, which is scoped for it; this is deliberately
-   * not a place to write.
+   * Read-only, for migrating off files bb used to manage, or comparing paths
+   * against it. Never write under it: a plugin's own files go in
+   * `bb.storage.experimental_directory()`, and its other state in
+   * `bb.storage`.
    */
   readonly experimental_dataDir: string;
-
-  /**
-   * Internal to bb's own connect plugins. Do not use: it is not part of the
-   * plugin API and may change or disappear in any release.
-   *
-   * Open (or share) this server's tunnel ingress for `audience`, a private
-   * listener on 127.0.0.1 with an ephemeral port. For a plugin that runs a
-   * tunnel client for bb connect next: point the client at `baseUrl`.
-   *
-   * Every HTTP request and WebSocket upgrade must carry an
-   * `x-bb-gate-assertion` signed by the bb connect gate for `audience`
-   * (`server:<serverId>`), the request method and the exact path and query;
-   * anything else is answered 401. A verified request reaches the same app
-   * as `loopbackBaseUrl`, authenticated only by the gate's claims.
-   *
-   * Opening the same audience again shares the listener; it stops when every
-   * handle is closed. Handles close when the plugin is disabled or unloaded.
-   */
-  internal_DO_NOT_USE_openTunnelIngress(
-    options: InternalDoNotUsePluginTunnelIngressOptions,
-  ): Promise<InternalDoNotUsePluginTunnelIngress>;
-}
-
-/** Options for `bb.server.internal_DO_NOT_USE_openTunnelIngress`. */
-export interface InternalDoNotUsePluginTunnelIngressOptions {
-  /** The gate assertion audience this ingress accepts, e.g. `server:<id>`. */
-  audience: string;
-}
-
-/** A handle on an open tunnel ingress. */
-export interface InternalDoNotUsePluginTunnelIngress {
-  /** Base URL of the ingress listener, e.g. "http://127.0.0.1:41234". */
-  readonly baseUrl: string;
-  /** Release this handle; idempotent. */
-  close(): Promise<void>;
 }
 
 // ---------------------------------------------------------------------------
@@ -2004,7 +2388,7 @@ export interface InternalDoNotUsePluginTunnelIngress {
 /** Options for one `complete` call. */
 export interface PluginAiCompleteOptions {
   /**
-   * Aborted when bb stops waiting: the task timed out (5 seconds for titles
+   * Aborted when bb stops waiting: the task timed out (8 seconds for titles
    * and commit messages) or the request was cancelled. Pass it to `fetch`.
    */
   readonly signal: AbortSignal;
@@ -2012,7 +2396,7 @@ export interface PluginAiCompleteOptions {
 
 /** Options for one `transcribe` call. */
 export interface PluginAiTranscribeOptions {
-  /** Aborted when bb stops waiting (10 seconds) or the request was cancelled. */
+  /** Aborted when bb stops waiting (70 seconds) or the request was cancelled. */
   readonly signal: AbortSignal;
   /**
    * Vocabulary the speaker is likely to use (names, identifiers), for
@@ -2094,48 +2478,6 @@ export interface PluginSharedPortTunnelIdentity {
   baseDomain: string;
 }
 
-/** The frp server a machine's next tunnel dials. */
-export interface InternalDoNotUsePluginNextTunnelServer {
-  /** `wss` for TLS, `websocket` for plain `ws://` (local runs only). */
-  protocol: "wss" | "websocket";
-  /** Host name without a port, e.g. "tunnel.next.getbb.app". */
-  host: string;
-  port: number;
-}
-
-/** Where every eligible machine serves its port shares through bb connect next. */
-export interface InternalDoNotUsePluginNextTunnelConfig {
-  /**
-   * Next domain without a scheme, with a port only for local runs, e.g.
-   * "next.getbb.app". A share answers at `<machine-label>--<port>.<domain>`.
-   */
-  domain: string;
-  server: InternalDoNotUsePluginNextTunnelServer;
-}
-
-/** One machine's next tunnel, as its daemon last reported it. */
-export interface InternalDoNotUsePluginHostNextTunnelStatus {
-  hostId: string;
-  hostName: string;
-  /**
-   * `idle` while the machine shares no port or next is off, `refused` when
-   * the gate refused the machine credential (retried after five minutes),
-   * `offline` when the gate cannot be reached (retried with backoff),
-   * `error` when the daemon could not start frpc or refused the configuration.
-   */
-  state: "idle" | "connecting" | "connected" | "refused" | "offline" | "error";
-  /** The machine's gate label, or null before the daemon learned it. */
-  label: string | null;
-  lastError: string | null;
-  nextRetryAt: number | null;
-  since: number;
-  shares: Array<{
-    port: number;
-    state: "pending" | "active" | "refused";
-    error: string | null;
-  }>;
-}
-
 export interface PluginHosts {
   /** Create the owning plugin's typed client for its singular `bb.host` entry. */
   experimental_client<
@@ -2165,38 +2507,6 @@ export interface PluginHosts {
    * here: it is owned by the daemon's trusted enrollment.
    */
   declareSharedPorts(hostId: string, ports: readonly number[]): void;
-
-  /**
-   * Internal to bb's own connect plugins. Do not use: it is not part of the
-   * plugin API and may change or disappear in any release.
-   *
-   * Turn bb connect next machine tunnels on (a config) or off (`null`). The
-   * server sends the config to every connected daemon that holds a bb connect
-   * machine credential and speaks a protocol that knows next tunnels; each
-   * such daemon runs frpc with one proxy per port declared with
-   * `declareSharedPorts`, at `<machine-label>--<port>.<domain>`. The daemon
-   * refuses a domain or tunnel server outside its trusted enrollment's
-   * domain. One plugin owns the setting at a time; another plugin's call
-   * throws while it is set. Cleared when the owning plugin is disabled.
-   */
-  internal_DO_NOT_USE_setNextTunnels(
-    config: InternalDoNotUsePluginNextTunnelConfig | null,
-  ): void;
-
-  /** Internal to bb's own connect plugins; do not use. The last next-tunnel status of every connected daemon that reported one. */
-  internal_DO_NOT_USE_nextTunnelStatuses(): InternalDoNotUsePluginHostNextTunnelStatus[];
-
-  /**
-   * Internal to bb's own connect plugins. Do not use: it is not part of the
-   * plugin API and may change or disappear in any release.
-   *
-   * Call `listener` whenever a daemon reports a changed next-tunnel status or
-   * its session ends. Returns an unsubscribe function; plugin disposal also
-   * unsubscribes.
-   */
-  internal_DO_NOT_USE_onNextTunnelStatusChange(
-    listener: () => void,
-  ): () => void;
 }
 
 // ---------------------------------------------------------------------------
@@ -2205,11 +2515,13 @@ export interface PluginHosts {
 
 export interface PluginStatusApi {
   /**
-   * Mark this plugin `needs-configuration` (with a message shown in
-   * `bb plugin list` and the UI) instead of failing — e.g. a factory or
-   * service that finds no API key configured. Cleared on the next load;
-   * saving settings does not auto-reload in V1, so ask the user to
-   * `bb plugin reload <id>` after configuring.
+   * Mark this plugin `needs-configuration` instead of failing — e.g. a
+   * factory or service that finds no API key configured. `bb plugin list`
+   * shows the message; the plugin's page shows it only when the plugin has no
+   * settings, and otherwise links to its settings instead. Cleared on the next
+   * load. Saving settings that change a value reloads a plugin in this state,
+   * so the factory runs again with the new values; without settings, the
+   * user reloads it from the plugin's page or with `bb plugin reload <id>`.
    */
   needsConfiguration(message: string): void;
 }
@@ -2222,9 +2534,17 @@ export interface PluginStatusApi {
  * dashes) or the request fails with HTTP 400. A `pluginMetadata` seed or a
  * `set` that is over 256 KiB on its own rejects before any request is sent. A
  * patch whose merged namespace would exceed 256 KiB fails with HTTP 413 and
- * leaves the namespace unchanged.
+ * leaves the namespace unchanged. `environments.experimental_create` with
+ * `hold: "plugin"` always holds the environment for the calling plugin.
  */
-export type PluginBbSdk = Omit<BbSdk, "threads"> & {
+export type PluginBbSdk = Omit<BbSdk, "threads" | "environments"> & {
+  environments: Omit<BbSdk["environments"], "experimental_create"> & {
+    experimental_create(
+      args:
+        | Extract<EnvironmentCreateArgs, { hold: "user" }>
+        | Omit<Extract<EnvironmentCreateArgs, { hold: "plugin" }>, "pluginId">,
+    ): Promise<EnvironmentCreateResult>;
+  };
   threads: Omit<
     BbSdk["threads"],
     | "getPluginMetadata"
@@ -2248,39 +2568,48 @@ export type PluginBbSdk = Omit<BbSdk, "threads"> & {
 };
 
 /**
- * The API object handed to a plugin's factory (design §4). Implemented by
+ * The API object handed to a plugin's factory. Implemented by
  * the BB server; this contract is what plugin `server.ts` files compile
  * against.
  */
 export interface BbPluginApi {
   /** Internal: counts one meaningful use of a first-party plugin's UI. */
   internal_DO_NOT_USE_recordPluginUse(): void;
+  /** Internal: the shells behind bb's terminals, for the plugin that lists them. */
+  readonly internal_DO_NOT_USE_terminalShells: import("./terminals.js").TerminalShells;
+  /** Internal: opens this plugin's tables in bb's database. `@get-bb/plugin/tables` has its type. */
+  readonly internal_DO_NOT_USE_database: object;
+  /** Internal: runs a listener inside the transaction that changes a thread. */
+  internal_DO_NOT_USE_onThreadWrite(
+    event: string,
+    listener: (payload: unknown) => unknown,
+  ): () => void;
   /** The plugin's own id (namespaces storage, routes, commands). */
   readonly pluginId: string;
   /** Leveled, plugin-scoped logger. */
   readonly log: PluginLogger;
-  /** Declarative settings (design §4.2). */
+  /** Declarative settings. */
   readonly settings: PluginSettings;
-  /** Namespaced KV + per-plugin database (design §4.3). */
+  /** Namespaced KV + per-plugin database. */
   readonly storage: PluginStorage;
-  /** HTTP routes under /api/v1/plugins/<id>/http/* (design §4.6). */
+  /** HTTP routes under /api/v1/plugins/<id>/http/*. */
   readonly http: PluginHttp;
-  /** RPC methods under /api/v1/plugins/<id>/rpc/<method> (design §4.6). */
+  /** RPC methods under /api/v1/plugins/<id>/rpc/<method>. */
   readonly rpc: PluginRpc;
-  /** Ephemeral push to connected frontends (design §4.7). */
+  /** Ephemeral push to connected frontends. */
   readonly realtime: PluginRealtime;
-  /** Long-lived services + cron schedules (design §4.8). */
+  /** Long-lived services + cron schedules. */
   readonly background: PluginBackground;
-  /** Agent-facing `bb` CLI subcommand (design §4.4). */
+  /** Agent-facing `bb` CLI subcommand. */
   readonly cli: PluginCli;
-  /** Per-turn agent context contributions (design §4.4). */
+  /** Per-turn agent context contributions. */
   readonly agents: PluginAgents;
   /** Agent provider registration (docs/provider-plugin-api.md §1). */
   readonly providers: PluginProviders;
-  /** Host-rendered UI contributions (design §4.9). */
+  /** Host-rendered UI contributions. */
   readonly ui: PluginUi;
   /**
-   * Additive plugin lifecycle listeners (design §4.5). Announcements core
+   * Additive plugin lifecycle listeners. Announcements core
    * makes: a handler's return value is ignored.
    */
   readonly events: PluginEvents;
@@ -2293,7 +2622,7 @@ export interface BbPluginApi {
   readonly experimental_hooks: PluginHooks;
   /**
    * Environment targets: places a thread can run that this plugin
-   * provisions (plans/plugin-environment-providers.md). Experimental: see
+   * provisions. Experimental: see
    * docs/api_to_audit.md.
    */
   readonly experimental_environments: PluginEnvironments;
@@ -2312,13 +2641,22 @@ export interface BbPluginApi {
    */
   readonly experimental_aiServices: PluginAiServices;
   /**
-   * The full BB SDK, bound to this server over loopback (design §4.1).
+   * Whether the bb experiment `key` is on (Settings → Experiments,
+   * `bb settings experiment <key>`). False for a key this bb does not know.
+   * Read it in the factory to decide what to register: bb reloads the plugin
+   * when the value of a key its factory read changes, so a plugin that
+   * registers nothing while its experiment is off needs no listener.
+   * Experimental: see docs/api_to_audit.md.
+   */
+  experimental_experiment(key: string): boolean;
+  /**
+   * The full BB SDK, bound to this server over loopback.
    * Bind-gated: reading this before the host binds the SDK throws. The real
    * server binds it before loading plugins, so it is available from the
    * moment factories run there — but isolated harnesses may not, so prefer
    * using it from handlers, services, and timers for portability.
-   * `threads.spawn` and `threads.fork` default `origin` to "plugin" and, for
-   * that origin, `originPluginId` to this plugin's id unless you set them.
+   * `threads.spawn` and `threads.fork` default `origin` to "plugin", and for
+   * that origin `originPluginId` is always this plugin's id.
    * Seeding `pluginMetadata` always attributes the new thread to this plugin,
    * overriding an explicit `origin` or `originPluginId`.
    */

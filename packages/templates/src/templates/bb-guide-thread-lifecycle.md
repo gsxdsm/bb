@@ -1,7 +1,7 @@
 ---
 kind: instruction
 title: bb Guide — Thread lifecycle
-summary: Command reference for retrying, stopping, archiving, clearing, compacting, and deleting threads.
+summary: Command reference for retrying, stopping, archiving, clearing, compacting, and deleting threads, and stopping single background tasks.
 intent: Document how agents recover and end threads.
 editingNotes: Keep flags accurate against the CLI implementation. Run the json-flag-enforcement and command-output tests after changes.
 ---
@@ -21,7 +21,7 @@ Lifecycle:
   cancel-plan and clear-goal wait for the provider to confirm.
   `thread compact` enqueues the same structured /compact turn used by the
   composer. Follow the thread timeline for the eventual compaction result.
-  `thread clear` keeps the BB thread, workspace, durable event history, and
+  `thread clear` keeps the BB thread, environment, durable event history, and
   sticky execution settings. Its active timeline starts at one visible
   `Context cleared` boundary, and its next prompt starts a fresh provider
   conversation in the same thread. With
@@ -30,6 +30,18 @@ Lifecycle:
   with `provider_session_unavailable` (`details.reason` foreign, ambiguous, or
   invalid: the recorded provider session belongs to another thread or has no
   usable identity).
+
+Background tasks:
+
+  bb thread background-tasks list [id]     List running background commands and agents
+  bb thread background-tasks stop <task-id> [id]
+                                           Stop one background task
+    --self                                 Target current thread
+
+  Stopping a background task leaves the thread and its other tasks running;
+  `bb thread stop` ends them all. Only tasks listed as stoppable can be
+  stopped (Claude Code tasks are, and so are Codex commands still running
+  after their turn ends); the task's timeline row then settles as stopped.
 
   bb thread retry [id]                     Retry the thread's failed turn
     --self                                 Target current thread
@@ -56,8 +68,15 @@ Lifecycle:
   provider never accepted stays queued as Not sent (`waitingOn.kind`
   `superseded`) until you send or delete it.
   SDK: `threads.retry({ threadId, turnRequestId?, sendAt?, reason? })`.
+  `bb thread show` (and `threads.get`, as `failedTurn`) reports the turn a
+  retry would re-submit: its request id, whether the agent received it
+  (`inputAccepted`), and whether a retry is already queued (`retryQueued`).
+  It is null when the thread is not in error, failed while setting up its
+  environment, or failed before dispatching a turn; retry refuses exactly
+  then. The app's failed-turn notice above the composer (Resend or
+  Continue) reads the same field.
 
-  With the `resumeThreadsAfterRestart` experiment, a
+  With the `resumeThreadsAfterRestart` general setting, a
   turn cut off because a machine's daemon came back as a new process (bb quit,
   crashed, updated, or the machine restarted) gets a retry with reason "bb
   restarted", sent a few seconds later. So does an idle thread whose
@@ -81,7 +100,9 @@ Lifecycle:
   Archiving an already-archived thread keeps its original archive time and
   prints when it was archived; `--json` reports `alreadyArchived` and
   `archivedAt`. The server logs each archive and unarchive with the thread IDs
-  and the caller (app, CLI with the calling BB_THREAD_ID, plugin, or API).
+  and the caller: app, plugin, API, the agent of a thread (CLI with a
+  BB_THREAD_ID and its matching BB_THREAD_TOKEN), or CLI (with any unverified
+  BB_THREAD_ID).
 
   Archive is not a hard stop: for 30 seconds a running turn and the thread's
   terminals keep going, and unarchiving within that window leaves everything in
@@ -97,27 +118,49 @@ Lifecycle:
   that is still running: when the machine still runs a turn for a thread the app
   shows as idle or failed, or a turn starts while the stop is being delivered,
   the stop interrupts that turn and waits for the attempt. If the interrupt
-  fails, the thread remains stopping; check `bb thread show <id> --json` before
-  treating the stop as confirmed.
+  fails, the thread remains stopping: the stop answers `progress:
+  "in-progress"` with the thread's `status`, and `bb thread stop` says the
+  thread is still stopping and exits 0; check `bb thread show <id> --json`
+  before treating the stop as confirmed. A stop after which the thread is still
+  starting or active fails with `thread_stop_unfinished` and exits non-zero.
 
   bb thread unarchive [id]                 Unarchive a thread
     --self                                 Unarchive current thread
 
-  bb thread restore-environment [id]       Restore a destroyed workspace
+  bb thread export [id]                    Write the thread to a .jsonl.zst thread file
+    --self                                 Export current thread
+    -o, --output <path>                    Where to write it (default ./<id>.jsonl.zst)
+  bb thread import <file>                  Bring back a deleted thread from a thread file
+    --json                                 Machine-readable output (both)
+
+  A thread file is JSONL under zstd: a header line naming the thread, title,
+  project and provider, then the thread's rows, every event in sequence order,
+  and its attachments. `zstdcat <file> | jq` and `rg -z` read it without bb.
+  Import only recreates a deleted thread, never touches one that still exists,
+  and only accepts a file whose project is on this server. A deleted thread
+  can be exported until bb starts removing its rows, and imported again once
+  they are gone; a recreated archived thread counts as archived from the
+  moment it came back. Its links to a parent, source or lifecycle owner that
+  is deleted or not on this server are dropped. To move old archived threads out of the database
+  automatically, use the Storage & retention plugin's cold storage policy
+  (`bb storage retention --cold-store-after 14 --save --yes`, then
+  `bb storage cold-list` and `bb storage restore`).
+
+  bb thread restore-environment [id]       Restore a destroyed environment
     --self                                 Restore current thread
 
-  Archiving a thread retires its environment, and a managed workspace is removed
+  Archiving a thread retires its environment, and a managed folder is removed
   from disk once the provider's grace window passes. Sending to a thread whose
-  workspace is gone fails; `restore-environment` asks the environment provider
+  folder is gone fails; `restore-environment` asks the environment provider
   to build it again and attaches it, leaving the conversation where it was.
   Each provider decides what that means: a worktree is re-created on the branch
   it held, a project checkout switches back to that branch, and a personal
-  workspace cannot be restored. It starts no turn — the thread settles back to
-  idle with a live workspace (check `canRestoreEnvironment` on `bb thread show
+  folder cannot be restored. It starts no turn — the thread settles back to
+  idle with a live environment (check `canRestoreEnvironment` on `bb thread show
   --json`). Unarchive the thread first; the command is refused while the thread
-  is archived, while its workspace is still there, and when the provider does
+  is archived, while its folder is still there, and when the provider does
   not restore, is gone, or its machine is gone. Uncommitted changes in the
-  removed workspace are not recoverable.
+  removed folder are not recoverable.
 
   bb thread delete <id>                    Delete permanently
     --yes                                  Skip confirmation
@@ -130,3 +173,5 @@ Lifecycle:
   destroyed. Deleting thread
   storage first stops processes whose working directory is inside it,
   including dev servers in nested checkouts (macOS and Linux only).
+
+Resume interrupted threads after a restart is available in Settings → General (default off). Toggle it with `bb settings general resumeThreadsAfterRestart true` or `false`, or through the SDK’s `system.updateGeneralSettings`. Existing experiment opt-ins are preserved.

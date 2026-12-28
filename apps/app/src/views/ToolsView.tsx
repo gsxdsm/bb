@@ -1,5 +1,7 @@
 import { AppPanelTabsPublisher } from "@/lib/app-panel-tabs";
-import { AppNavigationHostProvider } from "@/lib/app-navigation-host";
+import { PluginDetailLoading } from "@/components/plugin/PluginDetailLoading";
+import { useOpenNewThread } from "@/hooks/useOpenNewThread";
+import { AppNavigationSurfaceProvider } from "@/lib/app-navigation-host";
 import {
   useAppPanelController,
   type AppFixedTabDestination,
@@ -13,7 +15,11 @@ import {
   takeLegacyPluginWorkspaceTabs,
 } from "@/components/plugin/plugin-workspace-state";
 import { PluginDetailTabContent } from "@/components/plugin/plugin-detail-navigation";
-import { usePanelTabPresenter } from "@/components/secondary-panel/usePanelTabPresenter";
+import { NO_PLUGIN_TAB_PRESENTATIONS } from "@/components/plugin/PluginTabPresentations";
+import {
+  NO_WORKSPACE_TAGS,
+  usePanelTabPresenter,
+} from "@/components/secondary-panel/usePanelTabPresenter";
 import { useThreadFileTabs } from "@/components/secondary-panel/useThreadFileTabs";
 import {
   useFixedPanelTabsState,
@@ -37,13 +43,14 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { matchPath, useLocation, useNavigate } from "react-router-dom";
+import { useLocation, useNavigate } from "react-router-dom";
 import "@bb/shared-ui/icon-extended";
 import { useMutation } from "@tanstack/react-query";
-import { buildPluginEditThreadPrompt } from "@bb/shared-ui/resource-edit-prompt";
+import { buildPluginEditThreadPrompt } from "@/lib/resource-edit-prompt";
+import { initialPromptSeedFromComposer } from "@/lib/initial-prompt-seed";
 import { appToast } from "@/components/ui/app-toast";
 import { OverflowFade } from "@bb/shared-ui/overflow-fade";
-import { useScrollOverflowState } from "@/components/thread/timeline/useScrollOverflowState";
+import { useScrollOverflowState } from "@bb/shared-ui/use-scroll-overflow-state";
 import {
   ConfirmDeleteDialog,
   ConfirmDeleteDialogContent,
@@ -73,23 +80,18 @@ import {
   type PluginCatalogSearchEntry,
 } from "@/hooks/queries/plugin-catalog-queries";
 import {
-  removePlugin,
   usePluginList,
   type PluginListItem,
 } from "@/hooks/queries/plugin-settings-queries";
+import { removePlugin } from "@/hooks/queries/plugin-management-queries";
 import { useLocalOpenTargets } from "@/hooks/useLocalOpenTargets";
 import { pluginAdminErrorMessage } from "@/lib/plugin-admin-error";
 import {
-  REGISTRY_SKILLS_ROUTE_PATH,
-  SKILLS_ROUTE_PATH,
-  getPluginConfigurationRoutePath,
   getPluginDetailRoutePath,
   getPluginsRoutePath,
-  getRootComposeRoutePath,
 } from "@/lib/route-paths";
-import { getToolsOwnedCollectionRoutePath } from "@/components/tools/tools-navigation";
+import { getInstalledPluginsCollectionRoutePath } from "@/components/tools/tools-navigation";
 import { cn } from "@bb/shared-ui/lib/utils";
-import { SkillsLibrary } from "@/components/tools/SkillsLibrary";
 import { pluginToast } from "@/components/plugin/PluginNotificationDescription";
 import {
   SecondaryPanelLayout,
@@ -99,6 +101,7 @@ import { secondaryPanelWidthPercentAtom } from "@/components/secondary-panel/thr
 import { ThreadSecondaryPanel } from "@/components/secondary-panel/ThreadSecondaryPanel";
 import type { SecondaryPanelRenderableTab } from "@/components/secondary-panel/secondaryPanelTab";
 import type { SecondaryPanelFixedTab } from "@/components/secondary-panel/ThreadSecondaryPanel";
+import { getSettingsTargetPath } from "@/lib/settings-sections";
 
 function ResourceBodyFallback() {
   return (
@@ -177,6 +180,7 @@ function PluginsToolView({
 
 function PluginDetailToolView({ detailKey }: { detailKey: string }) {
   const navigate = useNavigate();
+  const openNewThread = useOpenNewThread();
   const location = useLocation();
   const { pluginId: detailPluginId } = parsePluginDetailKey(detailKey);
   const routeOwnsDetail =
@@ -184,7 +188,7 @@ function PluginDetailToolView({ detailKey }: { detailKey: string }) {
     (location.pathname ===
       getPluginDetailRoutePath({ pluginId: detailPluginId }) ||
       location.pathname ===
-        getPluginConfigurationRoutePath({ pluginId: detailPluginId }));
+        getSettingsTargetPath({ pluginId: detailPluginId }));
   const [locallyConfiguredDetailKey, setLocallyConfiguredDetailKey] = useState<
     string | null
   >(null);
@@ -266,7 +270,7 @@ function PluginDetailToolView({ detailKey }: { detailKey: string }) {
         "catalog",
       );
       setDeleteTarget(null);
-      void navigate(getToolsOwnedCollectionRoutePath("plugins"));
+      void navigate(getInstalledPluginsCollectionRoutePath());
       return listQuery.refetch();
     },
     onError: (error, plugin) => {
@@ -295,18 +299,19 @@ function PluginDetailToolView({ detailKey }: { detailKey: string }) {
         : null;
   const handleEditPlugin = useCallback(
     (plugin: PluginListItem) => {
-      void navigate(getRootComposeRoutePath(), {
-        state: {
-          focusPrompt: true,
-          initialPrompt: buildPluginEditThreadPrompt({
+      openNewThread({
+        focusPrompt: true,
+        initialPrompt: initialPromptSeedFromComposer(
+          buildPluginEditThreadPrompt({
             name: plugin.name ?? plugin.id,
             path: plugin.rootDir,
           }),
-          replaceInitialPrompt: true,
-        },
+          null,
+        ),
+        replaceInitialPrompt: true,
       });
     },
-    [navigate],
+    [openNewThread],
   );
   const handleOpenPluginSource = useCallback(
     (plugin: PluginListItem) => {
@@ -337,14 +342,7 @@ function PluginDetailToolView({ detailKey }: { detailKey: string }) {
       />
     );
   } else if (isLoading) {
-    detailContent = (
-      <ResourceListState
-        state="loading"
-        message="Loading plugin"
-        layout="detail"
-        maxWidthClassName="max-w-5xl"
-      />
-    );
+    detailContent = <PluginDetailLoading />;
   } else if (selectedPlugin !== null && configurationOpen) {
     detailContent = (
       <PluginSettingsPage
@@ -390,14 +388,7 @@ function PluginDetailToolView({ detailKey }: { detailKey: string }) {
       />
     );
   } else if (catalogQuery.isFetching && catalogQuery.data === undefined) {
-    detailContent = (
-      <ResourceListState
-        state="loading"
-        message="Loading plugin"
-        layout="detail"
-        maxWidthClassName="max-w-5xl"
-      />
-    );
+    detailContent = <PluginDetailLoading />;
   } else if (selectedCatalogEntry?.installed) {
     detailContent = (
       <ResourceListState
@@ -425,6 +416,7 @@ function PluginDetailToolView({ detailKey }: { detailKey: string }) {
         <PluginDetailBanners
           plugin={selectedPlugin}
           configurationPath={configurationPath}
+          catalogEntry={selectedCatalogEntry}
           catalogEntries={catalogQuery.data?.entries ?? []}
           onOpenPlugin={handleOpenCatalogPlugin}
         />
@@ -475,7 +467,7 @@ export function PluginDetailPaneView({ pluginId }: { pluginId: string }) {
   return (
     <div className="flex h-full min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
       <div className="min-h-0 flex-1 overflow-hidden">
-        <Suspense fallback={<ResourceBodyFallback />}>
+        <Suspense fallback={<PluginDetailLoading />}>
           <PluginDetailToolView detailKey={pluginId} />
         </Suspense>
       </div>
@@ -509,6 +501,7 @@ export function PluginsView({ detailKey }: { detailKey?: string } = {}) {
     closeTab: closePanelTab,
     openPluginDetail,
     orderedSecondaryFileTabs,
+    renamePluginDetailTab,
     reorderTab,
   } = useThreadFileTabs({
     panelStateId: PLUGINS_BROWSE_PANEL_STATE_ID,
@@ -637,6 +630,9 @@ export function PluginsView({ detailKey }: { detailKey?: string } = {}) {
     tabs: detailTabs,
     terminalsById: NO_TERMINALS,
     pluginActions: [],
+    pluginPresentations: NO_PLUGIN_TAB_PRESENTATIONS,
+    workspaceTags: NO_WORKSPACE_TAGS,
+    onPluginDetailTitleResolved: renamePluginDetailTab,
   });
   const panelTabs = useMemo<readonly SecondaryPanelRenderableTab[]>(
     () =>
@@ -658,7 +654,6 @@ export function PluginsView({ detailKey }: { detailKey?: string } = {}) {
     activeTabId: isPanelOpen ? (activeTab?.id ?? null) : null,
     close: closePanel,
     destinations: NO_PANEL_DESTINATIONS,
-    isFocused: paneContext?.isFocused ?? true,
   });
   const navigationCapabilities = useMemo(
     () => ({ panel: panelController }),
@@ -680,7 +675,6 @@ export function PluginsView({ detailKey }: { detailKey?: string } = {}) {
     }: SecondaryPanelRenderArgs) => (
       <ThreadSecondaryPanel
         activeTab={activeTab}
-        metadataContent={null}
         tabs={panelTabs}
         fixedTabs={[]}
         onTabReorder={reorderTab}
@@ -701,7 +695,10 @@ export function PluginsView({ detailKey }: { detailKey?: string } = {}) {
   );
 
   return (
-    <AppNavigationHostProvider capabilities={navigationCapabilities}>
+    <AppNavigationSurfaceProvider
+      capabilities={navigationCapabilities}
+      isFocused={paneContext?.isFocused ?? true}
+    >
       <AppPanelTabsPublisher
         publish={panelController.publishTabs}
         activeTabId={activeTab?.id ?? null}
@@ -731,25 +728,6 @@ export function PluginsView({ detailKey }: { detailKey?: string } = {}) {
           widthPercentAtom={secondaryPanelWidthPercentAtom}
         />
       </div>
-    </AppNavigationHostProvider>
-  );
-}
-
-export function SkillsView() {
-  const location = useLocation();
-  const isCollection =
-    matchPath(SKILLS_ROUTE_PATH, location.pathname) !== null ||
-    location.pathname === REGISTRY_SKILLS_ROUTE_PATH;
-
-  return (
-    <div className="-mx-4 -mb-4 -mt-4 flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden md:-mx-5 md:-mb-5 md:-mt-5">
-      <div className="min-h-0 flex-1 overflow-hidden">
-        <Suspense fallback={<ResourceBodyFallback />}>
-          <ResourceScrollPage fillViewport={isCollection}>
-            <SkillsLibrary />
-          </ResourceScrollPage>
-        </Suspense>
-      </div>
-    </div>
+    </AppNavigationSurfaceProvider>
   );
 }

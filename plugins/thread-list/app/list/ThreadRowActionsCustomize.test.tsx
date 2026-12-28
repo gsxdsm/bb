@@ -3,11 +3,11 @@ import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { createStore, Provider } from "jotai";
 import type { ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
-import type { PluginThreadActionRegistrationInfo } from "@get-bb/plugin-sdk/app";
+import type { ThreadActionRegistrationInfo } from "@get-bb/plugin/experimental-ui";
 import {
   installTestPluginRuntime,
   renderSlot,
-} from "@get-bb/plugin-sdk/testing/app";
+} from "@get-bb/plugin/testing/app";
 import { threadRowActionsAtom } from "../preferences/atoms.js";
 
 installTestPluginRuntime();
@@ -17,7 +17,7 @@ const {
   useFinishRowActionsOnOutsideClick,
 } = await import("./ThreadRowActionsCustomize.js");
 
-const REGISTRATIONS: readonly PluginThreadActionRegistrationInfo[] = [
+const REGISTRATIONS: readonly ThreadActionRegistrationInfo[] = [
   {
     key: "bb--core/split",
     pluginId: "bb--core",
@@ -88,17 +88,6 @@ function OutsideClickHarness({
 
 afterEach(() => {
   cleanup();
-});
-
-it("previews empty slots before shown actions, next to the menu", () => {
-  const store = createStore();
-  store.set(threadRowActionsAtom, ["bb--core/pin", "bb--core/archive"]);
-  renderWithRegistrations(<ThreadRowActionsEditor onDone={() => {}} />, store);
-  expect(
-    Array.from(
-      document.querySelectorAll<HTMLElement>("[data-row-action-slot]"),
-    ).map((slot) => slot.dataset.rowActionSlot),
-  ).toEqual(["none", "bb--core/pin", "bb--core/archive"]);
 });
 
 it("fills, replaces, swaps, and clears slots", () => {

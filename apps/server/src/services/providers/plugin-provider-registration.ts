@@ -12,6 +12,7 @@ import type {
   ProviderOptionDescriptor,
 } from "@bb/domain";
 import type {
+  experimental_PluginServerBridgeModel as PluginServerBridgeModel,
   PluginProviderDeclaration,
   PluginProviderOptionDescriptor,
   PluginProviderOptionsContext,
@@ -95,11 +96,20 @@ function projectExtensionKinds(
 export function projectFallbackModels(
   declaration: PluginProviderDeclaration,
 ): AvailableModel[] {
-  const fallback = declaration.models?.fallback ?? [];
-  return fallback.map((model) => ({
+  return projectDeclaredModels(declaration.models?.fallback ?? []);
+}
+
+export function projectDeclaredModels(
+  declared: readonly PluginServerBridgeModel[],
+): AvailableModel[] {
+  return declared.map((model) => ({
     id: model.id,
     model: model.id,
     displayName: model.displayName,
+    ...(model.routeProviderId && {
+      routeProviderId: model.routeProviderId,
+      routeProviderLabel: model.routeProviderLabel,
+    }),
     description: model.description,
     reasoningDiscovery: "known",
     supportedReasoningEfforts: model.supportedReasoningEfforts.map(
@@ -127,7 +137,10 @@ export function buildPluginProviderRegistration(args: {
   declaration: NormalizedPluginProviderDeclaration;
   iconHash: string | null;
   readSettings: () => PluginProviderOptionsContext["settings"];
-}): Omit<ProviderRegistration, "pluginId" | "iconNames"> {
+}): Omit<
+  ProviderRegistration,
+  "pluginId" | "iconNames" | "reportBridgeFailure"
+> {
   const { declaration } = args;
   const { capabilities } = declaration;
   const {
@@ -166,6 +179,9 @@ export function buildPluginProviderRegistration(args: {
     displayName: declaration.displayName,
     ...(declaration.family === undefined ? {} : { family: declaration.family }),
     available: args.available,
+    ...(declaration.experimental_placement === "server"
+      ? { placement: "server" as const }
+      : {}),
     maintenance: { ...declaration.maintenance },
     logoUrl:
       declaration.icon !== undefined &&
@@ -190,6 +206,7 @@ export function buildPluginProviderRegistration(args: {
     },
     composerActions,
     completedTurnDisplay: declaration.completedTurnDisplay,
+    activeTurnDisplay: declaration.experimental_activeTurnDisplay,
     ...(strings === undefined
       ? {}
       : {
@@ -226,6 +243,8 @@ export function buildPluginProviderRegistration(args: {
     bridgeOptions: declaration.experimental_bridgeOptions ?? {},
     extensionKinds: declaration.extensionKinds ?? {},
     visibility: declaration.experimental_visibility ?? "always",
+    placement: declaration.experimental_placement,
+    serverBridge: null,
     fallbackModels: projectFallbackModels(declaration),
     envPassthrough: declaration.env?.passthrough ?? [],
     nativeSkillRoots:

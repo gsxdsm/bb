@@ -18,7 +18,7 @@ import {
   collectPluginAppRegistrations,
   definePluginApp,
 } from "@/lib/plugin-app-definition";
-import { resetFocusedAppPanelControllersForTest } from "@/lib/app-fixed-tab-navigation";
+import { resetFocusedAppNavigationSurfacesForTest } from "@/lib/app-navigation-host";
 import { RouteNavigationProvider } from "@/components/ui/app-route-anchor";
 import {
   CONTRACT_PLUGIN_ID,
@@ -26,15 +26,21 @@ import {
   ContractPanelProbe,
   ContractStateProbe,
   ContractTargetedFixedTab,
-  contractActionPanelTabId,
+  ContractAnyPanelTab,
+  contractAction,
+  contractAnyPanelTab,
+  contractTabLifecycle,
   contractTarget,
   describePanelControllerContract,
+  readContractNavigate,
   readContractPanel,
   readContractTabs,
   snapshotFromState,
   type ContractPanelRef,
   type ContractStateSink,
+  type PanelContractSurface,
 } from "@/test/panel-controller-contract";
+import { makeTerminalSession } from "@/test/fixtures/terminal-sessions";
 import { PluginContext } from "./plugin-context";
 import { getPluginPagePanelStateId } from "./plugin-page-panel-state";
 import { PluginPanelRightPanelHost } from "./PluginPanelRightPanelHost";
@@ -47,13 +53,16 @@ vi.mock("@/components/commands/AppCommandProvider", () => ({
   useAppCommandHandler: (command: string, handler: () => boolean | void) => {
     appCommandHandlers.set(command, handler);
   },
+  useAppCommandFocusedPluginPage: () => undefined,
   useAppCommandShortcut: () => null,
+  useAppCommandShortcuts: () => new Map(),
 }));
 vi.mock("@bb/shared-ui/hooks/use-compact-viewport", () => ({
   useIsCompactViewport: () => false,
 }));
 vi.mock("@/hooks/queries/plugin-settings-queries", () => ({
   usePluginList: () => ({ data: { plugins: [] } }),
+  useCachedPluginList: () => undefined,
 }));
 vi.mock("@/hooks/queries/plugin-catalog-queries", () => ({
   usePluginCatalogSearch: () => ({ data: { entries: [], collections: [] } }),
@@ -64,9 +73,10 @@ vi.mock("@/hooks/queries/host-queries", () => ({
 vi.mock("@/hooks/queries/system-queries", () => ({
   useSystemConfig: () => ({ data: { primaryHostId: null } }),
 }));
-vi.mock("@/lib/bb-desktop", () => ({
+vi.mock("@/lib/bb-desktop", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/bb-desktop")>()),
   getDesktopBrowserApi: () => null,
-  isDesktopBrowserAvailable: () => false,
+  isDesktopBrowserAvailable: () => true,
 }));
 vi.mock("react-resizable-panels", async (importOriginal) => ({
   ...(await importOriginal<typeof import("react-resizable-panels")>()),
@@ -160,6 +170,14 @@ beforeEach(() => {
           title: "Chat",
           icon: "Chat",
           component: ContractActionTab,
+          ...contractTabLifecycle,
+        });
+        app.slots.experimental_tab({
+          ...contractAnyPanelTab,
+          title: "Anywhere",
+          icon: "Chat",
+          component: ContractAnyPanelTab,
+          ...contractTabLifecycle,
         });
       }),
     ),
@@ -169,13 +187,13 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   removePluginSlotRegistrations(CONTRACT_PLUGIN_ID);
-  resetFocusedAppPanelControllersForTest();
+  resetFocusedAppNavigationSurfacesForTest();
 });
 
-describePanelControllerContract(
-  "plugin nav-panel page",
-  { fixedTabs: true },
-  async () => {
+function mountPluginPage(
+  action: PanelContractSurface["action"],
+): () => Promise<PanelContractSurface> {
+  return async () => {
     const probe: ContractPanelRef = { current: null };
     const sink: ContractStateSink = { current: null };
     render(
@@ -217,6 +235,22 @@ describePanelControllerContract(
     );
     return {
       panel: () => readContractPanel(probe),
+      navigation: {
+        navigate: () => readContractNavigate(probe),
+        open: {
+          terminal: makeTerminalSession({
+            id: "term_contract",
+            threadId: null,
+            environmentId: null,
+            hostId: "host_contract",
+          }),
+          file: {
+            target: { kind: "host", hostId: "host_contract", path: "/a.md" },
+            location: null,
+          },
+          url: "https://example.com/contract",
+        },
+      },
       snapshot: () => snapshotFromState(sink),
       tabs: () => readContractTabs(probe),
       renderedTabVisible: () =>
@@ -224,7 +258,14 @@ describePanelControllerContract(
       renderedTarget: () =>
         screen.queryByTestId("contract-target")?.textContent ?? null,
       command: (id) => appCommandHandlers.get(id)?.() !== false,
-      action: { tab: actionTab, panelTabId: contractActionPanelTabId("chat") },
+      action,
+      panelSurface: {
+        kind: "plugin-page",
+        pluginId: CONTRACT_PLUGIN_ID,
+        panelId: PANEL_ID,
+        subPath: "",
+        location: null,
+      },
       fixed: {
         targeted: { tab: targetedTab, panelTabId: pagePanelTabId("details") },
         untargeted: {
@@ -239,5 +280,24 @@ describePanelControllerContract(
       },
       toggleRestoresActiveTab: true,
     };
-  },
+  };
+}
+
+const PLUGIN_PAGE_SUPPORT = {
+  fixedTabs: true,
+  actionTabs: true,
+  actionTabLifecycle: true,
+  navigation: true,
+} as const;
+
+describePanelControllerContract(
+  "plugin nav-panel page",
+  PLUGIN_PAGE_SUPPORT,
+  mountPluginPage(contractAction(actionTab)),
+);
+
+describePanelControllerContract(
+  "plugin nav-panel page, tab for every side panel",
+  { ...PLUGIN_PAGE_SUPPORT, panelTab: true },
+  mountPluginPage(contractAction(contractAnyPanelTab)),
 );

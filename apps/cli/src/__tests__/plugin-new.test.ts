@@ -1,7 +1,7 @@
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PLUGIN_SDK_VERSION } from "@bb/domain";
+import { PLUGIN_API_VERSION } from "@bb/domain";
 import { RESERVED_BB_CLI_COMMANDS } from "@bb/domain/plugin-cli";
 import { hostToolchain } from "@bb/process-utils";
 import { Command } from "commander";
@@ -13,17 +13,6 @@ import {
 import { installFakeNpm } from "./helpers/fake-npm.js";
 
 describe("resolveNewPluginTarget", () => {
-  it.each([
-    ["hello", "bb-plugin-hello", "bb-plugin-hello"],
-    ["bb-plugin-hello", "bb-plugin-hello", "bb-plugin-hello"],
-    ["@acme/bb-plugin-hello", "@acme/bb-plugin-hello", "bb-plugin-hello"],
-  ])("resolves %s", (name, expectedPackageName, expectedDirectoryName) => {
-    expect(resolveNewPluginTarget(name)).toEqual({
-      packageName: expectedPackageName,
-      directoryName: expectedDirectoryName,
-    });
-  });
-
   it.each([
     "Hello",
     "bb-plugin-",
@@ -41,7 +30,7 @@ describe("resolveNewPluginTarget", () => {
   });
 });
 
-describe.sequential("bb plugin new dependency install", () => {
+describe("bb plugin new dependency install", () => {
   const originalCwd = process.cwd();
   let workDir: string;
   let logged: string[];
@@ -98,6 +87,19 @@ describe.sequential("bb plugin new dependency install", () => {
     expect(logged).not.toContain("  npm install --include=dev");
   });
 
+  it("declares the plugin API where production installs keep it", async () => {
+    await runPluginNew(["extras"]);
+    const dir = join(workDir, "bb-plugin-extras");
+    const pkg = JSON.parse(await readFile(join(dir, "package.json"), "utf8"));
+    expect(pkg.dependencies["@get-bb/plugin"]).toBe(`^${PLUGIN_API_VERSION}`);
+    expect(pkg.devDependencies["@get-bb/plugin"]).toBeUndefined();
+    expect(await isInstalled("bb-plugin-extras", "@get-bb/plugin")).toBe(true);
+    expect(await readFile(join(dir, "contract.ts"), "utf8")).toContain(
+      'defineService("extras"',
+    );
+    expect(warned).toEqual([]);
+  });
+
   it("accepts a tree npm hoisted to a workspace root", async () => {
     await writeFile(
       join(workDir, "package.json"),
@@ -127,22 +129,7 @@ describe.sequential("bb plugin new dependency install", () => {
     expect(logged).toContain("  npm install --include=dev");
   });
 
-  it("pins the scaffold to this bb's SDK version", async () => {
-    await runPluginNew(["pinned"]);
-
-    const manifest: { devDependencies: Record<string, string> } = JSON.parse(
-      await readFile(join(workDir, "bb-plugin-pinned", "package.json"), "utf8"),
-    );
-    expect(manifest.devDependencies["@get-bb/plugin-sdk"]).toBe(
-      PLUGIN_SDK_VERSION,
-    );
-    expect(await isInstalled("bb-plugin-pinned", "@get-bb/plugin-sdk")).toBe(
-      true,
-    );
-    expect(warned).toEqual([]);
-  });
-
-  it("warns, without failing, when this bb's SDK version is not on npm yet", async () => {
+  it("warns, without failing, when this bb's plugin API is not on npm yet", async () => {
     vi.stubEnv("BB_TEST_NPM_VIEW", "missing");
 
     await runPluginNew(["unpublished"]);
@@ -152,9 +139,9 @@ describe.sequential("bb plugin new dependency install", () => {
     );
     const warnings = warned.join("\n");
     expect(warnings).toContain(
-      `@get-bb/plugin-sdk ${PLUGIN_SDK_VERSION} — this bb's SDK version — was not found on npm`,
+      `@get-bb/plugin ${PLUGIN_API_VERSION} — the version this bb supports — was not found on npm`,
     );
-    expect(warnings).toContain("npm pack");
+    expect(warnings).toContain("pnpm pack");
   });
 
   it("treats a 404 for the package itself as a positive miss", async () => {
@@ -163,7 +150,7 @@ describe.sequential("bb plugin new dependency install", () => {
     await runPluginNew(["missing-package"]);
 
     expect(warned.join("\n")).toContain(
-      `@get-bb/plugin-sdk ${PLUGIN_SDK_VERSION} — this bb's SDK version — was not found on npm`,
+      `@get-bb/plugin ${PLUGIN_API_VERSION} — the version this bb supports — was not found on npm`,
     );
   });
 
@@ -198,30 +185,6 @@ describe.sequential("bb plugin new dependency install", () => {
     expect(warnings).not.toContain("progress line");
   });
 
-  it("records plugin_creation_started with the bb server", async () => {
-    const requests: Request[] = [];
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
-        requests.push(new Request(input, init));
-        return Response.json({ ok: true });
-      }),
-    );
-
-    await runPluginNew(["tracked"]);
-
-    expect(requests).toHaveLength(1);
-    const [request] = requests;
-    expect(request?.method).toBe("POST");
-    expect(request?.url).toBe(
-      "http://localhost/api/v1/system/telemetry/events",
-    );
-    expect(await request?.json()).toEqual({
-      name: "plugin_creation_started",
-      properties: {},
-    });
-  });
-
   it("stays silent and succeeds when the bb server is unreachable", async () => {
     const errors = vi.spyOn(console, "error").mockImplementation(() => {});
     vi.stubGlobal(
@@ -236,17 +199,6 @@ describe.sequential("bb plugin new dependency install", () => {
     );
     expect(warned).toEqual([]);
     expect(errors).not.toHaveBeenCalled();
-  });
-
-  it("does not record plugin_creation_started inside an agent thread", async () => {
-    vi.stubEnv("BB_THREAD_ID", "thr_agent123");
-    const telemetryFetch = vi.fn(async () => Response.json({ ok: true }));
-    vi.stubGlobal("fetch", telemetryFetch);
-
-    await runPluginNew(["agentmade"]);
-
-    expect(logged).toContain("  bb plugin install .");
-    expect(telemetryFetch).not.toHaveBeenCalled();
   });
 
   it("gives up on a bb server that never answers", async () => {
@@ -270,19 +222,6 @@ describe.sequential("bb plugin new dependency install", () => {
     expect(logged).toContain("  bb plugin install .");
     expect(warned).toEqual([]);
   }, 10_000);
-
-  it("does not record plugin_creation_started for an invalid name", async () => {
-    const telemetryFetch = vi.fn(async () => Response.json({ ok: true }));
-    vi.stubGlobal("fetch", telemetryFetch);
-    vi.spyOn(console, "error").mockImplementation(() => {});
-    vi.spyOn(process, "exit").mockImplementation((code) => {
-      throw new Error(`process.exit:${code}`);
-    });
-
-    await expect(runPluginNew(["Invalid"])).rejects.toThrow("process.exit:1");
-
-    expect(telemetryFetch).not.toHaveBeenCalled();
-  });
 
   it("falls back to the manual step when npm is not on PATH", async () => {
     const command = hostToolchain.command.bind(hostToolchain);

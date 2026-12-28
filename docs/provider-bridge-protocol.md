@@ -56,7 +56,7 @@ pass through. Bridges version with their plugin, not with the daemon.
 
 Handshake capabilities are **session-behavior facts** (`sessionRestore`,
 `threadArchive`, `threadRename`, `threadGoalClear`, `fork`,
-`approvalEnforcedBy`, `grammarVersions`, `steerMode`, `skills`). They are
+`approvalEnforcedBy`, `grammarVersions`, `steerMode`, `skills`, `mcpServers`). They are
 reported by the code that implements them, so they cannot drift from
 behavior. The runtime never sends a capability-gated method to a bridge that
 did not advertise it. A handshake fact may only _narrow_ what the provider's
@@ -77,6 +77,15 @@ for the next prompt boundary). It is recorded, but nothing in the runtime,
 server, or clients acts on it yet: the runtime sends `turn/steer` either way,
 and a steer whose turn is gone is dropped on the bridge's `staleTurn` recovery
 hint whatever the mode.
+
+`turn/steer` carries `interrupt`. `false` means the message must not stop
+work the agent is doing: bb notices (a child thread finishing, a detached
+tool's result) and messages one agent thread sends another. A bridge that can
+put the message into the running prompt does so either way. One that can only
+deliver it by cancelling the prompt (an ACP agent without steering) holds an
+`interrupt: false` steer until the prompt ends and sends it as the next prompt
+in the same turn, without a cancel. A runtime that predates the field leaves
+it out, which means `true`.
 
 The sessionless `provider/health`, `provider/usage`,
 `provider/installation/status`, and `provider/installation/run` methods are
@@ -161,6 +170,13 @@ deltas and owns every timeline invariant:
   `interaction/request` carries an approval, a user question, or a
   plugin-defined request (`"<pluginId>/<name>"`); the resolution pairs with
   the payload kind ([provider-plugin-api.md](provider-plugin-api.md) §4).
+- **Withdrawn requests.** A bridge that stops waiting on an
+  `interaction/request` or `item/tool/call` it sent (the provider answered
+  or cancelled it, it timed out, or the session ended) sends
+  `notifications/cancelled { requestId }` with that request's JSON-RPC id.
+  The runtime then never answers it: a withdrawn tool call is aborted, and a
+  withdrawn interaction is closed on the server as interrupted, so its card
+  no longer holds back the thread's next message.
 - **Turn lifecycle.** Only `turn.open`, a claiming `turn.boundary`
   (`claimIfIdle`), and accepted-input lifecycle settlement ever open a
   turn; item/stream deltas never do. Accepted input queues until a turn
@@ -187,7 +203,7 @@ deltas and owns every timeline invariant:
   (codex), or by a bridge-chosen `key.channel` (`assistant`, `thinking-2`)
   plus `key.parentRef` for anonymous streams (claude, pi, acp).
   `item.textDelta { key, channel: agentMessage | reasoningText |
-reasoningSummary | plan, text }` synthesizes the channel's `item/started`
+  reasoningSummary | plan, text }` synthesizes the channel's `item/started`
   on first sight and accumulates; `item.textClose { key, channel, text? }`
   settles with the provider-final `text` or, absent that, the accumulated
   stream (a whitespace-only stream completes nothing), and releases the
@@ -309,8 +325,8 @@ The current grammar (`grammarVersions: [3, 3]`) includes:
   option the provider later changes itself is not forced back.
 - **`provider/recovery`** is a bridge → runtime _notification_ beside
   `session/replaced`, not a delta: `{ threadId?, kind: sessionArchived |
-authRequired | restartRecommended | staleTurn | rateLimited, message,
-retryable }`. The runtime acts on the kind and never matches error text.
+  authRequired | restartRecommended | staleTurn | rateLimited, message,
+  retryable }`. The runtime acts on the kind and never matches error text.
   See "Recovery hints" below for the actions and the carrier.
 
 The assembler builds every core kind: `fileRead`, `search`,
@@ -339,6 +355,56 @@ with `METHOD_NOT_FOUND` still starts threads. The runtime never probes.
 Conformance rule `skills/configure-declared` pins both directions: declared →
 the request must succeed; undeclared → the request must be refused.
 
+When the injected skill catalog changes, the host daemon first offers the new
+roots to the environment's running bridges. A bridge whose handshake also
+declares `skills: { reconfigure: true }` receives another `skills/configure`
+and must apply the new roots to every open session from its next turn,
+without restarting the session or the processes it started (Codex sets the
+app-server's extra skill roots). It answers with an error when it could not.
+When every running bridge applies the change, the environment keeps its
+runtime. Otherwise the daemon falls back to the previous behavior: an
+environment with no tracked work (no live turn, open background task or
+in-flight command) is replaced, so its sessions restart with the new catalog
+on their next turn, and a busy one keeps its sessions on the old catalog while
+new sessions use the new one. Leave `reconfigure` undeclared when your bridge
+applies roots only to sessions it starts later.
+
+### Contributed MCP servers
+
+`thread/start`, `thread/resume` and `thread/fork` may carry
+`mcpServers: [{ type: "http", name, url, headers }]`: HTTP MCP servers that
+plugins added to this thread (`bb.agents.experimental_contributeMcpServers`).
+`url` is absolute and reachable from the bridge's machine, `headers` is an
+object of strings to send on every request, and `name` is 1 to 64 characters
+of `[a-zA-Z0-9_-]`, unique within the list. The runtime sends the field
+**only to a bridge whose handshake declares `mcpServers: { http: true }`**
+and only when the list is not empty; a bridge that declares nothing never
+sees it, and the thread runs without those servers. The field describes the
+session being constructed: there is no way to change the servers of a running
+session, and a bridge that keeps a session alive across `thread/resume`
+decides by comparing the list whether to rebuild it.
+
+A bridge hands the servers to its agent's own MCP client beside the servers
+the agent already has, and skips, with a line on stderr, a server whose name
+it reserves or that its agent cannot use. The first-party bridges:
+
+- **Claude Code** adds each one to the SDK's `mcpServers` as
+  `{ type: "http", url, headers }`. `allowedTools` is unchanged, so their
+  tools go through the thread's permission mode. A live session is rebuilt on
+  `thread/resume` when the list differs from the one it started with.
+- **Codex** sets `mcp_servers.<name> = { url, http_headers, tool_timeout_sec: 900 }`
+  in the thread's `config`, on start, resume and fork, and again when it
+  rebuilds the session by itself.
+- **ACP** adds `{ type: "http", name, url, headers: [{ name, value }] }` to
+  the session's `mcpServers` when the agent's `mcpCapabilities.http` is
+  true, ahead of the folder's `.mcp.json` servers, which lose a name both
+  use. An agent without HTTP MCP gets the contributed server as a stdio
+  command instead. The command runs the same bridge executable in
+  `--mcp-http-proxy` mode. Its child environment supplies the resolved
+  URL and headers, including credentials; they are not command-line
+  arguments. JSON-RPC requests, responses and notifications are forwarded
+  between stdio and Streamable HTTP. No plugin CLI is needed on the machine.
+
 ### Command catalog
 
 `commands/list { cwd }` returns `{ commands: [{ name, description, inputHint? }] }`,
@@ -357,7 +423,7 @@ For a new thread without a project, the server sends `provider.list_commands`
 with `cwd: null`. The host daemon probes from a dedicated empty
 `provider-command-catalog` directory under its data directory. The bridge still
 receives an absolute working directory, so global provider commands are available
-before a personal workspace exists. Selected projects use their workspace path.
+before a personal folder exists. Selected projects use their folder path.
 
 The server caches each answer per machine, provider, and working directory,
 because a cold answer waits on a login-shell refresh and a bridge start. For
@@ -415,6 +481,11 @@ classification, not a recovery hint: the bridge rejects the request by passing
 without reading the message, so the picker can say the CLI is missing whatever
 prose the bridge chose. A `BRIDGE_ERROR` is classified generically.
 
+A request that times out waiting on the provider CLI or extension uses
+`PROVIDER_TIMEOUT` (-32005) in the same way: the host daemon reports it as
+`provider_timeout` without reading the message, and the server classifies the
+door rejection as `connection-failed`.
+
 A bridge that can heal itself does not ask the runtime to (the codex and
 claude bridges rebuild a thread's provider child before the next turn after a
 terminal account error), but it still emits `authRequired`/`rateLimited` so
@@ -464,7 +535,7 @@ it:
    so follow-up input can steer into that turn; a prompt the provider never
    took must not open a turn, and stopping after it was taken must settle the
    turn even if no output arrived. Settlement rides `turn.boundary
-{ status }`; a boundary with `claimIfIdle: true` owns a turn only when
+   { status }`; a boundary with `claimIfIdle: true` owns a turn only when
    accepted input is pending, so a provider-terminal fallback signal on an
    idle thread settles nothing. A prompt the provider handles without doing
    work (claude `/clear`) still produces a `turn.open` + `turn.boundary`
@@ -562,7 +633,12 @@ content.
    restores its own conversation does not send them again: the ACP bridge
    skips them after a successful `session/resume` or `session/load`, because
    the agent already holds them, and sends them when it had to fall back to
-   a fresh agent session.
+   a fresh agent session. `thread/resume` carries `providerThreadPrompted`:
+   `false` when bb has recorded no accepted input on that provider session,
+   so a session that was started but never prompted still has no
+   instructions. The ACP bridge then sends them with the first prompt
+   unless they went in as the agent's system prompt. An absent value comes
+   from a runtime that predates the field and is treated as `true`.
 4. Fork: absent `sourceProviderCheckpointId` means fork at the tip. A
    `fork: "tip"` bridge rejects checkpoint forks with
    `FORK_CHECKPOINT_UNSUPPORTED` rather than cloning history the bb timeline
@@ -578,6 +654,14 @@ content.
    `backgroundTask` still pending on the bridge's threads as `interrupted`
    with `taskStatus: "stopped"`; a bridge that outlives its provider child
    still settles that child's work itself.
+6. A pending `backgroundTask` the provider can stop on its own carries
+   `stoppable: true`. The runtime then may send
+   `thread/backgroundTask/stop {threadId, providerThreadId, familyId}` for
+   it, and for no other item, so the flag is the capability; there is no
+   handshake field. The bridge answers once the provider accepted the stop
+   and settles the item through its normal notification (`taskStatus:
+   "stopped"`); the request does not settle it. Omit the flag when the
+   provider has no per-task stop, and core hides the Stop control.
 
 ## Ordering guarantees
 
@@ -615,8 +699,19 @@ bridge-internal and invisible to the runtime. Bridges that spawn children
 finalize on `close`, not `exit`, with a bounded grace, verify currency in
 stream callbacks, and never let a descendant holding an inherited pipe inject
 into a fresh session. The bridge's own environment is constructed by the
-runtime from an allowlist; bridges construct their children's environments
-the same way and must not leak their own inherited env downward.
+runtime from an allowlist. Every provider CLI a bridge starts (session
+children, model listing, health and installation probes) gets
+`buildProviderCliEnv(envVars)` from the bridge kit: the bridge's environment
+without bridge-only runtime variables (`ELECTRON_RUN_AS_NODE`,
+`BB_PROVIDER_BRIDGE_RECORD_DIR`), plus the request's `envVars`. Launch
+settings such as an executable override are read from that same env, so a
+plugin-contributed value changes the CLI that runs, not just the variable its
+shell sees. The sessionless `model/list`, `commands/list`, `provider/health`,
+and `provider/installation/*` requests carry a required `envVars`: the provider
+env plugins contribute for that host, resolved with no thread or project.
+`provider/usage` carries none and probes with the bridge's own environment, so
+it reports the machine's own sign-in rather than a routed account's. The contract test `contract-tests/provider-cli-env.test.ts` runs this
+rule against every first-party bridge.
 
 ## Record mode
 
@@ -657,8 +752,7 @@ and raw recordings stay out of git. `recordings/row-counts.json` pins each
 cell's event, row, `provider/unhandled`, and grammar-drop counts;
 `parity.self.test.ts` checks the pins and replays every cell through the
 current bridge on each commit, and `UPDATE_PARITY_ROW_COUNTS=1` rewrites the
-pins deliberately. `pnpm parity` compares two checkouts
-([debugging-and-qa.md](debugging-and-qa.md)); differences a migration PR
+pins deliberately. `pnpm parity` compares two checkouts; differences a migration PR
 intends go in `recordings/parity-allowlist.json` with the PR and reason, and
 an entry that masks nothing fails the run. A recording is never rewritten:
 when a bridge change alters its output,
@@ -675,3 +769,80 @@ public dependencies, so `packages/provider-parity` replays their committed
 cells instead. Its self-suite applies the recorded conformance checks to the
 same replay used for event and timeline parity, so each cell launches its
 bridge only once.
+
+Scenario recordings live apart from the matrix cells, under
+`recordings/scenarios/<provider>/<cell>`, and are checked only against rules
+that hold for every bridge, never against a snapshot of the recorded output,
+so a legitimate bridge change does not need a re-recording.
+`packages/provider-parity/src/scenarios.self.test.ts` replays each one
+through the current bridge with `replayScenarioCell`, which puts
+`provider-probe-child.mjs` between the bridge and the replay child to log the
+argv, environment and stdin each provider process received, and to kill the
+provider where the recorded one died (`providerExit` in the manifest).
+`checkRecordedScenarioReplay` then reports `scenario/<cell>/<rule>`:
+
+- `settings-follow-up`: a model, reasoning level, env var or permission mode
+  changed with a follow-up turn reaches the provider before it receives that
+  prompt.
+- `settings-steer`: a permission mode changed with a steer reaches the
+  provider before it receives the steer. A model, reasoning level or env var
+  changed with a steer is deliberately not required to apply mid-turn (a
+  bridge may apply it, as ACP does, or leave it for the next turn).
+- Permission is read from the
+  provider's own vocabulary for Codex and Claude Code. ACP bridges enforce it
+  themselves, so for ACP agents the rule checks that every command the agent
+  ran or asked to run after the change to a stricter mode went through the
+  user's approval.
+- every cell: each message is accepted exactly once, every turn carries the
+  message that started it, every turn settles, and a steer whose turn already
+  ended is rejected as stale.
+- `steer-race`: a steer sent as its turn ends.
+- `provider-exit`: after the provider process dies mid-command, the next
+  message runs in a replacement process that resumes the same conversation,
+  or the bridge announces lost context.
+
+When a bridge no longer talks to the provider the way the recording did (the
+replay stalls, or the replay child skips or runs out of recorded lines), the
+rules that depend on replayed provider output (accepted once, turns carry
+input, every turn settles) are reported as skipped with a re-record note
+instead of failing; rules about what the bridge itself sent or answered are
+still judged. A rule a bridge breaks on main is listed in
+`recordings/scenarios/known-gaps.json` with its reason. The suite fails on a
+new failure and on a listed gap that passes, so a fix removes its entry.
+
+To re-record a scenario cell (the suite prints `<provider>/<cell> needs
+re-recording` when a replay drifts), sign in to the provider CLI and run, once
+per cell:
+
+```sh
+node scripts/provider-recordings/record-scenario-cell.mjs \
+  --provider codex --cell steer-race --raw ~/.bb/provider-recordings/scenarios \
+  [--models <first>,<second>]
+node scripts/provider-recordings/package-scenario-cells.mjs \
+  --raw ~/.bb/provider-recordings/scenarios \
+  --versions '{"codex":"codex-cli 0.169.0"}'
+```
+
+The first drives the real runtime and this checkout's bridge against the real
+CLI (`packages/agent-runtime/src/integration.record-scenario-cells.test.ts`,
+which runs only when invoked this way). `--models` picks the two models the
+settings cells switch between; it defaults to the provider's default and its
+next listed model. The second redacts the raw recordings through
+`package-cells.mjs`, applies the normalizations each manifest notes, marks
+where the provider died in `provider-exit`, and replaces those cells under
+`recordings/scenarios`. Check that the new cell keeps every rule, and update
+`known-gaps.json` if the bridge's behaviour changed.
+
+The recorder keeps each CLI's own config and state out of the user's real
+directories (`scripts/provider-recordings/isolate-agent-state.mjs`). Codex runs
+with `CODEX_HOME`, Pi with `PI_CODING_AGENT_DIR`, Grok Build with
+`GROK_HOME`, and OpenCode with all four `XDG_*`
+directories pointed at a temporary directory seeded with copies of the files
+the CLI needs to sign in and pick models (OpenCode also gets its own service
+port and a copy of its active credentials); a refreshed `auth.json` is copied
+back. Claude Code keeps its sign-in in the macOS keychain under its config
+directory, so it cannot be moved: the recorder instead deletes the directories
+the run created under `~/.claude` (the run folder's `projects` entry and that
+session's `session-env`, `file-history`, `todos` and `debug` entries). It never
+rewrites `~/.claude.json`, which other Claude Code sessions write concurrently,
+so the run folder's project key stays there; it is harmless.

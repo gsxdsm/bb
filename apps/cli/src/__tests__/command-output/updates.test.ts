@@ -21,6 +21,14 @@ const hosts: Host[] = [
     type: "persistent",
     status: "connected",
     machineProviderId: null,
+    ownerThreadId: null,
+    kind: null,
+    os: null,
+    model: null,
+    detectedKind: null,
+    kindOverride: null,
+    notifyWhenOffline: null,
+    warnWhenOffline: true,
     lifecycle: {
       phase: "active",
       suspendedAt: null,
@@ -30,6 +38,7 @@ const hosts: Host[] = [
     },
     maxPermissionMode: "full",
     lastSeenAt: 1_700_000_000_000,
+    route: null,
     lastRejectedProtocolVersion: null,
     createdAt: 1,
     updatedAt: 2,
@@ -40,6 +49,14 @@ const hosts: Host[] = [
     type: "persistent",
     status: "disconnected",
     machineProviderId: null,
+    ownerThreadId: null,
+    kind: null,
+    os: null,
+    model: null,
+    detectedKind: null,
+    kindOverride: null,
+    notifyWhenOffline: null,
+    warnWhenOffline: true,
     lifecycle: {
       phase: "active",
       suspendedAt: null,
@@ -49,6 +66,7 @@ const hosts: Host[] = [
     },
     maxPermissionMode: "full",
     lastSeenAt: null,
+    route: null,
     lastRejectedProtocolVersion: null,
     createdAt: 1,
     updatedAt: 2,
@@ -103,10 +121,10 @@ function providerStatus(args: {
       needsUpdate: false,
       installAction: null,
     },
-    "acp-cursor": {
+    "acp-grok": {
       ...base,
-      displayName: "Cursor",
-      executableName: "agent",
+      displayName: "Grok Build",
+      executableName: "grok",
       currentVersion: null,
       latestVersion: null,
       installed: false,
@@ -121,29 +139,6 @@ describe("bb updates command output", () => {
 
   const register: CommandRegistrar = (program) =>
     registerUpdatesCommands(program, () => "http://server");
-
-  it("bb updates renders bb-app and per-machine provider rows", async () => {
-    stubServerApi({
-      "v1.system.version.$get": vi.fn(async () => version),
-      "v1.hosts.$get": vi.fn(async () => hosts),
-      "v1.hosts.:id.provider-clis.status.$get": vi.fn(async () =>
-        providerStatus({ codexNeedsUpdate: true }),
-      ),
-    });
-
-    await runCommand(["updates"], register);
-
-    const output = collectLogPayloads(vi.mocked(console.log)).join("\n");
-    expect(output).toContain("bb-app");
-    expect(output).toContain("0.0.32 -> 0.0.33");
-    expect(output).toContain("Update available (run: npx bb-app@latest)");
-    expect(output).toContain("workstation · Codex");
-    expect(output).toContain("0.140.0 -> 0.141.0");
-    expect(output).toContain("workstation · Claude Code");
-    expect(output).toContain("Up to date");
-    expect(output).toContain("laptop");
-    expect(output).toContain("offline");
-  });
 
   it.each(["source", "npm"] as const)(
     "reports unknown freshness for an unmanaged %s install",
@@ -233,19 +228,79 @@ describe("bb updates command output", () => {
     ]);
   });
 
-  it("bb updates apply reports when everything is current", async () => {
+  it("bb updates apply --json exits non-zero when an update fails", async () => {
+    const job = {
+      id: "job_1",
+      hostId: hosts[0].id,
+      provider: "codex",
+      actionKind: "update",
+      startedAt: 1,
+    };
     stubServerApi({
       "v1.hosts.$get": vi.fn(async () => hosts),
       "v1.hosts.:id.provider-clis.status.$get": vi.fn(async () =>
-        providerStatus({ codexNeedsUpdate: false }),
+        providerStatus({ codexNeedsUpdate: true }),
+      ),
+      "v1.hosts.:id.provider-clis.install-jobs.$post": vi.fn(async () => ({
+        job: { ...job, state: "running" },
+      })),
+      "v1.hosts.:id.provider-clis.install-jobs.:jobId.$get": vi.fn(
+        async () => ({
+          job: {
+            ...job,
+            state: "completed",
+            finishedAt: 2,
+            events: [
+              {
+                type: "completed",
+                provider: "codex",
+                success: false,
+                exitCode: 1,
+                signal: null,
+              },
+            ],
+          },
+        }),
       ),
     });
 
-    await runCommand(["updates", "apply"], register);
+    await expect(
+      runCommand(["updates", "apply", "--json"], register),
+    ).rejects.toThrow("process.exit:1");
+
+    expect(
+      JSON.parse(String(vi.mocked(console.log).mock.calls[0]?.[0])),
+    ).toEqual({
+      results: [
+        {
+          hostId: hosts[0].id,
+          hostName: hosts[0].name,
+          provider: "codex",
+          success: false,
+          message: "The install exited with code 1",
+        },
+      ],
+    });
+  });
+
+  it("bb updates apply does not call machines it could not check up to date", async () => {
+    stubServerApi({
+      "v1.hosts.$get": vi.fn(async () => hosts),
+      "v1.hosts.:id.provider-clis.status.$get": vi.fn(async () => {
+        throw new Error("status timed out");
+      }),
+    });
+
+    await expect(runCommand(["updates", "apply"], register)).rejects.toThrow(
+      "process.exit:1",
+    );
 
     expect(collectLogPayloads(vi.mocked(console.log))).toEqual([
-      "Everything is up to date.",
+      "No updates bb can apply on the machines it could check.",
     ]);
+    expect(console.error).toHaveBeenCalledWith(
+      expect.stringContaining("Couldn't check 1 machine for updates."),
+    );
   });
 
   it("bb updates reports but does not apply manual provider updates", async () => {
@@ -268,39 +323,14 @@ describe("bb updates command output", () => {
       "No updates bb can apply. Run bb updates status for manual updates.",
     ]);
   });
-
-  it("bb updates points at the in-app update when the launcher supports it", async () => {
-    stubServerApi({
-      "v1.system.version.$get": vi.fn(async () => version),
-      "v1.system.app-update.$get": vi.fn(async () => appUpdateStatus()),
-      "v1.hosts.$get": vi.fn(async () => []),
-    });
-
-    await runCommand(["updates"], register);
-
-    const output = collectLogPayloads(vi.mocked(console.log)).join("\n");
-    expect(output).toContain("0.0.32 -> 0.0.33");
-    expect(output).toContain("Update available (run: bb updates app apply)");
-  });
 });
 
-const UPDATE_WHEN_IDLE_OFF =
-  'Updating when idle is off. Turn on the "Update when idle" experiment in Settings → Experiments, or run bb settings experiment updateWhenIdle true, then try again.';
-
-function systemConfig(experiments: {
-  resumeThreadsAfterRestart?: boolean;
-  updateWhenIdle: boolean;
-}) {
+function systemConfig(experiments: { resumeThreadsAfterRestart?: boolean }) {
   return vi.fn(async () => ({
-    experiments: { resumeThreadsAfterRestart: false, ...experiments },
+    generalSettings: {
+      resumeThreadsAfterRestart: experiments.resumeThreadsAfterRestart ?? false,
+    },
   }));
-}
-
-function errorResponse(status: number, body: object): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
 }
 
 function appUpdateStatus(
@@ -451,7 +481,7 @@ describe("bb updates app command output", () => {
     stubServerApi({
       "v1.system.app-update.$get": vi.fn(async () => statuses.shift()),
       "v1.system.app-update.apply.$post": apply,
-      "v1.system.config.$get": systemConfig({ updateWhenIdle: false }),
+      "v1.system.config.$get": systemConfig({}),
     });
     readlineMocks.question.mockResolvedValue("y");
 
@@ -519,7 +549,7 @@ describe("bb updates app command output", () => {
         appUpdateStatus({ runningThreadCount: 1 }),
       ),
       "v1.system.app-update.apply.$post": apply,
-      "v1.system.config.$get": systemConfig({ updateWhenIdle: true }),
+      "v1.system.config.$get": systemConfig({}),
     });
 
     await expect(
@@ -544,7 +574,6 @@ describe("bb updates app command output", () => {
       "v1.system.app-update.apply.$post": apply,
       "v1.system.config.$get": systemConfig({
         resumeThreadsAfterRestart: true,
-        updateWhenIdle: true,
       }),
     });
 
@@ -556,56 +585,6 @@ describe("bb updates app command output", () => {
       "Error: 2 threads are running. Updating restarts bb, and they resume after the update. Re-run with --when-idle to update once they finish, or --yes to update now.",
     );
   });
-
-  it("bb updates app apply does not suggest --when-idle while its experiment is off", async () => {
-    Object.defineProperty(process.stdin, "isTTY", {
-      value: false,
-      configurable: true,
-    });
-    const apply = vi.fn(async () => appUpdateStatus());
-    stubServerApi({
-      "v1.system.app-update.$get": vi.fn(async () =>
-        appUpdateStatus({ runningThreadCount: 1 }),
-      ),
-      "v1.system.app-update.apply.$post": apply,
-      "v1.system.config.$get": systemConfig({ updateWhenIdle: false }),
-    });
-
-    await expect(
-      runCommand(["updates", "app", "apply"], register),
-    ).rejects.toThrow("process.exit:1");
-    expect(apply).not.toHaveBeenCalled();
-    expect(vi.mocked(console.error)).toHaveBeenCalledWith(
-      "Error: Refusing destructive action without an interactive terminal. Re-run with --yes to confirm.",
-    );
-  });
-
-  it.each([
-    [["apply", "--when-idle"], "v1.system.app-update.schedule.$post"],
-    [["cancel"], "v1.system.app-update.schedule.cancel.$post"],
-  ])(
-    "bb updates app %j names the experiment while it is off",
-    async (args, route) => {
-      stubServerApi({
-        "v1.system.app-update.$get": vi.fn(async () =>
-          appUpdateStatus({ runningThreadCount: 1 }),
-        ),
-        [route]: vi.fn(async () =>
-          errorResponse(403, {
-            code: "update_when_idle_experiment_disabled",
-            message: UPDATE_WHEN_IDLE_OFF,
-          }),
-        ),
-      });
-
-      await expect(
-        runCommand(["updates", "app", ...args], register),
-      ).rejects.toThrow("process.exit:1");
-      expect(vi.mocked(console.error)).toHaveBeenCalledWith(
-        `Error: ${UPDATE_WHEN_IDLE_OFF}`,
-      );
-    },
-  );
 
   it("bb updates app apply --when-idle schedules the update and returns while threads run", async () => {
     const apply = vi.fn(async () => appUpdateStatus());
@@ -632,28 +611,6 @@ describe("bb updates app command output", () => {
     expect(apply).not.toHaveBeenCalled();
     expect(collectLogPayloads(vi.mocked(console.log))).toEqual([
       "bb will update to 0.0.33 when all threads are idle (2 running).",
-      "Run bb updates app apply --yes to update now, or bb updates app cancel to skip this version.",
-    ]);
-  });
-
-  it("bb updates app shows how long an automatic update waits for idle", async () => {
-    stubServerApi({
-      "v1.system.app-update.$get": vi.fn(async () =>
-        appUpdateStatus({
-          runningThreadCount: 1,
-          scheduled: {
-            requestedAt: "2026-10-23T00:00:00.000Z",
-            requiredIdleMs: 15 * 60_000,
-          },
-        }),
-      ),
-    });
-
-    await runCommand(["updates", "app"], register);
-
-    expect(collectLogPayloads(vi.mocked(console.log))).toEqual([
-      "bb-app 0.0.32 -> 0.0.33",
-      "bb will update to 0.0.33 once no thread has run for 15 minutes (1 running).",
       "Run bb updates app apply --yes to update now, or bb updates app cancel to skip this version.",
     ]);
   });

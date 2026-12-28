@@ -1,4 +1,5 @@
 import { atom, type SetStateAction, type WritableAtom } from "jotai";
+import { atomWithLazy } from "jotai/utils";
 import {
   getUiPreferenceDefault,
   type UiPreferenceKey,
@@ -20,12 +21,18 @@ export interface LastKnownPreferenceStore<Value> {
   write(value: Value): void;
 }
 
+export interface LegacyPreferenceStore<Value> {
+  read(): Value | null;
+  clear(): void;
+}
+
 export function createSyncedPreferenceAtom<Key extends UiPreferenceKey>(
   key: Key,
   lastKnown?: LastKnownPreferenceStore<UiPreferenceValue<Key>>,
+  legacy?: LegacyPreferenceStore<UiPreferenceValue<Key>>,
 ): SyncedPreferenceAtom<Key> {
-  const storedAtom = atom<UiPreferenceValue<Key>>(
-    lastKnown?.read() ?? getUiPreferenceDefault(key),
+  const storedAtom = atomWithLazy<UiPreferenceValue<Key>>(
+    () => lastKnown?.read() ?? legacy?.read() ?? getUiPreferenceDefault(key),
   );
   const valueAtom = lastKnown
     ? atom(
@@ -36,7 +43,11 @@ export function createSyncedPreferenceAtom<Key extends UiPreferenceKey>(
         },
       )
     : storedAtom;
-  registerSyncedUiPreference(key, { valueAtom });
+  registerSyncedUiPreference(key, {
+    valueAtom,
+    ...(lastKnown === undefined ? {} : { lastKnown }),
+    ...(legacy === undefined ? {} : { legacy }),
+  });
   return atom(
     (get) => get(valueAtom),
     (get, set, update: SetStateAction<UiPreferenceValue<Key>>) => {

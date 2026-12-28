@@ -8,8 +8,10 @@ import type { HandleValidationError, LabelAvailability } from "@bb/connect-db";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { ActivityMotion } from "@bb/shared-ui/activity-motion";
 import { cn } from "@/lib/utils";
 import { checkAvailabilityFn } from "@/server/fns";
+import { isNonImeKey } from "@bb/shared-ui/lib/ime-keyboard";
 
 function BrandRow({ title, tagline }: { title: string; tagline: string }) {
   return (
@@ -85,11 +87,13 @@ export function WebCard({
 
 export function Spinner() {
   return (
-    <HugeiconsIcon
-      icon={Loading03Icon}
-      className="size-3.5 shrink-0 animate-spin text-subtle-foreground"
+    <ActivityMotion
+      motion="spin"
+      className="inline-flex shrink-0 text-subtle-foreground"
       aria-hidden
-    />
+    >
+      <HugeiconsIcon icon={Loading03Icon} className="size-3.5" />
+    </ActivityMotion>
   );
 }
 
@@ -430,7 +434,7 @@ export function ClaimField({
           autoComplete="off"
           spellCheck={false}
           onChange={(e) => setValue(e.target.value)}
-          onKeyDown={(e) => e.key === "Enter" && void submit()}
+          onKeyDown={(e) => isNonImeKey(e, "Enter") && void submit()}
           className="min-w-0 flex-1 bg-transparent px-3 py-2.5 font-mono text-sm outline-none placeholder:text-subtle-foreground"
           placeholder="your-bb"
           aria-label="Address"

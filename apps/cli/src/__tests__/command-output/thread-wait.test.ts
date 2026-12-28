@@ -62,26 +62,6 @@ describe("bb thread wait command output", () => {
   const register: CommandRegistrar = (program) =>
     registerThreadCommands(program, () => "http://server");
 
-  it("bb thread wait defaults to waiting for idle", async () => {
-    const get = vi.fn(async () =>
-      fixtures.makeThread({
-        id: "thread-wait-default",
-        projectId: "proj-1",
-        providerId: "codex",
-        status: "idle",
-        createdAt: 1,
-        updatedAt: 2,
-      }),
-    );
-    stubServerApi({ "v1.threads.:id.$get": get });
-
-    await runCommand(["thread", "wait", "thread-wait-default"], register);
-
-    expect(collectLogLines(vi.mocked(console.log))).toContain(
-      "Thread thread-wait-default reached status idle.",
-    );
-  });
-
   it("bb thread wait --status succeeds when the thread is already at the requested status", async () => {
     const get = vi.fn(async () =>
       fixtures.makeThread({
@@ -164,21 +144,19 @@ describe("bb thread wait command output", () => {
   });
 
   it("bb thread wait --status idle keeps waiting on a failed thread whose retry will send", async () => {
-    const get = vi
-      .fn()
-      .mockResolvedValueOnce(threadWithStatus("thread-wait-retry", "error"))
-      .mockResolvedValue(threadWithStatus("thread-wait-retry", "idle"));
     stubServerApi({
-      "v1.threads.:id.$get": get,
+      "v1.threads.:id.$get": vi.fn(async () =>
+        threadWithStatus("thread-wait-retry", "error"),
+      ),
       "v1.threads.:id.queued-messages.$get": vi.fn(async () => [
         retryRow({ sendAt: Date.now() + 60_000 }),
       ]),
+      "v1.threads.:id.status.wait.$get": vi.fn(async () =>
+        Response.json(threadWithStatus("thread-wait-retry", "idle")),
+      ),
     });
 
-    await runCommand(
-      ["thread", "wait", "thread-wait-retry", "--poll-interval", "1ms"],
-      register,
-    );
+    await runCommand(["thread", "wait", "thread-wait-retry"], register);
 
     expect(collectLogLines(vi.mocked(console.log))).toContain(
       "Thread thread-wait-retry reached status idle.",

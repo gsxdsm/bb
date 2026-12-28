@@ -1,19 +1,30 @@
-import type { PluginThreadEventPayloads } from "@get-bb/plugin-sdk";
+import type {
+  BbPluginApi,
+  PluginThreadEventPayloads,
+} from "@get-bb/plugin-sdk";
 import {
   createFakePluginHost,
   makeThreadResponse,
-} from "@get-bb/plugin-sdk/testing";
+  startPlugin,
+} from "@get-bb/plugin/testing";
 import { EnvHttpProxyAgent } from "undici";
 import { describe, expect, it, vi } from "vitest";
 import {
   CLIENT_NOTIFICATION_CHANNEL,
+  clientNotificationSchema,
   listPushSubscriptionsOutputSchema,
 } from "./contract.js";
 import {
   parseStoredNotificationLevel,
   type NotificationLevel,
 } from "./preferences.js";
-import { createPushNotificationsPlugin } from "./server.js";
+import {
+  createPushNotificationsApply,
+  inject,
+  provides,
+  settings,
+} from "./server.js";
+import { definePlugin } from "@get-bb/plugin/server";
 import type {
   ExpoAlertPushMessage,
   ExpoPushMessage,
@@ -24,33 +35,86 @@ type ThreadResponse = PluginThreadEventPayloads["thread.idle"]["thread"];
 type PendingInteraction =
   PluginThreadEventPayloads["interaction.pending"]["interaction"];
 
+function createPushNotificationsPlugin(
+  options: Parameters<typeof createPushNotificationsApply>[0],
+) {
+  return async (bb: BbPluginApi) => {
+    await startPlugin(
+      definePlugin({
+        inject,
+        provides,
+        settings,
+        apply: createPushNotificationsApply(options),
+      }),
+      { bb },
+    );
+  };
+}
+
 const COALESCE_MS = 10;
+const HANDOFF_MS = 200;
+const RECEIPT_MS = 100;
 const EXPO_URL = "http://expo.test/push";
+const EXPO_RECEIPT_DELAY_MS = 15 * 60 * 1_000;
 
 interface FakeExpo {
+  experienceIds: Map<string, string>;
   fetch: PushSenderFetch;
+  receiptErrors: Map<string, string>;
+  receiptRequests: { url: string; ids: string[] }[];
+  unavailableReceipts: Set<string>;
   requests: ExpoPushMessage[][];
   ticketErrors: Map<string, string>;
   urls: string[];
-  projects: Map<string, string>;
 }
 
-function createFakeExpo(): FakeExpo {
+function createFakeExpo(options: { includeDetails?: boolean } = {}): FakeExpo {
+  const experienceIds = new Map<string, string>();
   const requests: ExpoPushMessage[][] = [];
+  const receiptErrors = new Map<string, string>();
+  const receiptRequests: FakeExpo["receiptRequests"] = [];
+  const unavailableReceipts = new Set<string>();
   const ticketErrors = new Map<string, string>();
   const urls: string[] = [];
-  const projects = new Map<string, string>();
   const fetch: PushSenderFetch = async (url, init) => {
-    urls.push(url);
     expect(init.dispatcher).toBeInstanceOf(EnvHttpProxyAgent);
+    if (url.endsWith("/getReceipts")) {
+      const { ids } = JSON.parse(init.body) as { ids: string[] };
+      receiptRequests.push({ url, ids });
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            data: Object.fromEntries(
+              ids.flatMap((id) => {
+                if (unavailableReceipts.has(id)) return [];
+                const error = receiptErrors.get(id);
+                return [
+                  [
+                    id,
+                    error === undefined
+                      ? { status: "ok" }
+                      : { status: "error", details: { error } },
+                  ],
+                ];
+              }),
+            ),
+          }),
+      };
+    }
+    urls.push(url);
     const messages = JSON.parse(init.body) as ExpoPushMessage[];
     requests.push(messages);
     const groups = new Map<string, string[]>();
     for (const message of messages) {
-      const project = projects.get(message.to) ?? "default";
-      const tokens = groups.get(project) ?? [];
-      tokens.push(message.to);
-      groups.set(project, tokens);
+      const experienceId = experienceIds.get(message.to) ?? "@bb/default";
+      const tokens = groups.get(experienceId);
+      if (tokens) {
+        tokens.push(message.to);
+      } else {
+        groups.set(experienceId, [message.to]);
+      }
     }
     if (groups.size > 1) {
       return {
@@ -61,7 +125,11 @@ function createFakeExpo(): FakeExpo {
             errors: [
               {
                 code: "PUSH_TOO_MANY_EXPERIENCE_IDS",
-                details: Object.fromEntries(groups),
+                message:
+                  "All push notification messages in a single request must be for the same project.",
+                ...(options.includeDetails === false
+                  ? {}
+                  : { details: Object.fromEntries(groups) }),
               },
             ],
           }),
@@ -81,7 +149,16 @@ function createFakeExpo(): FakeExpo {
         }),
     };
   };
-  return { fetch, requests, ticketErrors, urls, projects };
+  return {
+    experienceIds,
+    fetch,
+    receiptErrors,
+    receiptRequests,
+    requests,
+    ticketErrors,
+    unavailableReceipts,
+    urls,
+  };
 }
 
 function alertMessage(
@@ -130,7 +207,6 @@ function pendingQuestion(threadId: string, prompt: string): PendingInteraction {
 
 interface SetupOptions {
   appUrl?: string | null;
-  dismissReadNotifications?: boolean;
   expo?: FakeExpo;
   fetch?: PushSenderFetch;
   now?: () => number;
@@ -216,14 +292,10 @@ async function setup(options: SetupOptions = {}) {
       },
     },
   });
-  if (options.dismissReadNotifications !== undefined) {
-    const dismissReadNotifications = options.dismissReadNotifications;
-    fake.harness.sdk.stub("system.config", () => ({
-      experiments: { dismissReadNotifications },
-    }));
-  }
   await createPushNotificationsPlugin({
     coalesceMs: COALESCE_MS,
+    handoffMs: HANDOFF_MS,
+    receiptMs: RECEIPT_MS,
     createId: () => `subscription-${nextId++}`,
     fetch: options.fetch ?? expo.fetch,
     ...(options.now === undefined ? {} : { now: options.now }),
@@ -329,6 +401,10 @@ async function waitForCoalesce(): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, COALESCE_MS * 4));
 }
 
+async function waitForHandoff(): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, HANDOFF_MS * 3));
+}
+
 describe("push subscription RPC and CLI", () => {
   it("upserts by token, redacts lists, and reports stable RPC errors", async () => {
     const host = await setup();
@@ -414,6 +490,8 @@ describe("push subscription RPC and CLI", () => {
         mobileEnabled: true,
         webEnabled: true,
         desktopEnabled: true,
+        activeDeviceFirst: false,
+        activeChannels: [],
         defaultLevel: "all",
         childLevel: "input-only",
         subscriptionCount: 1,
@@ -522,7 +600,6 @@ describe("push sender", () => {
         },
         sound: "default",
         channelId: "threads",
-        categoryId: "bb-thread-reply",
         priority: "high",
       });
       expect(host.expo.requests[0]?.[0]?.data).not.toHaveProperty("serverUrl");
@@ -759,7 +836,6 @@ describe("push sender", () => {
   it("tells every device and client to remove a notified thread's notifications once it is read", async () => {
     const host = await setup({
       appUrl: "https://bb.example.com",
-      dismissReadNotifications: true,
     });
     try {
       await host.addSubscription();
@@ -824,7 +900,7 @@ describe("push sender", () => {
   });
 
   it("dismisses a thread notified only on web and desktop", async () => {
-    const host = await setup({ dismissReadNotifications: true });
+    const host = await setup();
     try {
       const thread = host.setThread();
       await host.harness.behavior.emitThreadEvent("thread.idle", {
@@ -848,132 +924,6 @@ describe("push sender", () => {
       await host.cleanup();
     }
   });
-
-  it("sends no dismissal while the dismissReadNotifications experiment is off", async () => {
-    const host = await setup({ dismissReadNotifications: false });
-    try {
-      await host.addSubscription();
-      const thread = host.setThread();
-      await host.harness.behavior.emitThreadEvent("thread.idle", {
-        thread,
-        lastAssistantText: "Done",
-      });
-      await vi.waitFor(() => expect(host.expo.requests).toHaveLength(1));
-
-      await host.harness.behavior.emitThreadEvent("experimental_thread.read", {
-        thread: { ...thread, lastReadAt: 200 },
-      });
-      await waitForCoalesce();
-      expect(host.expo.requests).toHaveLength(1);
-      expect(
-        host.harness.realtimeSignals.filter(
-          (signal) => signal.channel === "notification-dismiss",
-        ),
-      ).toEqual([]);
-    } finally {
-      await host.cleanup();
-    }
-  });
-
-  it("recovers mixed Expo projects and keeps later alerts and dismissals separated", async () => {
-    const expo = createFakeExpo();
-    const ios = "ExponentPushToken[ios]";
-    const android = "ExponentPushToken[android]";
-    const stale = "ExponentPushToken[stale]";
-    expo.projects.set(ios, "@team/production");
-    expo.projects.set(android, "@developer/development");
-    expo.projects.set(stale, "@developer/development");
-    expo.ticketErrors.set(stale, "DeviceNotRegistered");
-    const host = await setup({ expo, dismissReadNotifications: true });
-    try {
-      await host.addSubscription(ios, "iPhone", "ios");
-      await host.addSubscription(android, "Samsung", "android");
-      await host.addSubscription(stale, "Old phone", "android");
-      const thread = host.setThread();
-      const send = () =>
-        host.harness.behavior.callRpc("notifications.send", {
-          title: "Project batching check",
-          threadId: thread.id,
-        });
-      expect(await send()).toMatchObject({
-        channels: ["web", "desktop", "mobile"],
-      });
-      const status = await host.harness.behavior.runCli(["status", "--json"]);
-      expect(JSON.parse(status.stdout).lastSendOutcome).toMatchObject({
-        status: "sent",
-        sentCount: 2,
-      });
-      expect(
-        expo.requests.map((batch) => batch.map((message) => message.to)),
-      ).toEqual([[ios, android, stale], [ios], [android, stale]]);
-      expect(
-        listPushSubscriptionsOutputSchema.parse(
-          await host.harness.behavior.callRpc("pushSubscriptions.list", {}),
-        ).subscriptions,
-      ).toHaveLength(2);
-      expo.requests.length = 0;
-      await send();
-      await host.harness.behavior.emitThreadEvent("experimental_thread.read", {
-        thread,
-      });
-      await vi.waitFor(() => expect(expo.requests).toHaveLength(4));
-      expect(
-        expo.requests.map((batch) => batch.map((message) => message.to)),
-      ).toEqual([[ios], [android], [ios], [android]]);
-      expect(
-        expo.requests
-          .slice(2)
-          .flat()
-          .every((message) => message.data.kind === "dismiss"),
-      ).toBe(true);
-      expect(JSON.stringify(host.harness.logEntries)).not.toContain(
-        "ExponentPushToken",
-      );
-    } finally {
-      await host.cleanup();
-    }
-  });
-
-  it.each([
-    undefined,
-    { project: ["ExponentPushToken[first]", "ExponentPushToken[second]"] },
-    {
-      first: ["ExponentPushToken[first]"],
-      second: ["ExponentPushToken[unknown]"],
-    },
-    {
-      first: ["ExponentPushToken[first]"],
-      second: ["ExponentPushToken[first]", "ExponentPushToken[second]"],
-    },
-  ])(
-    "does not retry an invalid Expo project partition: %j",
-    async (details) => {
-      const fetch = vi.fn<PushSenderFetch>(async () => ({
-        ok: false,
-        status: 400,
-        text: async () =>
-          JSON.stringify({
-            errors: [{ code: "PUSH_TOO_MANY_EXPERIENCE_IDS", details }],
-          }),
-      }));
-      const host = await setup({ fetch });
-      try {
-        await host.addSubscription("ExponentPushToken[first]");
-        await host.addSubscription("ExponentPushToken[second]");
-        expect(
-          await host.harness.behavior.callRpc("notifications.send", {
-            title: "Check",
-          }),
-        ).toMatchObject({ channels: ["web", "desktop"] });
-        expect(fetch).toHaveBeenCalledTimes(1);
-        expect(JSON.stringify(host.harness.logEntries)).not.toContain(
-          "ExponentPushToken",
-        );
-      } finally {
-        await host.cleanup();
-      }
-    },
-  );
 
   it("batches devices and removes rows that Expo rejects as unregistered", async () => {
     const host = await setup();
@@ -1005,6 +955,161 @@ describe("push sender", () => {
       expect(JSON.stringify(host.harness.logEntries)).not.toContain(
         "ExponentPushToken",
       );
+    } finally {
+      await host.cleanup();
+    }
+  });
+
+  it("removes rows whose delivery receipt says the device is not registered, after a restart", async () => {
+    let now = 1_000;
+    const host = await setup({ now: () => now });
+    let reloaded: Awaited<
+      ReturnType<typeof host.harness.lifecycle.reload>
+    > | null = null;
+    try {
+      await host.addSubscription("ExponentPushToken[phone]", "Phone");
+      await host.addSubscription(
+        "ExponentPushToken[old-install]",
+        "Old install",
+        "android",
+      );
+      host.expo.receiptErrors.set(
+        "ticket-ExponentPushToken[phone]",
+        "MessageRateExceeded",
+      );
+      host.expo.receiptErrors.set(
+        "ticket-ExponentPushToken[old-install]",
+        "DeviceNotRegistered",
+      );
+      const thread = host.setThread({ status: "error" });
+      await host.harness.behavior.emitThreadEvent("thread.failed", {
+        thread,
+        error: "Provider failed",
+      });
+      await vi.waitFor(async () => {
+        expect(await host.bb.storage.kv.list("expo-receipt:")).toHaveLength(2);
+      });
+
+      now += EXPO_RECEIPT_DELAY_MS - 1;
+      await host.harness.behavior.runSchedule("expo-receipts");
+      expect(host.expo.receiptRequests).toEqual([]);
+
+      reloaded = await host.harness.lifecycle.reload(
+        createPushNotificationsPlugin({
+          fetch: host.expo.fetch,
+          now: () => now,
+        }),
+      );
+      const service = reloaded.harness.behavior.runService("push-sender");
+      now += 1;
+      const restarted = reloaded;
+      await vi.waitFor(async () => {
+        await restarted.harness.behavior.runSchedule("expo-receipts");
+        const listed = listPushSubscriptionsOutputSchema.parse(
+          await restarted.harness.behavior.callRpc(
+            "pushSubscriptions.list",
+            {},
+          ),
+        );
+        expect(listed.subscriptions.map(({ id }) => id)).toEqual([
+          "subscription-1",
+        ]);
+      });
+      expect(host.expo.receiptRequests).toEqual([
+        {
+          url: "http://expo.test/getReceipts",
+          ids: [
+            "ticket-ExponentPushToken[old-install]",
+            "ticket-ExponentPushToken[phone]",
+          ],
+        },
+      ]);
+      expect(await reloaded.bb.storage.kv.list("expo-receipt:")).toEqual([]);
+      expect(
+        reloaded.harness.logEntries.some(
+          (entry) =>
+            entry.level === "warn" &&
+            entry.message ===
+              "Expo push receipt reported MessageRateExceeded for subscription row subscription-1",
+        ),
+      ).toBe(true);
+      expect(JSON.stringify(reloaded.harness.logEntries)).not.toContain(
+        "ExponentPushToken",
+      );
+      service.controller.abort();
+      await service.done;
+    } finally {
+      await reloaded?.harness.lifecycle.dispose();
+      await host.cleanup();
+    }
+  });
+
+  it("cancels a pending receipt request on reload without losing the ticket", async () => {
+    const expo = createFakeExpo();
+    let now = 1_000;
+    let pending: AbortSignal | undefined;
+    const host = await setup({
+      now: () => now,
+      fetch: async (url, init) => {
+        if (!url.endsWith("/getReceipts")) return expo.fetch(url, init);
+        pending = init.signal;
+        if (!pending) throw new Error("Missing schedule signal");
+        await new Promise<void>((resolve) =>
+          pending?.addEventListener("abort", () => resolve(), { once: true }),
+        );
+        throw new Error("aborted");
+      },
+    });
+    await host.addSubscription();
+    const thread = host.setThread({ status: "error" });
+    await host.harness.behavior.emitThreadEvent("thread.failed", {
+      thread,
+      error: "Provider failed",
+    });
+    await vi.waitFor(async () =>
+      expect(await host.bb.storage.kv.list("expo-receipt:")).toHaveLength(1),
+    );
+    now += EXPO_RECEIPT_DELAY_MS;
+    const check = host.harness.behavior.runSchedule("expo-receipts");
+    await vi.waitFor(() => expect(pending?.aborted).toBe(false));
+    const reloaded = await host.harness.lifecycle.reload(
+      createPushNotificationsPlugin({ fetch: expo.fetch, now: () => now }),
+    );
+    try {
+      expect(pending?.aborted).toBe(true);
+      await check;
+      expect(await reloaded.bb.storage.kv.list("expo-receipt:")).toHaveLength(
+        1,
+      );
+    } finally {
+      await reloaded.harness.lifecycle.dispose();
+    }
+  });
+
+  it("keeps tickets whose receipts are not ready and drops them after a day", async () => {
+    let now = 1_000;
+    const host = await setup({ now: () => now });
+    try {
+      await host.addSubscription();
+      host.expo.unavailableReceipts.add("ticket-ExponentPushToken[phone]");
+      const thread = host.setThread({ status: "error" });
+      await host.harness.behavior.emitThreadEvent("thread.failed", {
+        thread,
+        error: "Provider failed",
+      });
+      await vi.waitFor(async () => {
+        expect(await host.bb.storage.kv.list("expo-receipt:")).toHaveLength(1);
+      });
+
+      now += EXPO_RECEIPT_DELAY_MS;
+      await host.harness.behavior.runSchedule("expo-receipts");
+      expect(host.expo.receiptRequests).toHaveLength(1);
+      expect(await host.bb.storage.kv.list("expo-receipt:")).toHaveLength(1);
+
+      now += 24 * 60 * 60 * 1_000;
+      await host.harness.behavior.runSchedule("expo-receipts");
+      expect(host.expo.receiptRequests).toHaveLength(1);
+      expect(await host.bb.storage.kv.list("expo-receipt:")).toEqual([]);
     } finally {
       await host.cleanup();
     }
@@ -1047,6 +1152,179 @@ describe("push sender", () => {
       );
     } finally {
       await host.cleanup();
+    }
+  });
+
+  it("splits mixed-project batches on PUSH_TOO_MANY_EXPERIENCE_IDS and remembers project groups", async () => {
+    const host = await setup();
+    try {
+      await host.addSubscription("ExponentPushToken[stable-1]", "Stable 1");
+      await host.addSubscription("ExponentPushToken[stable-2]", "Stable 2");
+      await host.addSubscription("ExponentPushToken[nightly-1]", "Nightly 1");
+      host.expo.experienceIds.set("ExponentPushToken[stable-1]", "@bb/stable");
+      host.expo.experienceIds.set("ExponentPushToken[stable-2]", "@bb/stable");
+      host.expo.experienceIds.set(
+        "ExponentPushToken[nightly-1]",
+        "@bb/nightly",
+      );
+
+      const first = host.setThread({ id: "thread-mixed-1" });
+      await host.harness.behavior.emitThreadEvent("thread.idle", {
+        thread: first,
+        lastAssistantText: "Done",
+      });
+      await vi.waitFor(() => expect(host.expo.requests).toHaveLength(3));
+      expect(
+        host.expo.requests.map((batch) => batch.map((message) => message.to)),
+      ).toEqual([
+        [
+          "ExponentPushToken[stable-1]",
+          "ExponentPushToken[stable-2]",
+          "ExponentPushToken[nightly-1]",
+        ],
+        ["ExponentPushToken[stable-1]", "ExponentPushToken[stable-2]"],
+        ["ExponentPushToken[nightly-1]"],
+      ]);
+      await vi.waitFor(async () => {
+        const result = await host.harness.behavior.runCli(["status", "--json"]);
+        expect(JSON.parse(result.stdout).lastSendOutcome).toMatchObject({
+          status: "sent",
+          sentCount: 3,
+        });
+      });
+
+      const second = host.setThread({ id: "thread-mixed-2" });
+      await host.harness.behavior.emitThreadEvent("thread.idle", {
+        thread: second,
+        lastAssistantText: "Done again",
+      });
+      await vi.waitFor(() => expect(host.expo.requests).toHaveLength(5));
+      expect(
+        host.expo.requests
+          .slice(3)
+          .map((batch) => batch.map((message) => message.to)),
+      ).toEqual([
+        ["ExponentPushToken[stable-1]", "ExponentPushToken[stable-2]"],
+        ["ExponentPushToken[nightly-1]"],
+      ]);
+      expect(JSON.stringify(host.harness.logEntries)).not.toContain(
+        "ExponentPushToken",
+      );
+    } finally {
+      await host.cleanup();
+    }
+  });
+
+  it("falls back to single-token sends when PUSH_TOO_MANY_EXPERIENCE_IDS omits details", async () => {
+    const expo = createFakeExpo({ includeDetails: false });
+    const host = await setup({ expo });
+    try {
+      await host.addSubscription("ExponentPushToken[stable-1]", "Stable 1");
+      await host.addSubscription("ExponentPushToken[nightly-1]", "Nightly 1");
+      expo.experienceIds.set("ExponentPushToken[stable-1]", "@bb/stable");
+      expo.experienceIds.set("ExponentPushToken[nightly-1]", "@bb/nightly");
+
+      const thread = host.setThread({ id: "thread-no-details" });
+      await host.harness.behavior.emitThreadEvent("thread.idle", {
+        thread,
+        lastAssistantText: "Done",
+      });
+      await vi.waitFor(() => expect(expo.requests).toHaveLength(3));
+      expect(
+        expo.requests.map((batch) => batch.map((message) => message.to)),
+      ).toEqual([
+        ["ExponentPushToken[stable-1]", "ExponentPushToken[nightly-1]"],
+        ["ExponentPushToken[stable-1]"],
+        ["ExponentPushToken[nightly-1]"],
+      ]);
+      await vi.waitFor(async () => {
+        const result = await host.harness.behavior.runCli(["status", "--json"]);
+        expect(JSON.parse(result.stdout).lastSendOutcome).toMatchObject({
+          status: "sent",
+          sentCount: 2,
+        });
+      });
+    } finally {
+      await host.cleanup();
+    }
+  });
+
+  it("handles per-ticket errors after splitting mixed-project batches and stops on single-token rejection", async () => {
+    const host = await setup();
+    try {
+      await host.addSubscription("ExponentPushToken[stable-1]", "Stable 1");
+      await host.addSubscription("ExponentPushToken[nightly-gone]", "Gone");
+      await host.addSubscription("ExponentPushToken[nightly-ok]", "Nightly OK");
+      host.expo.experienceIds.set("ExponentPushToken[stable-1]", "@bb/stable");
+      host.expo.experienceIds.set(
+        "ExponentPushToken[nightly-gone]",
+        "@bb/nightly",
+      );
+      host.expo.experienceIds.set(
+        "ExponentPushToken[nightly-ok]",
+        "@bb/nightly",
+      );
+      host.expo.ticketErrors.set(
+        "ExponentPushToken[nightly-gone]",
+        "DeviceNotRegistered",
+      );
+
+      const thread = host.setThread({ id: "thread-split-ticket-errors" });
+      await host.harness.behavior.emitThreadEvent("thread.idle", {
+        thread,
+        lastAssistantText: "Done",
+      });
+      await vi.waitFor(() => expect(host.expo.requests).toHaveLength(3));
+      await vi.waitFor(async () => {
+        const listed = listPushSubscriptionsOutputSchema.parse(
+          await host.harness.behavior.callRpc("pushSubscriptions.list", {}),
+        );
+        expect(listed.subscriptions).toHaveLength(2);
+      });
+      await vi.waitFor(async () => {
+        const result = await host.harness.behavior.runCli(["status", "--json"]);
+        expect(JSON.parse(result.stdout).lastSendOutcome).toMatchObject({
+          status: "sent",
+          sentCount: 2,
+        });
+      });
+    } finally {
+      await host.cleanup();
+    }
+
+    const singleRejection = await setup({
+      fetch: async () => ({
+        ok: false,
+        status: 400,
+        text: async () =>
+          JSON.stringify({
+            errors: [{ code: "PUSH_TOO_MANY_EXPERIENCE_IDS" }],
+          }),
+      }),
+    });
+    try {
+      await singleRejection.addSubscription(
+        "ExponentPushToken[single]",
+        "Single",
+      );
+      const thread = singleRejection.setThread({ id: "thread-single-reject" });
+      await singleRejection.harness.behavior.emitThreadEvent("thread.idle", {
+        thread,
+        lastAssistantText: "Done",
+      });
+      await waitForCoalesce();
+      await vi.waitFor(async () => {
+        const result = await singleRejection.harness.behavior.runCli([
+          "status",
+          "--json",
+        ]);
+        expect(JSON.parse(result.stdout).lastSendOutcome).toMatchObject({
+          status: "failed",
+          reason: "relay rejected the request",
+        });
+      });
+    } finally {
+      await singleRejection.cleanup();
     }
   });
 });
@@ -1133,6 +1411,183 @@ describe("web and desktop delivery", () => {
   });
 });
 
+describe("active device first", () => {
+  type Host = Awaited<ReturnType<typeof setup>>;
+
+  async function setupActive(options: SetupOptions = {}) {
+    const host = await setup(options);
+    await host.harness.behavior.setSettings({ activeDeviceFirst: true });
+    await host.addSubscription();
+    return host;
+  }
+
+  async function touch(host: Host, channel: string) {
+    await host.harness.behavior.callRpc("presence.touch", { channel });
+  }
+
+  async function finishTurn(host: Host, thread: ThreadResponse, text: string) {
+    await host.harness.behavior.emitThreadEvent("thread.idle", {
+      thread,
+      lastAssistantText: text,
+    });
+    await waitForCoalesce();
+  }
+
+  async function confirmLatest(host: Host) {
+    const { id } = clientNotificationSchema.parse(
+      host.clientSignals().at(-1)?.payload,
+    );
+    await host.harness.behavior.callRpc("notifications.received", { id });
+  }
+
+  function phoneAlerts(host: Host) {
+    return host.expo.requests
+      .flat()
+      .filter((message) => "title" in message)
+      .map((message) => alertMessage(message).body);
+  }
+
+  function clientDeliveries(host: Host) {
+    return host.clientSignals().map((signal) => {
+      const { body, channels } = clientNotificationSchema.parse(signal.payload);
+      return [body, channels];
+    });
+  }
+
+  it("notifies the device in use now and the others later only while unread", async () => {
+    const host = await setupActive();
+    try {
+      const thread = host.setThread();
+      await touch(host, "desktop");
+      await finishTurn(host, thread, "Done");
+      await confirmLatest(host);
+      expect(clientDeliveries(host)).toEqual([["Done", ["desktop"]]]);
+      expect(phoneAlerts(host)).toEqual([]);
+      await waitForHandoff();
+      expect(clientDeliveries(host)).toEqual([
+        ["Done", ["desktop"]],
+        ["Done", ["web"]],
+      ]);
+      expect(phoneAlerts(host)).toEqual(["Done"]);
+
+      await finishTurn(host, thread, "Read on desktop");
+      await confirmLatest(host);
+      host.threads.set(thread.id, { ...thread, lastReadAt: Date.now() });
+      await waitForHandoff();
+      expect(clientDeliveries(host)).toHaveLength(3);
+      expect(phoneAlerts(host)).toEqual(["Done"]);
+    } finally {
+      await host.cleanup();
+    }
+  });
+
+  it("notifies the other devices at once when no open client confirms delivery", async () => {
+    const host = await setupActive();
+    try {
+      const thread = host.setThread();
+      await touch(host, "desktop");
+      await finishTurn(host, thread, "Window closed");
+      await new Promise((resolve) => setTimeout(resolve, RECEIPT_MS * 2));
+      expect(clientDeliveries(host)).toEqual([
+        ["Window closed", ["desktop"]],
+        ["Window closed", ["web"]],
+      ]);
+      expect(phoneAlerts(host)).toEqual(["Window closed"]);
+    } finally {
+      await host.cleanup();
+    }
+  });
+
+  it("skips the fallback for a thread read or muted while waiting for a receipt", async () => {
+    const host = await setupActive();
+    try {
+      const thread = host.setThread();
+      await touch(host, "desktop");
+      await finishTurn(host, thread, "Muted while waiting");
+      await host.setLevel(thread.id, "muted");
+      await new Promise((resolve) => setTimeout(resolve, RECEIPT_MS * 2));
+      await host.setLevel(thread.id, "inherit");
+      await finishTurn(host, thread, "Read while waiting");
+      await host.harness.behavior.emitThreadEvent("experimental_thread.read", {
+        thread,
+      });
+      await new Promise((resolve) => setTimeout(resolve, RECEIPT_MS * 2));
+      expect(clientDeliveries(host)).toEqual([
+        ["Muted while waiting", ["desktop"]],
+        ["Read while waiting", ["desktop"]],
+      ]);
+      expect(phoneAlerts(host)).toEqual([]);
+    } finally {
+      await host.cleanup();
+    }
+  });
+
+  it("sends a held notification only while it is current, unread, and allowed", async () => {
+    const host = await setupActive();
+    try {
+      const thread = host.setThread();
+      await touch(host, "web");
+      await finishTurn(host, thread, "First");
+      await confirmLatest(host);
+      await finishTurn(host, thread, "Second");
+      await confirmLatest(host);
+      await waitForHandoff();
+      expect(phoneAlerts(host)).toEqual(["Second"]);
+
+      await finishTurn(host, thread, "Read");
+      await confirmLatest(host);
+      await host.harness.behavior.emitThreadEvent("experimental_thread.read", {
+        thread,
+      });
+      await finishTurn(host, thread, "Muted");
+      await confirmLatest(host);
+      await host.setLevel(thread.id, "muted");
+      await waitForHandoff();
+      expect(phoneAlerts(host)).toEqual(["Second"]);
+      expect(clientDeliveries(host).map(([body]) => body)).toEqual([
+        "First",
+        "Second",
+        "Second",
+        "Read",
+        "Muted",
+      ]);
+    } finally {
+      await host.cleanup();
+    }
+  });
+
+  it("notifies everywhere at once when the device in use goes quiet, can't be reached, or the setting is off", async () => {
+    let clock = 1_000_000;
+    const host = await setup({ now: () => clock });
+    try {
+      await host.harness.behavior.setSettings({ activeDeviceFirst: true });
+      const thread = host.setThread();
+      await touch(host, "desktop");
+      clock += 121_000;
+      await expect(
+        host.harness.behavior.runCli(["status", "--json"]),
+      ).resolves.toMatchObject({
+        stdout: expect.stringContaining('"activeChannels":[]'),
+      });
+      await finishTurn(host, thread, "Stale presence");
+      await touch(host, "mobile");
+      await finishTurn(host, thread, "No phone registered");
+      await host.addSubscription();
+      await touch(host, "desktop");
+      await host.harness.behavior.setSettings({ activeDeviceFirst: false });
+      await finishTurn(host, thread, "Setting off");
+      expect(clientDeliveries(host)).toEqual([
+        ["Stale presence", ["web", "desktop"]],
+        ["No phone registered", ["web", "desktop"]],
+        ["Setting off", ["web", "desktop"]],
+      ]);
+      expect(phoneAlerts(host)).toEqual(["Setting off"]);
+    } finally {
+      await host.cleanup();
+    }
+  });
+});
+
 describe("sending notifications", () => {
   it("publishes only notifications.send for other plugins to discover", async () => {
     const host = await setup();
@@ -1178,7 +1633,6 @@ describe("sending notifications", () => {
       ]);
       expect(host.expo.requests).toHaveLength(1);
       const message = alertMessage(host.expo.requests[0]?.[0]);
-      expect(message).not.toHaveProperty("categoryId");
       expect(message.title).toHaveLength(80);
       expect(message).toMatchObject({
         to: "ExponentPushToken[phone]",
@@ -1347,6 +1801,33 @@ describe("sending notifications", () => {
 });
 
 describe("thread notification levels", () => {
+  it("answers keyed reads and tells every client which threads changed", async () => {
+    const host = await setup();
+    try {
+      const parent = host.setThread({ id: "parent" });
+      const child = host.setThread({
+        id: "child",
+        parentThreadId: parent.id,
+      });
+      await host.setLevel(parent.id, "muted");
+      await expect(
+        host.harness.behavior.callRpc("threadNotifications.keyed", {
+          keys: [child.id],
+        }),
+      ).resolves.toEqual({
+        child: {
+          own: "inherit",
+          ancestorCap: { level: "muted", threadId: "parent" },
+        },
+      });
+      expect(host.harness.experimental_rpcInvalidations.flat()).toEqual(
+        expect.arrayContaining(["thread:parent", "thread:child"]),
+      );
+    } finally {
+      await host.cleanup();
+    }
+  });
+
   it.each([
     {
       name: "unset worker under an unset parent gets the child default",

@@ -1,21 +1,21 @@
 # Connect
 
 bb account owns this server's getbb.app credential. Every hosted request goes
-through the bb account plugin's `bb-account.v1.fetch` RPC, which serves
+through `fetch` of the bb account plugin's `Account` service, which serves
 `/api/connect/` paths only to the connect plugin, and connect follows sign-in
-changes with `bb-account.v1.waitForStatusChange`. While bb account reports any state other
+changes with `waitForStatusChange`. While bb account reports any state other
 than `signed-in`, or is stopped or held, connect treats this bb as signed out.
 
 ## Tunnel
 
 Before each dial, connect reads the server credential from bb account's
-connect-only `bb-account.v1.connectCredential` RPC and dials
+connect-only `AccountSetup.connectCredential` and dials
 `wss://<handle>.getbb.app/__tunnel` with `authorization: Bearer <credential>`,
 as bb builds from before bb account do.
 
 When the gate refuses the credential (401 or 403), connect retries with
 backoff and passes the credential to bb account's connect-only
-`bb-account.v1.confirmRefusedCredential`. bb account checks it with
+`AccountSetup.confirmRefusedCredential`. bb account checks it with
 `GET /api/account/me` and signs out if getbb.app no longer accepts it, which
 tears the tunnel down. bb account being briefly unavailable also retries with
 backoff.
@@ -34,7 +34,7 @@ with bb account. On every bb account change connect reconciles the two:
 - bb account signed in: connect writes its credential to `credential`. If the
   stored record isn't the one connect last shared (an older build re-paired
   after a downgrade), connect first offers it to
-  `bb-account.v1.adoptConnectCredential` with `replaces` set to bb account's
+  `AccountSetup.adoptConnectCredential` with `replaces` set to bb account's
   current credential.
 - bb account signed out: a record connect shared is removed, so older builds
   see the sign-out too. A record connect never shared (the upgrade from an
@@ -77,27 +77,3 @@ fail locally. A successful response clears the cooldown. Shares remain exposed
 so restarted servers recover automatically. The cache holds at most 1,024 origins
 and resets when the tunnel closes. The primary bb origin and other errors retain
 their existing behavior.
-
-## Shares on the next address
-
-The shares registry (`src/shares.ts`, KV key `shares`) is also served to
-`bb--connect-next` through `src/server-shares.ts`, a contract registered next
-to the client RPCs and answered only when the caller is that plugin:
-
-- `connect.internal_DO_NOT_USE.serverShares` (`null` input) answers `{ revision, ports }`: the
-  sorted ports shared from the server machine (the configured primary host,
-  plus legacy entries without a host id).
-- `connect.internal_DO_NOT_USE.waitForServerSharesChange({ afterRevision })` long-polls: it
-  answers once `revision` passes `afterRevision`, or after 25 s with the
-  current value. `revision` increases on every expose, unexpose and prune.
-
-Connect asks `bb--connect-next`'s `status` RPC (2 s timeout; a disabled
-plugin counts as off) whenever it builds a share listing. While that status is
-`enabled` with a `url`, server-machine listings carry
-`nextUrl = <scheme>://<label>--<port>.<next domain>` and other machines'
-listings `nextUrl = <scheme>://<machine-label>--<port>.<next domain>` (the
-machine label from `bb.hosts.ensureSharedPortTunnel`); `bb connect expose`
-prints it on a second line, `bb connect shares` and `bb connect status` after
-the first URL, and the remote-access agent instructions mention it. A machine
-enrolled through the next address already has `url` on the next domain, so its
-listing has no `nextUrl` and the address is printed once.

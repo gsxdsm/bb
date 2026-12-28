@@ -9,6 +9,7 @@ import {
   type GitSourceInspection,
 } from "@bb/domain";
 import { createEnvironment } from "@bb/db";
+import { createGitCheckoutInspector } from "../../src/services/environments/provider-availability.js";
 import { describe, expect, it } from "vitest";
 import {
   resolveCreateThreadEnvironment,
@@ -68,27 +69,6 @@ function makeParentThread(
 }
 
 describe("resolveCreateThreadExecutionDefaults", () => {
-  it("uses the picker's first provider without pinning a model", () => {
-    expect(registry.list()[0]?.info.id).toBe("codex");
-
-    expect(
-      resolveCreateThreadExecutionDefaults(registry, {
-        storedDefaults: null,
-      }),
-    ).toEqual({
-      providerId: "codex",
-      providerFallbackCandidates: [
-        "claude-code",
-        "pi",
-        "acp-cursor",
-        "acp-opencode",
-        "acp-omp",
-        "acp-grok",
-        "acp-hermes-agent",
-      ],
-    });
-  });
-
   it("honors the user's default provider and picker order", async () => {
     const preferences = {
       providerOrder: ["pi", "claude-code"],
@@ -103,11 +83,12 @@ describe("resolveCreateThreadExecutionDefaults", () => {
       "pi",
       "claude-code",
       "codex",
-      "acp-cursor",
       "acp-opencode",
       "acp-omp",
       "acp-grok",
       "acp-hermes-agent",
+      "acp-antigravity",
+      "acp-fx",
     ]);
     expect(
       resolveCreateThreadExecutionDefaults(userRegistry, {
@@ -146,11 +127,12 @@ describe("resolveCreateThreadExecutionDefaults", () => {
     ).toEqual([
       "pi",
       "claude-code",
-      "acp-cursor",
       "acp-opencode",
       "acp-omp",
       "acp-grok",
       "acp-hermes-agent",
+      "acp-antigravity",
+      "acp-fx",
     ]);
   });
 
@@ -174,22 +156,6 @@ describe("resolveCreateThreadExecutionDefaults", () => {
       }),
     ).toEqual({
       providerId: "pi",
-      providerFallbackCandidates: [],
-    });
-  });
-
-  it("reuses matching stored defaults", () => {
-    const storedDefaults = makeDefaults({
-      model: "gpt-5.1",
-      permissionMode: "accept-edits",
-    });
-
-    expect(
-      resolveCreateThreadExecutionDefaults(registry, {
-        storedDefaults,
-      }),
-    ).toEqual({
-      providerId: "codex",
       providerFallbackCandidates: [],
     });
   });
@@ -218,11 +184,12 @@ describe("resolveCreateThreadExecutionDefaults", () => {
       providerId: "claude-code",
       providerFallbackCandidates: [
         "pi",
-        "acp-cursor",
         "acp-opencode",
         "acp-omp",
         "acp-grok",
         "acp-hermes-agent",
+        "acp-antigravity",
+        "acp-fx",
       ],
     });
   });
@@ -244,11 +211,17 @@ describe("resolveCreateThreadExecutionDefaults", () => {
 
 describe("resolveCreateThreadEnvironment", () => {
   async function resolveEnvironment(
-    args: Parameters<typeof resolveCreateThreadEnvironment>[1],
+    args: Omit<
+      Parameters<typeof resolveCreateThreadEnvironment>[1],
+      "inspectGitCheckout"
+    >,
   ) {
     return withTestHarness((harness) => {
       installFakeGitWorktreeProvider();
-      return resolveCreateThreadEnvironment(harness.deps, args);
+      return resolveCreateThreadEnvironment(harness.deps, {
+        ...args,
+        inspectGitCheckout: createGitCheckoutInspector(harness.deps),
+      });
     });
   }
 
@@ -328,6 +301,7 @@ describe("resolveCreateThreadEnvironment", () => {
         });
         await expect(
           resolveCreateThreadEnvironment(harness.deps, {
+            inspectGitCheckout: createGitCheckoutInspector(harness.deps),
             parentThread: makeParentThread({
               projectId: project.id,
               environmentId: environment.id,
@@ -367,6 +341,7 @@ describe("resolveCreateThreadEnvironment", () => {
       });
       await expect(
         resolveCreateThreadEnvironment(harness.deps, {
+          inspectGitCheckout: createGitCheckoutInspector(harness.deps),
           parentThread: makeParentThread({
             projectId: project.id,
             environmentId: parentEnvironment.id,
@@ -382,6 +357,95 @@ describe("resolveCreateThreadEnvironment", () => {
       });
     });
   });
+
+  it("gives a project child of a scheduled parent the project's default environment", async () => {
+    await withTestHarness(async (harness) => {
+      installFakeGitWorktreeProvider();
+      const { host, session } = seedHostSession(harness.deps, {
+        id: "host-scheduled-parent",
+      });
+      seedPrimaryHost(harness.deps, host.id);
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+        path: "/tmp/scheduled-parent-source",
+      });
+      registerHostRpcResponder(harness, {
+        hostId: host.id,
+        sessionId: session.id,
+        handle: () => ({
+          ok: true,
+          result: {
+            checkout: {
+              kind: "branch" as const,
+              branchName: "main",
+              headSha: "abc123",
+            },
+          },
+        }),
+      });
+
+      await expect(
+        resolveCreateThreadEnvironment(harness.deps, {
+          inspectGitCheckout: createGitCheckoutInspector(harness.deps),
+          parentThread: makeParentThread({
+            projectId: project.id,
+            environmentId: null,
+          }),
+          projectId: project.id,
+          requestedEnvironment: { type: "project-default" },
+        }),
+      ).resolves.toEqual({
+        type: "provider",
+        environmentProviderId: "git-worktree",
+        machine: { type: "existing", hostId: host.id },
+        inputs: { branch: { kind: "default" } },
+      });
+    });
+  });
+
+  it.each([
+    {
+      name: "no environment at all",
+      requestedEnvironment: { type: "project-default" as const },
+      expected: {
+        type: "provider",
+        environmentProviderId: "personal-workspace",
+        machine: { type: "existing", hostId: "host-scheduled-personal" },
+        inputs: null,
+      },
+    },
+    {
+      name: "the personal workspace sugar",
+      requestedEnvironment: {
+        type: "host" as const,
+        workspace: { type: "personal" as const },
+      },
+      expected: { type: "host", workspace: { type: "personal" } },
+    },
+  ])(
+    "gives a personal child of a scheduled parent a fresh workspace from $name",
+    async ({ requestedEnvironment, expected }) => {
+      await withTestHarness(async (harness) => {
+        installFakePersonalWorkspaceProvider();
+        const { host } = seedHostSession(harness.deps, {
+          id: "host-scheduled-personal",
+        });
+        seedPrimaryHost(harness.deps, host.id);
+
+        await expect(
+          resolveCreateThreadEnvironment(harness.deps, {
+            inspectGitCheckout: createGitCheckoutInspector(harness.deps),
+            parentThread: makeParentThread({
+              environmentId: null,
+              projectId: PERSONAL_PROJECT_ID,
+            }),
+            projectId: PERSONAL_PROJECT_ID,
+            requestedEnvironment,
+          }),
+        ).resolves.toEqual(expected);
+      });
+    },
+  );
 
   it("does not reuse a personal parent environment from another project", async () => {
     const requestedEnvironment = {
@@ -491,6 +555,7 @@ describe("resolveCreateThreadEnvironment", () => {
         });
         await expect(
           resolveCreateThreadEnvironment(harness.deps, {
+            inspectGitCheckout: createGitCheckoutInspector(harness.deps),
             parentThread: makeParentThread({
               environmentId: parentEnvironment.id,
               projectId: PERSONAL_PROJECT_ID,
@@ -584,12 +649,14 @@ describe("resolveCreateThreadEnvironment", () => {
             hasUncommittedChanges: false,
             operation: { kind: "none" as const },
             originDefaultBranch: null,
+            defaultWorktreeBaseBranch: null,
           } satisfies GitSourceInspection,
         }),
       });
 
       await expect(
         resolveCreateThreadEnvironment(harness.deps, {
+          inspectGitCheckout: createGitCheckoutInspector(harness.deps),
           parentThread: makeParentThread({
             projectId: project.id,
             environmentId: parentEnvironment.id,
@@ -639,6 +706,7 @@ describe("resolveProjectDefaultThreadEnvironment", () => {
 
       await expect(
         resolveProjectDefaultThreadEnvironment(harness.deps, {
+          inspectGitCheckout: createGitCheckoutInspector(harness.deps),
           projectId: project.id,
         }),
       ).resolves.toEqual({
@@ -661,6 +729,7 @@ describe("resolveProjectDefaultThreadEnvironment", () => {
 
       await expect(
         resolveProjectDefaultThreadEnvironment(harness.deps, {
+          inspectGitCheckout: createGitCheckoutInspector(harness.deps),
           projectId: PERSONAL_PROJECT_ID,
         }),
       ).resolves.toEqual({

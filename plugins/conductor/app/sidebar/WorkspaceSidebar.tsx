@@ -1,18 +1,24 @@
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
-  experimental_resolveThreadStatus as resolveThreadStatus,
-  experimental_ThreadActionsContextMenu as ThreadActionsContextMenu,
-  experimental_ThreadStatusGlyph as ThreadStatusGlyph,
-  experimental_useArchiveEnvironmentThreads as useArchiveEnvironmentThreads,
-  experimental_useSidebarThreads as useSidebarThreads,
+  resolveThreadStatus,
+  ThreadActionsContextMenu,
+  ThreadStatusGlyph,
+  useArchiveEnvironmentThreads,
+  usePluginId,
+  useSidebarThreads,
+} from "@get-bb/plugin/experimental-ui";
+import {
   ThreadTitle,
-  useBbNavigate,
+  useBbContext,
   useSidebarThreadDraftIds,
   useSidebarThreadRowStatuses,
-  type PluginSidebarProject,
-  type PluginSidebarThread,
-  type PluginThreadListProps,
-} from "@get-bb/plugin-sdk/app";
+  type SidebarProject,
+  type SidebarThread,
+  type ThreadListProps,
+} from "@get-bb/plugin/ui";
+import { Composer } from "@get-bb/plugin";
+import { useService } from "@get-bb/plugin/app";
+import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Icon } from "@/components/ui/icon";
 import {
   Tooltip,
@@ -32,9 +38,8 @@ import {
   SIDEBAR_ROW_SELECTED_STATE_CLASS,
 } from "@/components/ui/sidebar-row-classes";
 import { cn } from "@/lib/utils";
-import { useNewChatEnvironment } from "../new-chat/active.js";
+import { openNewChatEnvironmentId } from "../new-chat/route.js";
 import { ProjectAvatar } from "../project-avatar.js";
-import { toActionTarget } from "../thread-target.js";
 import {
   buildWorkspaceSidebarModel,
   findWorkspaceKeyForThread,
@@ -242,7 +247,7 @@ function WorkspaceRow({
   const target = resolveOpenThread(workspace, lastActiveThreadId);
   const chatCount = workspace.chats.length;
   return (
-    <ThreadActionsContextMenu thread={toActionTarget(workspace.primary)}>
+    <ThreadActionsContextMenu thread={workspace.primary}>
       <div
         data-conductor-workspace={workspace.key}
         data-active={isActive ? "true" : undefined}
@@ -325,7 +330,7 @@ function ProjectBlock({
   pullRequests,
   onNavigate,
 }: {
-  project: PluginSidebarProject;
+  project: SidebarProject;
   workspaces: readonly Workspace[];
   expanded: boolean;
   activeWorkspaceKey: string | null;
@@ -334,7 +339,7 @@ function ProjectBlock({
   pullRequests: ReadonlyMap<string, WorkspacePullRequest>;
   onNavigate(): void;
 }) {
-  const navigate = useBbNavigate();
+  const composer = useService(Composer);
   const name = project.isPersonal ? "Personal" : project.name;
   return (
     <div data-conductor-project={project.id} className="flex flex-col gap-px">
@@ -372,7 +377,7 @@ function ProjectBlock({
             icon="Plus"
             onClick={() => {
               setProjectExpanded(project.id, true);
-              navigate.toCompose({ projectId: project.id, focusPrompt: true });
+              composer.open({ projectId: project.id, focusPrompt: true });
               onNavigate();
             }}
           />
@@ -408,13 +413,16 @@ export function WorkspaceSidebar({
   activeThreadId,
   activeProjectId,
   onNavigate,
-}: PluginThreadListProps) {
+}: ThreadListProps) {
   const state = useSidebarThreads();
   const model = useMemo(
     () => buildWorkspaceSidebarModel(state.threads, state.projects),
     [state.threads, state.projects],
   );
-  const newChatEnvironmentId = useNewChatEnvironment();
+  const newChatEnvironmentId = openNewChatEnvironmentId(
+    useBbContext().experimental_pluginPanel,
+    usePluginId(),
+  );
   const activeWorkspaceKey =
     activeThreadId === null && newChatEnvironmentId !== null
       ? `env:${newChatEnvironmentId}`
@@ -454,9 +462,11 @@ export function WorkspaceSidebar({
     return (
       <div className="flex flex-col gap-1 px-2 py-2" aria-busy="true">
         {[0, 1, 2, 3].map((index) => (
-          <div
+          <ActivityMotion
             key={index}
-            className="h-7 animate-pulse rounded-md bg-foreground/5"
+            motion="pulse"
+            as="div"
+            className="block h-7 rounded-md bg-foreground/5"
           />
         ))}
       </div>

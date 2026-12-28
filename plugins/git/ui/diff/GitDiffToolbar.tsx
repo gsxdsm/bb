@@ -3,9 +3,9 @@ import {
   hasDiffFileFilters,
   type DiffFileFilters,
 } from "./diff-file-filters.js";
-import { useEffect, useRef } from "react";
-import { useResizeObserver } from "usehooks-ts";
+import { useEffect, useRef, type ReactNode } from "react";
 import { Button } from "@bb/shared-ui/button";
+import { useMeasuredValue } from "@bb/shared-ui/hooks/use-measured-value";
 import {
   COARSE_POINTER_COMPACT_ICON_BUTTON_CLASS,
   COARSE_POINTER_COMPACT_ICON_SIZE_CLASS,
@@ -36,7 +36,7 @@ import {
   formatChangeSummary,
   renderChangeSummary,
 } from "../workspace-change-summary.js";
-import type { CodeOverflowMode } from "@get-bb/plugin-sdk";
+import type { CodeOverflowMode } from "@get-bb/plugin/ui";
 import type {
   CodeOverflowModeChangeHandler,
   GitDiffDisplayMode,
@@ -44,6 +44,8 @@ import type {
 } from "./git-diff-view-preferences.js";
 import { cn } from "@bb/shared-ui/lib/utils";
 import type { GitDiffStats } from "@bb/shared-ui/git-diff/parsing";
+import { isNonImeKey } from "@/lib/ime-keyboard";
+import { useDiffToolbarLeading } from "./WorktreeSelector.js";
 
 const GIT_DIFF_SELECTOR_MENU_MIN_WIDTH = "20rem";
 
@@ -175,13 +177,13 @@ function GitDiffFileFilterInput({
         autoCorrect="off"
         spellCheck={false}
         className={cn(
-          "h-8 rounded-lg border-border pl-12 pr-8 text-xs focus-visible:ring-0 max-md:pointer-coarse:h-10 max-md:pointer-coarse:text-base",
+          "h-8 rounded-lg border-border pl-12 pr-8 text-xs focus-visible:border-border focus-visible:ring-0 max-md:pointer-coarse:h-10 max-md:pointer-coarse:text-base",
         )}
         placeholder="Filter files, e.g. *.md, docs/**, !*.test.ts"
         value={value}
         onChange={(event) => onChange(event.target.value)}
         onKeyDown={(event) => {
-          if (event.key === "Escape") {
+          if (isNonImeKey(event, "Escape")) {
             event.preventDefault();
             onChange(null);
           }
@@ -205,6 +207,7 @@ function GitDiffFileFilterInput({
 }
 
 interface GitDiffToolbarProps {
+  actions?: ReactNode;
   selectionValue: string;
   selectionOptions: readonly GitDiffSelectionOption[];
   onSelectionChange: (value: string) => void;
@@ -217,7 +220,9 @@ interface GitDiffToolbarProps {
 
   fileFilter: string | null;
   filters: DiffFileFilters;
-  onFiltersChange: (filters: DiffFileFilters) => void;
+  onFiltersChange: (
+    update: (current: DiffFileFilters) => DiffFileFilters,
+  ) => void;
   extensionCounts: readonly (readonly [string, number])[];
   onFileFilterChange: (value: string | null) => void;
 
@@ -236,7 +241,18 @@ interface GitDiffToolbarProps {
   onIgnoreWhitespaceChange: (ignoreWhitespace: boolean) => void;
 }
 
+function readContentBoxWidth(element: HTMLElement): number {
+  const style = getComputedStyle(element);
+  return Math.max(
+    0,
+    element.clientWidth -
+      (Number.parseFloat(style.paddingLeft) || 0) -
+      (Number.parseFloat(style.paddingRight) || 0),
+  );
+}
+
 export function GitDiffToolbar({
+  actions,
   selectionValue,
   selectionOptions,
   onSelectionChange,
@@ -265,10 +281,8 @@ export function GitDiffToolbar({
     ? "Expand all files"
     : "Collapse all files";
   const rootRef = useRef<HTMLDivElement>(null!);
-  const { width: rootWidth = 0 } = useResizeObserver({
-    ref: rootRef,
-    box: "content-box",
-  });
+  const rootWidth = useMeasuredValue(rootRef, readContentBoxWidth, 0);
+  const leading = useDiffToolbarLeading();
   const changeTally = { ...stats, lineStatsComplete: true };
   const completeSummary = formatChangeSummary(changeTally);
   const truncatedFilesLabel = `${stats.filesCount}+ file${stats.filesCount === 1 ? "" : "s"}`;
@@ -283,6 +297,14 @@ export function GitDiffToolbar({
         className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-2"
         data-testid="git-diff-toolbar-layout"
       >
+        {leading === null ? null : (
+          <div
+            className="min-w-0 basis-48 grow-[999]"
+            data-testid="git-diff-toolbar-worktree-slot"
+          >
+            {leading}
+          </div>
+        )}
         <div
           className="min-w-0 basis-48 grow-[999]"
           data-testid="git-diff-toolbar-selector-slot"
@@ -349,6 +371,7 @@ export function GitDiffToolbar({
               renderChangeSummary(changeTally)
             )}
           </span>
+          {actions}
           <div
             className="ml-auto flex min-w-0 shrink-0 items-center justify-end gap-1"
             data-testid="git-diff-toolbar-actions"
@@ -401,7 +424,10 @@ export function GitDiffToolbar({
                   checked={filters.selectedExtensions.length === 0}
                   onSelect={(event) => event.preventDefault()}
                   onCheckedChange={() =>
-                    onFiltersChange({ ...filters, selectedExtensions: [] })
+                    onFiltersChange((current) => ({
+                      ...current,
+                      selectedExtensions: [],
+                    }))
                   }
                 >
                   All types
@@ -412,14 +438,14 @@ export function GitDiffToolbar({
                     checked={filters.selectedExtensions.includes(extension)}
                     onSelect={(event) => event.preventDefault()}
                     onCheckedChange={(checked) =>
-                      onFiltersChange({
-                        ...filters,
+                      onFiltersChange((current) => ({
+                        ...current,
                         selectedExtensions: checked
-                          ? [...filters.selectedExtensions, extension]
-                          : filters.selectedExtensions.filter(
+                          ? [...current.selectedExtensions, extension]
+                          : current.selectedExtensions.filter(
                               (value) => value !== extension,
                             ),
-                      })
+                      }))
                     }
                   >
                     <span className="flex w-full items-center justify-between gap-6">
@@ -435,7 +461,7 @@ export function GitDiffToolbar({
                   checked={filters.showDeleted}
                   onSelect={(event) => event.preventDefault()}
                   onCheckedChange={(showDeleted) =>
-                    onFiltersChange({ ...filters, showDeleted })
+                    onFiltersChange((current) => ({ ...current, showDeleted }))
                   }
                 >
                   Deleted files
@@ -444,7 +470,7 @@ export function GitDiffToolbar({
                   checked={filters.showViewed}
                   onSelect={(event) => event.preventDefault()}
                   onCheckedChange={(showViewed) =>
-                    onFiltersChange({ ...filters, showViewed })
+                    onFiltersChange((current) => ({ ...current, showViewed }))
                   }
                 >
                   Viewed files
@@ -453,7 +479,7 @@ export function GitDiffToolbar({
                 <DropdownMenuItem
                   disabled={!isFiltering}
                   onSelect={() => {
-                    onFiltersChange(DEFAULT_DIFF_FILE_FILTERS);
+                    onFiltersChange(() => DEFAULT_DIFF_FILE_FILTERS);
                     onFileFilterChange(fileFilter === null ? null : "");
                   }}
                 >

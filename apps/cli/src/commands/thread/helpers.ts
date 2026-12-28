@@ -11,11 +11,10 @@ import {
   threadParentNotificationsSchema,
   type ThreadParentNotifications,
 } from "@bb/domain";
-import {
-  DEFAULT_THREAD_WAIT_POLL_INTERVAL_MS,
-  DEFAULT_THREAD_WAIT_TIMEOUT_MS,
-} from "@bb/sdk";
+import { DEFAULT_THREAD_WAIT_TIMEOUT_MS } from "@bb/sdk";
 import type { BbSdk } from "@bb/sdk/node";
+import type { Command } from "commander";
+import { collectOption } from "../helpers.js";
 import { parseDurationMs } from "../../duration.js";
 
 export const THREAD_WAIT_EXIT_CODE_TIMEOUT = 2;
@@ -41,25 +40,23 @@ export function parseParentNotifications(
     : threadParentNotificationsSchema.parse(value);
 }
 
-export function buildPromptInputs(args: {
-  message: string;
-  files?: readonly string[];
-  images?: readonly string[];
-  plan?: boolean;
-}): PromptInput[] {
-  return [
-    args.plan
-      ? createBuiltinPlanCommandTextInput(args.message)
-      : { type: "text", text: args.message, mentions: [] },
-    ...(args.files ?? []).map((path): PromptInput => ({
-      type: "localFile",
-      path,
-    })),
-    ...(args.images ?? []).map((path): PromptInput => ({
-      type: "localImage",
-      path,
-    })),
-  ];
+export interface PromptAttachmentOptions {
+  file: string[];
+  image: string[];
+}
+
+export function addPromptAttachmentOptions(command: Command): Command {
+  const help =
+    "Upload an absolute path or file: URL from this CLI machine or pass an uploaded attachment path (repeatable)";
+  return command
+    .option("--file <path>", help, collectOption, [])
+    .option("--image <path>", help, collectOption, []);
+}
+
+export function promptTextInput(message: string, plan?: boolean): PromptInput {
+  return plan
+    ? createBuiltinPlanCommandTextInput(message)
+    : { type: "text", text: message, mentions: [] };
 }
 
 function resolveClientAttachmentPath(pathOrToken: string): string | null {
@@ -111,21 +108,37 @@ async function clientAttachmentMimeType(
     : (inferPngMimeType(bytes) ?? "application/octet-stream");
 }
 
-export async function uploadClientAttachmentInputs(args: {
-  input: PromptInput[];
-  resolveProjectId: () => Promise<string>;
+export async function preparePromptInputs(args: {
   sdk: BbSdk;
+  target: { projectId: string } | { threadId: string };
+  message: string | undefined;
+  attachments: PromptAttachmentOptions;
+  plan?: boolean;
 }): Promise<PromptInput[]> {
-  const clientPaths = args.input.map((item) =>
+  const input: PromptInput[] = [];
+  if (args.message !== undefined) {
+    input.push(promptTextInput(args.message, args.plan));
+  }
+  for (const path of args.attachments.file) {
+    input.push({ type: "localFile", path });
+  }
+  for (const path of args.attachments.image) {
+    input.push({ type: "localImage", path });
+  }
+  const clientPaths = input.map((item) =>
     item.type === "localImage" || item.type === "localFile"
       ? resolveClientAttachmentPath(item.path)
       : null,
   );
   if (clientPaths.every((path) => path === null)) {
-    return args.input;
+    return input;
   }
 
-  const projectId = await args.resolveProjectId();
+  const projectId =
+    "projectId" in args.target
+      ? args.target.projectId
+      : (await args.sdk.threads.get({ threadId: args.target.threadId }))
+          .projectId;
   const uploadedPathByClientPath = new Map<string, Promise<string>>();
   const upload = (clientPath: string): Promise<string> => {
     const existing = uploadedPathByClientPath.get(clientPath);
@@ -146,7 +159,7 @@ export async function uploadClientAttachmentInputs(args: {
   };
 
   return Promise.all(
-    args.input.map(async (item, index) => {
+    input.map(async (item, index) => {
       const clientPath = clientPaths[index];
       return (item.type === "localImage" || item.type === "localFile") &&
         clientPath
@@ -162,18 +175,6 @@ export function parseThreadWaitTimeoutMs(value: string | undefined): number {
     allowZero: true,
     defaultUnit: "s",
     label: "--timeout",
-    value,
-  });
-}
-
-export function parseThreadWaitPollIntervalMs(
-  value: string | undefined,
-): number {
-  if (value === undefined) return DEFAULT_THREAD_WAIT_POLL_INTERVAL_MS;
-  return parseDurationMs({
-    allowZero: false,
-    defaultUnit: "ms",
-    label: "--poll-interval",
     value,
   });
 }

@@ -1,22 +1,45 @@
 import { toast } from "sonner";
-import type { PluginMessageActionContext } from "@get-bb/plugin-sdk/app";
-import { getAppBridge } from "./bridge.js";
+import type { Environments, Navigate, Threads } from "@get-bb/plugin";
+import type { AppContext } from "@get-bb/plugin/app";
+import {
+  useProviders,
+  useThread,
+  type MessageActionDataInput,
+  type MessageActionItemInput,
+} from "@get-bb/plugin/experimental-ui";
 
 const WORKTREE_PROVIDER_ID = "git-worktree";
 
+export function useForkable({ threadId }: MessageActionDataInput): boolean {
+  const { thread } = useThread(threadId);
+  const { providers } = useProviders();
+  return (
+    thread !== null &&
+    thread.environmentId !== null &&
+    thread.archivedAt === null &&
+    providers.some(
+      (provider) =>
+        provider.id === thread.providerId && provider.capabilities.supportsFork,
+    )
+  );
+}
+
 export async function forkToNewWorkspace(
-  context: Pick<PluginMessageActionContext, "threadId" | "message">,
+  context: Pick<MessageActionItemInput<unknown>, "message"> &
+    Pick<
+      AppContext<
+        readonly [typeof Environments, typeof Navigate, typeof Threads]
+      >,
+      "environments" | "navigate" | "threads"
+    >,
 ): Promise<void> {
-  const { sdk, navigate } = getAppBridge();
-  const source = await sdk.threads.get({ threadId: context.threadId });
+  const { environments, navigate, threads } = context;
+  const source = await threads.get(context.message.threadId);
   const environmentId = source.environmentId;
   const environment =
-    environmentId === null
-      ? null
-      : await sdk.environments.get({ environmentId });
+    environmentId === null ? null : await environments.get(environmentId);
   try {
-    const fork = await sdk.threads.fork({
-      sourceThreadId: source.id,
+    const fork = await threads.fork(source.id, {
       sourceSeqEnd: context.message.sourceSeqEnd,
       ...(source.title === null ? {} : { title: source.title }),
       environment: {
@@ -27,7 +50,7 @@ export async function forkToNewWorkspace(
           : {
               machine: { type: "existing", hostId: environment.hostId },
             }),
-        inputs: null,
+        inputs: {},
       },
     });
     navigate.toThread(fork.id);

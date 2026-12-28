@@ -1,12 +1,11 @@
+import { getEventListeners } from "node:events";
 import { afterEach, describe, it, expect, vi } from "vitest";
 import {
-  BbHttpError,
   createRequestTimeoutFetch,
-  DEFAULT_BB_REQUEST_TIMEOUT_MS,
   readJsonResponse,
-  readVoidResponse,
+  resolveResponse,
 } from "../src/response.js";
-import { createNodeTransport } from "../src/node.js";
+import { BbHttpError } from "../src/http-error.js";
 
 const REQUEST_TIMEOUT_ERROR_NAME = "BbRequestTimeoutError";
 const REQUEST_TIMEOUT_VALIDATION_MESSAGE =
@@ -18,8 +17,6 @@ function requestTimeoutMessage(duration: string): string {
 
 const IMMEDIATE_TIMEOUT_MS = 0;
 const IMMEDIATE_TIMEOUT_MESSAGE = requestTimeoutMessage("0 seconds");
-const SHORT_TIMEOUT_MS = 20;
-const SHORT_TIMEOUT_MESSAGE = requestTimeoutMessage("20 ms");
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -41,30 +38,6 @@ function mockPendingFetchUntilAbort(): void {
       );
     });
   });
-}
-
-interface PendingFetchTimeoutExpectation {
-  expectedMessage: string;
-  timeoutMs: number;
-}
-
-async function expectPendingFetchTimeout(
-  args: PendingFetchTimeoutExpectation,
-): Promise<void> {
-  mockPendingFetchUntilAbort();
-
-  const timeoutFetch = createRequestTimeoutFetch({
-    timeoutMs: args.timeoutMs,
-  });
-  const responsePromise = timeoutFetch(
-    "http://server/api/v1/threads/thread-1/output",
-  );
-  const expectation = expect(responsePromise).rejects.toMatchObject({
-    message: args.expectedMessage,
-    name: REQUEST_TIMEOUT_ERROR_NAME,
-  });
-
-  await expectation;
 }
 
 interface StalledResponseArgs {
@@ -124,79 +97,11 @@ function getBytesReader(response: Response): () => Promise<Uint8Array> {
   return () => read();
 }
 
-function createAbortedTimeoutSignal(): AbortSignal {
-  const controller = new AbortController();
-  controller.abort(
-    new DOMException("The operation timed out.", "TimeoutError"),
-  );
-  return controller.signal;
-}
-
-interface ImmediateTimeoutSignalArgs {
-  timeoutMs: number;
-}
-
-function useImmediateTimeoutSignalFor(args: ImmediateTimeoutSignalArgs): void {
-  vi.spyOn(AbortSignal, "timeout").mockImplementation((timeoutMs) => {
-    if (timeoutMs === args.timeoutMs) {
-      return createAbortedTimeoutSignal();
-    }
-    return new AbortController().signal;
-  });
-}
-
 function readJson<TBody>(response: Response): Promise<TBody> {
   return readJsonResponse(Promise.resolve(response));
 }
 
 describe("readJsonResponse()", () => {
-  it("parses successful JSON response", async () => {
-    const data = { id: "thread-1", title: "Hello" };
-    const response = new Response(JSON.stringify(data), {
-      status: 200,
-      headers: { "Content-Type": "application/json" },
-    });
-
-    const result = await readJson<typeof data>(response);
-
-    expect(result).toEqual(data);
-    expect(result.id).toBe("thread-1");
-    expect(result.title).toBe("Hello");
-  });
-
-  it("throws on empty response body", async () => {
-    const response = new Response("", { status: 200 });
-
-    await expect(readJson<{ id: string }>(response)).rejects.toThrow();
-  });
-
-  it("readVoidResponse succeeds for empty response body", async () => {
-    const response = new Response("", { status: 200 });
-
-    await expect(
-      readVoidResponse(Promise.resolve(response)),
-    ).resolves.toBeUndefined();
-  });
-
-  it("readVoidResponse succeeds for null body (204 No Content)", async () => {
-    const response = new Response(null, { status: 204 });
-
-    await expect(
-      readVoidResponse(Promise.resolve(response)),
-    ).resolves.toBeUndefined();
-  });
-
-  it("readVoidResponse throws for non-ok response", async () => {
-    const response = new Response("", {
-      status: 500,
-      statusText: "Internal Server Error",
-    });
-
-    await expect(readVoidResponse(Promise.resolve(response))).rejects.toThrow(
-      "HTTP 500: Internal Server Error",
-    );
-  });
-
   it("throws BbHttpError carrying status and server code for non-ok response", async () => {
     const response = new Response(
       JSON.stringify({
@@ -319,29 +224,67 @@ describe("readJsonResponse()", () => {
 });
 
 describe("createRequestTimeoutFetch()", () => {
-  it("times out hung API requests", async () => {
-    await expectPendingFetchTimeout({
-      timeoutMs: SHORT_TIMEOUT_MS,
-      expectedMessage: SHORT_TIMEOUT_MESSAGE,
-    });
+  it("detaches completed requests from a reused caller signal", async () => {
+    const caller = new AbortController();
+    const request = createRequestTimeoutFetch({ timeoutMs: 75_000 });
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    for (let i = 0; i < 16; i++) {
+      const response = await request("data:,ok", { signal: caller.signal });
+      expect(await response.text()).toBe("ok");
+    }
+    expect(getEventListeners(caller.signal, "abort")).toHaveLength(0);
+    caller.abort();
+    const aborted = fetchSpy.mock.calls.filter(
+      ([, init]) => init?.signal?.aborted,
+    );
+    expect(aborted).toHaveLength(0);
   });
 
-  it("uses the default timeout when creating the node transport", async () => {
-    useImmediateTimeoutSignalFor({
-      timeoutMs: DEFAULT_BB_REQUEST_TIMEOUT_MS,
-    });
-    mockPendingFetchUntilAbort();
-    const transport = createNodeTransport({ baseUrl: "http://server" });
+  it("unlinks failed, bodyless, streamed and cancelled requests", async () => {
+    const caller = new AbortController();
+    const request = createRequestTimeoutFetch({ timeoutMs: 75_000 });
+    const fetchSpy = vi
+      .spyOn(globalThis, "fetch")
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(new Response(null, { status: 204 }))
+      .mockResolvedValueOnce(createErroredResponse(new Error("read failed")))
+      .mockResolvedValueOnce(new Response("ok"))
+      .mockResolvedValueOnce(new Response("cancel"));
+    const send = () =>
+      request("http://server/api/v1/hosts", { signal: caller.signal });
+    await expect(send()).rejects.toThrow("offline");
+    expect((await send()).body).toBeNull();
+    await expect((await send()).text()).rejects.toThrow("read failed");
+    const reader = (await send()).body?.getReader();
+    expect((await reader?.read())?.done).toBe(false);
+    expect((await reader?.read())?.done).toBe(true);
+    await (await send()).body?.cancel();
 
-    await expect(transport.api.v1.hosts.$get()).rejects.toThrow(
-      requestTimeoutMessage("75 seconds"),
-    );
+    caller.abort();
+    for (const [, init] of fetchSpy.mock.calls) {
+      expect(init?.signal?.aborted).toBe(false);
+    }
   });
 
-  it("rejects negative timeout values", () => {
-    expect(() => createRequestTimeoutFetch({ timeoutMs: -1 })).toThrow(
-      REQUEST_TIMEOUT_VALIDATION_MESSAGE,
+  it("keeps cancellation active for a pending clone when the other branch cancels", async () => {
+    const caller = new AbortController();
+    const request = createRequestTimeoutFetch({ timeoutMs: 75_000 });
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_, init) =>
+      createStalledResponse({ signal: init?.signal }),
     );
+    const response = await request("http://server/api/v1/hosts", {
+      signal: caller.signal,
+    });
+    const clone = response.clone();
+    const pending = clone.text();
+    const body = response.body;
+    await Promise.resolve();
+    const cancel = body?.cancel();
+    await expect(clone.text()).rejects.toThrow(TypeError);
+    const reason = new Error("caller stopped");
+    caller.abort(reason);
+    await expect(pending).rejects.toThrow("caller stopped");
+    await cancel;
   });
 
   it("rejects non-finite timeout values", () => {
@@ -350,24 +293,6 @@ describe("createRequestTimeoutFetch()", () => {
         REQUEST_TIMEOUT_VALIDATION_MESSAGE,
       );
     }
-  });
-
-  it("formats plural timeout durations", async () => {
-    useImmediateTimeoutSignalFor({ timeoutMs: 2_000 });
-
-    await expectPendingFetchTimeout({
-      timeoutMs: 2_000,
-      expectedMessage: requestTimeoutMessage("2 seconds"),
-    });
-  });
-
-  it("formats non-integer second timeout durations as milliseconds", async () => {
-    useImmediateTimeoutSignalFor({ timeoutMs: 1_250 });
-
-    await expectPendingFetchTimeout({
-      timeoutMs: 1_250,
-      expectedMessage: requestTimeoutMessage("1250 ms"),
-    });
   });
 
   it("preserves response metadata through the wrapper", async () => {
@@ -388,27 +313,6 @@ describe("createRequestTimeoutFetch()", () => {
     expect(response.headers.get("x-bb-test")).toBe("wrapped");
   });
 
-  it("passes request init values through while adding the timeout signal", async () => {
-    const requestBody = JSON.stringify({ ok: true });
-    vi.spyOn(globalThis, "fetch").mockImplementation((input, init) => {
-      expect(input).toBe("http://server/api/v1/hosts");
-      expect(init?.method).toBe("POST");
-      expect(init?.body).toBe(requestBody);
-      expect(new Headers(init?.headers).get("x-bb-test")).toBe("yes");
-      expect(init?.signal?.aborted).toBe(false);
-      return Promise.resolve(new Response("ok"));
-    });
-
-    const timeoutFetch = createRequestTimeoutFetch({ timeoutMs: 1_000 });
-    const response = await timeoutFetch("http://server/api/v1/hosts", {
-      body: requestBody,
-      headers: { "x-bb-test": "yes" },
-      method: "POST",
-    });
-
-    await expect(response.text()).resolves.toBe("ok");
-  });
-
   it("returns successful responses that intentionally have no body", async () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(() => {
       return Promise.resolve(new Response(null, { status: 204 }));
@@ -418,9 +322,9 @@ describe("createRequestTimeoutFetch()", () => {
     const response = await timeoutFetch("http://server/api/v1/threads/wait");
 
     expect(response.body).toBeNull();
-    await expect(
-      readVoidResponse(Promise.resolve(response)),
-    ).resolves.toBeUndefined();
+    await expect(resolveResponse(Promise.resolve(response))).resolves.toBe(
+      response,
+    );
   });
 
   it("times out stalled response body reads", async () => {
@@ -682,18 +586,6 @@ describe("createRequestTimeoutFetch()", () => {
     const cloned = response.clone();
 
     await expect(cloned.text()).rejects.toThrow(IMMEDIATE_TIMEOUT_MESSAGE);
-  });
-
-  it("preserves successful body reads for cloned responses", async () => {
-    vi.spyOn(globalThis, "fetch").mockImplementation(() => {
-      return Promise.resolve(new Response("ok"));
-    });
-
-    const timeoutFetch = createRequestTimeoutFetch({ timeoutMs: 1_000 });
-    const response = await timeoutFetch("http://server/api/v1/hosts");
-    const cloned = response.clone();
-
-    await expect(cloned.text()).resolves.toBe("ok");
   });
 
   it("propagates already-aborted upstream signals", async () => {

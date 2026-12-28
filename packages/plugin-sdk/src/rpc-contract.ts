@@ -20,6 +20,11 @@ const rpcErrorCodes = [
   "invalid_output",
   "non_json_result",
   "unknown_method",
+  "plugin_not_found",
+  "plugin_not_running",
+  "invalid_caller",
+  "forbidden_origin",
+  "unsupported_media_type",
   "transport_error",
   "invalid_response",
   "unknown_error",
@@ -28,6 +33,10 @@ const rpcErrorCodes = [
 /** RPC categories may grow. Handle unknown_error as a fallback for newer server codes. */
 export type PluginRpcErrorCode = (typeof rpcErrorCodes)[number];
 
+function isRecord(value: unknown): value is Record<PropertyKey, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
 const callErrorBrand = Symbol.for("@get-bb/plugin-sdk/rpc-call-error");
 
 /** A client RPC failure. Unknown server codes become unknown_error and remain in serverCode. */
@@ -35,11 +44,10 @@ export class experimental_PluginRpcCallError extends Error {
   /** Recognizes errors across the packed SDK's separately bundled entries. */
   static [Symbol.hasInstance](value: unknown): boolean {
     return (
-      typeof value === "object" &&
-      value !== null &&
-      Reflect.get(value, callErrorBrand) === true &&
-      rpcErrorCodes.some((code) => code === Reflect.get(value, "code")) &&
-      typeof Reflect.get(value, "message") === "string"
+      isRecord(value) &&
+      value[callErrorBrand] === true &&
+      rpcErrorCodes.some((code) => code === value.code) &&
+      typeof value.message === "string"
     );
   }
   readonly code: PluginRpcErrorCode;
@@ -63,22 +71,17 @@ export class experimental_PluginRpcCallError extends Error {
     fallback: PluginRpcErrorCode = "transport_error",
   ): experimental_PluginRpcCallError {
     if (error instanceof experimental_PluginRpcCallError) return error;
-    const record = typeof error === "object" && error !== null ? error : {};
-    const rawCode = Reflect.get(record, "code");
+    const record = isRecord(error) ? error : {};
+    const rawCode = record.code;
     const code = rpcErrorCodes.find((value) => value === rawCode);
-    const message = Reflect.get(record, "message");
-    const status = Reflect.get(record, "status");
-    const rawIssues = Reflect.get(record, "issues");
+    const message = record.message;
+    const status = record.status;
+    const rawIssues = record.issues;
     const issues: PluginRpcValidationIssue[] = [];
     if (Array.isArray(rawIssues))
       for (const issue of rawIssues) {
-        if (
-          typeof issue !== "object" ||
-          issue === null ||
-          typeof Reflect.get(issue, "message") !== "string"
-        )
-          continue;
-        const path = Reflect.get(issue, "path");
+        if (!isRecord(issue) || typeof issue.message !== "string") continue;
+        const path = issue.path;
         if (
           path !== undefined &&
           (!Array.isArray(path) ||
@@ -90,7 +93,7 @@ export class experimental_PluginRpcCallError extends Error {
         )
           continue;
         issues.push({
-          message: Reflect.get(issue, "message"),
+          message: issue.message,
           ...(path === undefined ? {} : { path }),
         });
       }
@@ -102,11 +105,10 @@ export class experimental_PluginRpcCallError extends Error {
           : typeof error === "string"
             ? error
             : "Plugin RPC request failed",
-      ...(issues.length === 0 ? {} : { issues }),
-      ...(typeof status === "number" ? { status } : {}),
-      ...(typeof rawCode === "string" && code === undefined
-        ? { serverCode: rawCode }
-        : {}),
+      issues: issues.length ? issues : undefined,
+      status: typeof status === "number" ? status : undefined,
+      serverCode:
+        typeof rawCode === "string" && code === undefined ? rawCode : undefined,
     });
   }
 }
@@ -156,10 +158,12 @@ export interface StandardSchemaV1<Input = unknown, Output = Input> {
       readonly input: (options: { target: string }) => Record<string, unknown>;
       readonly output: (options: { target: string }) => Record<string, unknown>;
     };
-    readonly types?: {
-      readonly input: Input;
-      readonly output: Output;
-    };
+    readonly types?:
+      | {
+          readonly input: Input;
+          readonly output: Output;
+        }
+      | undefined;
   };
 }
 
@@ -171,7 +175,8 @@ export interface StandardSchemaV1Issue {
   readonly message: string;
   readonly path?:
     | PropertyKey
-    | readonly (PropertyKey | { readonly key: PropertyKey })[];
+    | readonly (PropertyKey | { readonly key: PropertyKey })[]
+    | undefined;
 }
 
 export type StandardSchemaV1InferInput<Schema extends StandardSchemaV1> =
@@ -284,9 +289,21 @@ export type ExperimentalPluginRpcCaller =
   | { readonly kind: "plugin"; readonly pluginId: string }
   | { readonly kind: "client" };
 
+/**
+ * The bb user an rpc call acts for: the person behind the signed-in device,
+ * the person who started the calling agent's thread, and otherwise this bb's
+ * owner. Plugins calling through `bb.sdk.plugins.callRpc` and bb's own calls
+ * act for the owner. A personal bb has one user, so `id` is the same on every
+ * call there.
+ */
+export interface ExperimentalPluginRpcUser {
+  readonly id: string;
+}
+
 /** Second argument of every rpc handler. */
 export interface ExperimentalPluginRpcHandlerContext {
   readonly experimental_caller: ExperimentalPluginRpcCaller;
+  readonly experimental_user: ExperimentalPluginRpcUser;
   /**
    * Aborts when the caller stops waiting (its HTTP request disconnects) or
    * when this plugin instance is reloaded, disabled or removed. A disposing

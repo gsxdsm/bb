@@ -1,14 +1,15 @@
 import { useContext, type KeyboardEvent, type MouseEvent } from "react";
 import { NodeViewWrapper, type NodeViewProps } from "@tiptap/react";
 import {
-  experimental_describePromptMention as describePromptMention,
-  experimental_promptMentionClipboardAttributes as promptMentionClipboardAttributes,
-  experimental_PromptMentionIcon as PromptMentionIcon,
-  experimental_useThreadTitleDisplayText as useThreadTitleDisplayText,
-} from "@get-bb/plugin-sdk/app";
+  describePromptMention,
+  promptMentionClipboardAttributes,
+  PromptMentionIcon,
+  useThreadTitleDisplayText,
+} from "@get-bb/plugin/experimental-ui";
 import { cn } from "@/lib/utils";
 import { PromptMentionLinkContext } from "./prompt-mention-link";
 import { parsePromptEditorMentionAttrs } from "./prompt-editor-serialization";
+import { isNonImeKey } from "@/lib/ime-keyboard";
 
 const EDITOR_MENTION_PILL_CLASS =
   "group selection:bg-transparent [&_*]:selection:bg-transparent";
@@ -74,7 +75,7 @@ export function PromptMentionPillNodeView({
     : undefined;
   const handleKeyDown = activate
     ? (event: KeyboardEvent<HTMLElement>) => {
-        if (event.key !== "Enter" && event.key !== " ") {
+        if (!isNonImeKey(event, "Enter") && event.key !== " ") {
           return;
         }
         event.preventDefault();

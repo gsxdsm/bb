@@ -1,3 +1,5 @@
+import { requiredPluginReason } from "@bb/domain";
+import { serviceOwner } from "@get-bb/plugin-sdk/internal/graph-contract";
 import { HOST_TAILWIND_VERSION } from "@bb/plugin-build/host-tailwind-version";
 import type { PluginUpdateJobs } from "../services/plugins/plugin-update-jobs.js";
 import { timingSafeEqual } from "node:crypto";
@@ -22,6 +24,7 @@ import type {
   PluginWireLookup,
 } from "../services/plugins/plugin-service.js";
 import type { LoadedPlugin } from "../services/plugins/plugin-service-internal.js";
+import type { PluginCssScope } from "../services/plugins/app-bundle.js";
 import type {
   PluginMentionTrigger,
   PluginWebSocketRouteRecord,
@@ -40,6 +43,12 @@ import {
 import { rankAcceptedAssetEncodings } from "../asset-content-encoding.js";
 import { declineWebSocketCompression } from "../ws/compression.js";
 import {
+  getRequestAccess,
+  isAuthenticatedAccess,
+  UNAUTHENTICATED_MESSAGE,
+} from "../request-access.js";
+import { getGateOAuthScopes, getRequestUser } from "../request-context.js";
+import {
   hashedAssetCacheControl,
   pluginImageResponse,
 } from "./plugin-image-response.js";
@@ -49,6 +58,8 @@ import {
   pluginRpcDiscoveryQuerySchema,
   pluginInstallRequestSchema,
   pluginSafeModeRequestSchema,
+  pluginServiceCallRequestSchema,
+  pluginServiceUseRequestSchema,
   pluginSettingsUpdateRequestSchema,
   pluginTokenRequestSchema,
   pluginUpdateCheckRequestSchema,
@@ -59,7 +70,11 @@ interface PluginRoutesDeps {
   db: import("@bb/db").DbConnection;
 }
 
-type WireAuthProblem = BrowserRequestProblem | { status: 401; error: string };
+type LocalAuthProblem =
+  | BrowserRequestProblem
+  | { status: 401; code: "unauthenticated"; error: string }
+  | { status: 403; code: "insufficient_scope"; error: string };
+type WireAuthProblem = LocalAuthProblem | { status: 401; error: string };
 type UpgradeWebSocket = ReturnType<
   typeof createNodeWebSocket
 >["upgradeWebSocket"];
@@ -119,6 +134,12 @@ export async function pluginCliResponse(
       "x-accel-buffering": "no",
     },
   });
+}
+
+function pluginCssScope(requested: string | undefined): PluginCssScope {
+  if (requested === "plugin-attribute-v1") return "plugin-attribute";
+  if (requested === "owned-root-v1") return "owned-root";
+  return "legacy";
 }
 
 const compressBrotli = promisify(brotliCompress);
@@ -202,10 +223,34 @@ function parsePluginMentionTrigger(
 function localAuthProblem(
   context: Context,
   deps: PluginRoutesDeps,
-): WireAuthProblem | null {
+): LocalAuthProblem | null {
+  if (!isAuthenticatedAccess(getRequestAccess(context))) {
+    return {
+      status: 401,
+      code: "unauthenticated",
+      error: UNAUTHENTICATED_MESSAGE,
+    };
+  }
   return browserRequestProblem(context, deps, {
     requireJsonForMutation: true,
   });
+}
+
+function localRouteAuthProblem(
+  context: Context,
+  deps: PluginRoutesDeps,
+  oauthScope: string | null,
+): LocalAuthProblem | null {
+  if (oauthScope === null || getRequestAccess(context).kind !== "oauth") {
+    return localAuthProblem(context, deps);
+  }
+  return getGateOAuthScopes(context).includes(oauthScope)
+    ? null
+    : {
+        status: 403,
+        code: "insufficient_scope",
+        error: `This OAuth grant does not include the "${oauthScope}" scope`,
+      };
 }
 
 function isStringArray(value: unknown): value is string[] {
@@ -467,7 +512,32 @@ export function registerPluginRoutes(
     return context.json(plugins.discoverRpc(query.data));
   });
 
+  app.get("/plugins/services", (context) =>
+    context.json({ services: plugins.listServices() }),
+  );
+
+  app.put("/plugins/services", async (context) => {
+    const json: unknown = await context.req.json().catch(() => null);
+    const body = pluginServiceUseRequestSchema.safeParse(json);
+    if (!body.success)
+      return context.json(
+        { ok: false, error: "expected { service, pluginId }" },
+        400,
+      );
+    const problem = await plugins.useProvider(
+      body.data.service,
+      body.data.pluginId,
+    );
+    return problem === null
+      ? context.json({ services: plugins.listServices() })
+      : context.json({ ok: false, error: problem }, 422);
+  });
+
   app.get("/plugins", (context) => context.json({ plugins: plugins.list() }));
+
+  app.get("/plugins/shell-summary", (context) =>
+    context.json(plugins.shellSummary()),
+  );
 
   app.get("/plugins/contributions", (context) =>
     context.json({
@@ -481,10 +551,12 @@ export function registerPluginRoutes(
     if (problem) {
       return context.json({ ok: false, error: problem.error }, problem.status);
     }
+    const headers = {
+      "content-type": "application/x-ndjson; charset=utf-8",
+      "cache-control": "no-store",
+    };
     const query = (context.req.query("q") ?? "").trim();
-    if (query.length === 0) {
-      return context.json({ ok: true, groups: [] });
-    }
+    if (query.length === 0) return new Response("", { headers });
     const projectId = context.req.query("projectId") ?? null;
     const threadId = context.req.query("threadId") ?? null;
     const trigger = parsePluginMentionTrigger(context.req.query("trigger"));
@@ -497,13 +569,33 @@ export function registerPluginRoutes(
         400,
       );
     }
-    const groups = await plugins.searchMentions({
-      trigger,
-      query,
-      projectId: projectId !== null && projectId.length > 0 ? projectId : null,
-      threadId: threadId !== null && threadId.length > 0 ? threadId : null,
+    const cancel = new AbortController();
+    const groups = plugins
+      .searchMentions({
+        trigger,
+        query,
+        projectId:
+          projectId !== null && projectId.length > 0 ? projectId : null,
+        threadId: threadId !== null && threadId.length > 0 ? threadId : null,
+        signal: AbortSignal.any([context.req.raw.signal, cancel.signal]),
+      })
+      [Symbol.asyncIterator]();
+    const encoder = new TextEncoder();
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        const next = await groups.next();
+        if (next.done) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(encoder.encode(`${JSON.stringify(next.value)}\n`));
+      },
+      async cancel() {
+        cancel.abort();
+        await groups.return?.();
+      },
     });
-    return context.json({ ok: true, groups });
+    return new Response(body, { headers });
   });
 
   app.post("/plugins/:id/cli", async (context) => {
@@ -571,18 +663,44 @@ export function registerPluginRoutes(
     const hostTailwind =
       spec.kind === "css" &&
       context.req.query("host-tailwind") === HOST_TAILWIND_VERSION;
-    const ownedRoot =
-      spec.kind === "css" && context.req.query("css-scope") === "owned-root-v1";
+    const scope =
+      spec.kind === "css"
+        ? pluginCssScope(context.req.query("css-scope"))
+        : "legacy";
     let bytes: Buffer;
     try {
-      bytes = await asset.read({ hostTailwind, ownedRoot });
+      bytes = await asset.read({ hostTailwind, scope });
     } catch {
       return context.json({ ok: false, error: "bundle file missing" }, 404);
     }
     return appAssetResponse(context, bytes, {
-      assetKey: `${hash}:${spec.kind}:${hostTailwind}:${ownedRoot}`,
+      assetKey: `${hash}:${spec.kind}:${hostTailwind}:${scope}`,
       cache: appAssetCompressionCache,
       contentType: spec.contentType,
+      cacheControl: "public, max-age=31536000, immutable",
+      contentHash: asset.hash,
+    });
+  });
+
+  app.get("/plugin-app-assets/:hash/chunks/:file", async (context) => {
+    const hash = context.req.param("hash");
+    const file = context.req.param("file");
+    const asset = /^[a-f0-9]{16}$/u.test(hash)
+      ? plugins.getAppChunkByHash(hash, file)
+      : undefined;
+    if (!asset) {
+      return context.json({ ok: false, error: "unknown plugin asset" }, 404);
+    }
+    let bytes: Buffer;
+    try {
+      bytes = await asset.read({ hostTailwind: false, scope: "legacy" });
+    } catch {
+      return context.json({ ok: false, error: "bundle file missing" }, 404);
+    }
+    return appAssetResponse(context, bytes, {
+      assetKey: `${hash}:chunk:${file}`,
+      cache: appAssetCompressionCache,
+      contentType: APP_ASSET_CONTENT_TYPES["app.js"].contentType,
       cacheControl: "public, max-age=31536000, immutable",
       contentHash: asset.hash,
     });
@@ -638,11 +756,13 @@ export function registerPluginRoutes(
     const hostTailwind =
       spec.kind === "css" &&
       context.req.query("host-tailwind") === HOST_TAILWIND_VERSION;
-    const ownedRoot =
-      spec.kind === "css" && context.req.query("css-scope") === "owned-root-v1";
+    const scope =
+      spec.kind === "css"
+        ? pluginCssScope(context.req.query("css-scope"))
+        : "legacy";
     let bytes: Buffer;
     try {
-      bytes = await asset.read({ hostTailwind, ownedRoot });
+      bytes = await asset.read({ hostTailwind, scope });
     } catch {
       return context.json({ ok: false, error: "bundle file missing" }, 404);
     }
@@ -651,7 +771,7 @@ export function registerPluginRoutes(
       asset.hash,
     );
     return appAssetResponse(context, bytes, {
-      assetKey: `${context.req.param("id")}:${spec.kind}:${hostTailwind}:${ownedRoot}`,
+      assetKey: `${context.req.param("id")}:${spec.kind}:${hostTailwind}:${scope}`,
       cache: appAssetCompressionCache,
       contentType: spec.contentType,
       cacheControl,
@@ -803,17 +923,19 @@ export function registerPluginRoutes(
   });
 
   app.post("/plugins/:id/enable", async (context) => {
-    const plugin = await plugins.setEnabled(context.req.param("id"), true);
-    if (!plugin)
+    const outcome = await plugins.setEnabled(context.req.param("id"), true);
+    if (!outcome)
       return context.json({ ok: false, error: "unknown plugin" }, 404);
-    return context.json({ ok: true, plugin });
+    if (!outcome.ok) return context.json(outcome, 422);
+    return context.json(outcome);
   });
 
   app.post("/plugins/:id/disable", async (context) => {
-    const plugin = await plugins.setEnabled(context.req.param("id"), false);
-    if (!plugin)
+    const outcome = await plugins.setEnabled(context.req.param("id"), false);
+    if (!outcome)
       return context.json({ ok: false, error: "unknown plugin" }, 404);
-    return context.json({ ok: true, plugin });
+    if (!outcome.ok) return context.json(outcome, 422);
+    return context.json(outcome);
   });
 
   const NOT_RUNNING = {
@@ -838,12 +960,18 @@ export function registerPluginRoutes(
       );
     }
     try {
-      const view = await plugins.updateSettings(
+      const outcome = await plugins.updateSettings(
         context.req.param("id"),
         body.data.values,
       );
-      if (!view) return context.json(NOT_RUNNING, 404);
-      return context.json({ ok: true, ...view });
+      if (!outcome) return context.json(NOT_RUNNING, 404);
+      if (!outcome.ok) {
+        return context.json(
+          { ok: false, error: outcome.error, ...outcome.view },
+          422,
+        );
+      }
+      return context.json({ ok: true, ...outcome.view });
     } catch (error) {
       if (error instanceof PluginSettingsValidationError) {
         return context.json({ ok: false, error: error.message }, 400);
@@ -858,7 +986,9 @@ export function registerPluginRoutes(
       return context.json(
         {
           ok: false,
-          error: "Built-in plugins can be disabled, but not deleted.",
+          error:
+            requiredPluginReason({ id, provenance: "builtin" }) ??
+            "Built-in plugins can be disabled, but not deleted.",
         },
         409,
       );
@@ -925,10 +1055,10 @@ export function registerPluginRoutes(
         404,
       );
     }
-    const auth = lookup.value.auth;
+    const { auth, oauthScope } = lookup.value;
     const problem =
       auth === "local"
-        ? localAuthProblem(context, deps)
+        ? localRouteAuthProblem(context, deps, oauthScope)
         : auth === "token"
           ? await tokenAuthProblem(context, plugins, id)
           : null;
@@ -936,7 +1066,11 @@ export function registerPluginRoutes(
       return context.json({ ok: false, error: problem.error }, problem.status);
     }
     const fresh = plugins.getHttpRoute(id, context.req.method, subPath);
-    if (fresh.outcome !== "found" || fresh.value.auth !== auth) {
+    if (
+      fresh.outcome !== "found" ||
+      fresh.value.auth !== auth ||
+      fresh.value.oauthScope !== oauthScope
+    ) {
       return context.json(
         {
           ok: false,
@@ -948,13 +1082,19 @@ export function registerPluginRoutes(
     return plugins.invokeHttpRoute(fresh.owner, fresh.value, context);
   });
 
-  app.post("/plugins/:id/rpc/:method", async (context) => {
-    const id = context.req.param("id");
-    const method = context.req.param("method");
+  async function respondRpc(
+    context: Context,
+    read: (
+      body: unknown,
+    ) => { id: string; method: string; input: unknown } | { problem: string },
+  ) {
     context.header("Cache-Control", "no-store");
     const problem = localAuthProblem(context, deps);
     if (problem) {
-      return context.json({ ok: false, error: problem.error }, problem.status);
+      return context.json(
+        { ok: false, error: { code: problem.code, message: problem.error } },
+        problem.status,
+      );
     }
     const callerResolution = plugins.resolveRpcCaller(
       context.req.header(PLUGIN_RPC_CALLER_HEADER),
@@ -963,16 +1103,19 @@ export function registerPluginRoutes(
       return context.json(
         {
           ok: false,
-          error: `the ${PLUGIN_RPC_CALLER_HEADER} token isn't a running plugin's caller token`,
+          error: {
+            code: "invalid_caller",
+            message: `the ${PLUGIN_RPC_CALLER_HEADER} token isn't a running plugin's caller token`,
+          },
         },
         403,
       );
     }
     const rawBody = await context.req.text();
-    let input: unknown;
+    let body: unknown;
     if (rawBody.length > 0) {
       try {
-        input = JSON.parse(rawBody);
+        body = JSON.parse(rawBody);
       } catch {
         return context.json(
           {
@@ -986,13 +1129,38 @@ export function registerPluginRoutes(
         );
       }
     }
+    const target = read(body);
+    if ("problem" in target)
+      return context.json(
+        {
+          ok: false,
+          error: { code: "unknown_method", message: target.problem },
+        },
+        404,
+      );
+    const { id, method, input } = target;
     const lookup = plugins.getRpcHandler(id, method);
     if (lookup.outcome === "unknown-plugin") {
-      return context.json({ ok: false, error: `unknown plugin "${id}"` }, 404);
+      return context.json(
+        {
+          ok: false,
+          error: {
+            code: "plugin_not_found",
+            message: `unknown plugin "${id}"`,
+          },
+        },
+        404,
+      );
     }
     if (lookup.outcome === "not-running") {
       return context.json(
-        { ok: false, error: notRunningError(id, lookup) },
+        {
+          ok: false,
+          error: {
+            code: "plugin_not_running",
+            message: notRunningError(id, lookup),
+          },
+        },
         503,
       );
     }
@@ -1014,6 +1182,7 @@ export function registerPluginRoutes(
       lookup.value,
       input,
       callerResolution.caller,
+      { id: getRequestUser(context) },
       context.req.raw.signal,
     );
     if (!outcome.ok) {
@@ -1031,6 +1200,11 @@ export function registerPluginRoutes(
             invalid_output: 500,
             non_json_result: 500,
             unknown_method: 404,
+            plugin_not_found: 404,
+            plugin_not_running: 503,
+            invalid_caller: 403,
+            forbidden_origin: 403,
+            unsupported_media_type: 415,
             transport_error: 500,
             invalid_response: 500,
             unknown_error: 500,
@@ -1039,5 +1213,27 @@ export function registerPluginRoutes(
       );
     }
     return context.json({ ok: true, result: outcome.result });
-  });
+  }
+
+  app.post("/plugins/:id/rpc/:method", (context) =>
+    respondRpc(context, (input) => ({
+      id: context.req.param("id"),
+      method: context.req.param("method"),
+      input,
+    })),
+  );
+
+  app.post("/plugins/services/call", (context) =>
+    respondRpc(context, (body) => {
+      const call = pluginServiceCallRequestSchema.safeParse(body);
+      if (!call.success)
+        return {
+          problem: "expected { service, member, id?, input?, hostId? }",
+        };
+      const request = plugins.serviceRequest(call.data);
+      return "problem" in request
+        ? request
+        : { id: serviceOwner(call.data.service), ...request };
+    }),
+  );
 }

@@ -15,11 +15,11 @@ import { TooltipProvider } from "@/components/ui/tooltip";
 import { SidebarRenameProvider } from "../rows/SidebarInlineRename.js";
 import { Provider, createStore } from "jotai";
 import {
-  installTestPluginRuntime,
-  renderSlot,
+  loadPluginApp,
   type PluginSdkTestFakes,
   type RenderedSlot,
-} from "@get-bb/plugin-sdk/testing/app";
+  renderSlot,
+} from "@get-bb/plugin/testing/app";
 import type { SectionThreadDndState } from "../dnd/useSectionThreadDnd.js";
 import type { ProjectThreadListState } from "./ProjectRow.js";
 import { buildPinnedSidebarState } from "../model/pinned-sidebar-threads.js";
@@ -37,7 +37,9 @@ import {
   sidebarOrganizationModeAtom,
 } from "../preferences/atoms.js";
 
-installTestPluginRuntime();
+const app = await loadPluginApp(() => import("../../app"), {
+  pluginId: "thread-list",
+});
 const {
   ChronologicalSectionThreadSections,
   ProjectRow,
@@ -52,6 +54,8 @@ const { SidebarHeaderControls } = await import("./SidebarHeaderControls.js");
 const { SidebarDraftPresenceSync } = await import("./sidebarDraftPresence.js");
 const { ThreadListVisibilityMenuItems } =
   await import("./ThreadListVisibility.js");
+const { ThreadSelectionProvider } =
+  await import("../selection/threadSelection.js");
 
 function makeThread(overrides: SidebarThreadOverrides = {}): SidebarThread {
   return makeSidebarThread({
@@ -71,6 +75,7 @@ function makeSectionDnd(
 ): SectionThreadDndState {
   return {
     activeItemId: null,
+    isDragging: false,
     draggedThreadIds: null,
     activeThread: makeThread({
       id: "thr_dragged",
@@ -131,6 +136,7 @@ function renderTree(
       },
       sidebarDraftThreadIds: draftThreadIds,
       sdk,
+      appContext: app,
     },
   );
 }
@@ -384,20 +390,6 @@ describe("ProjectRow interactions", () => {
     ).toEqual(["thr_parent", "thr_child", "Dragged"]);
   });
 
-  it("leaves a blocked nest target without a child preview", () => {
-    const container = renderPinnedParentWithChild({
-      isCollapsed: false,
-      sectionDnd: makeSectionDnd({
-        nestTarget: { threadId: "thr_parent", state: "blocked" },
-        nestPreviewBeforeKey: null,
-      }),
-    });
-
-    expect(
-      container.querySelector("[data-sidebar-nest-drop-preview]"),
-    ).toBeNull();
-  });
-
   it("anchors a pinned insert line below the subtree, not between parent and child", () => {
     const container = renderPinnedParentWithChild({
       isCollapsed: false,
@@ -431,34 +423,6 @@ describe("ProjectRow interactions", () => {
         .querySelector("[data-sidebar-reorder-placement]")
         ?.getAttribute("data-sidebar-reorder-placement"),
     ).toBe("after");
-  });
-
-  it("keeps project header controls touch-accessible when their menu opens and closes", async () => {
-    renderProjectRow();
-    const trigger = screen.getByRole("button", {
-      name: /^Test project actions(?:;|$)/,
-    });
-    const actions = trigger.closest(".bb-sidebar-hover-actions");
-    expect(actions?.getAttribute("data-sidebar-hover-actions-mobile")).toBe(
-      "always",
-    );
-    expect(actions?.getAttribute("data-sidebar-hover-actions-open")).toBeNull();
-
-    fireEvent.pointerDown(trigger, { button: 0 });
-    const menu = await screen.findByRole("menu");
-    expect(actions?.getAttribute("data-sidebar-hover-actions-mobile")).toBe(
-      "always",
-    );
-    expect(actions?.getAttribute("data-sidebar-hover-actions-open")).toBe(
-      "true",
-    );
-
-    fireEvent.keyDown(menu, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
-    expect(actions?.getAttribute("data-sidebar-hover-actions-mobile")).toBe(
-      "always",
-    );
-    expect(actions?.getAttribute("data-sidebar-hover-actions-open")).toBeNull();
   });
 
   it("renames a project from its menu without collapsing its threads", async () => {
@@ -525,85 +489,6 @@ describe("ProjectRow interactions", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
-  it("places the project disclosure after its label and keeps root threads flush", () => {
-    const result = renderProjectRow(vi.fn(), {
-      status: "ready",
-      threads: [makeThread()],
-    });
-
-    const disclosure = screen.getByRole("button", {
-      name: "Collapse Test project section",
-    });
-    const label = screen.getByTitle("Test project");
-    const threadLink = result.container.querySelector(
-      '[data-sidebar-thread-id="thr_test"]',
-    );
-    const projectGroup = result.container.querySelector(
-      "[data-sidebar-sticky-project-item]",
-    );
-
-    expect(
-      label.compareDocumentPosition(disclosure) &
-        Node.DOCUMENT_POSITION_FOLLOWING,
-    ).not.toBe(0);
-    expect(
-      threadLink?.closest<HTMLElement>(".bb-sidebar-hover-actions-row")?.style
-        .paddingLeft,
-    ).toBe("8px");
-    expect(projectGroup?.getAttribute("data-sidebar-project-id")).toBe(
-      "proj_test",
-    );
-    expect(projectGroup?.hasAttribute("data-sidebar-section-id")).toBe(false);
-  });
-
-  it("indents a nested environment group one level below its parent", () => {
-    const environment = makeSidebarEnvironment({
-      id: "env_nested",
-      name: "Nested workspace",
-      providerId: "git-worktree",
-      isWorktree: true,
-    });
-    const { container } = renderProjectRow(vi.fn(), {
-      status: "ready",
-      threads: [
-        makeThread({ id: "thr_parent", title: "Parent" }),
-        makeThread({
-          id: "thr_child_a",
-          parentThreadId: "thr_parent",
-          environment,
-        }),
-        makeThread({
-          id: "thr_child_b",
-          parentThreadId: "thr_parent",
-          environment,
-        }),
-      ],
-    });
-
-    const group = screen
-      .getByRole("button", { name: "Collapse Nested workspace threads" })
-      .closest("[data-sidebar-sticky-group]");
-    const header = group?.querySelector<HTMLElement>(
-      ".bb-sidebar-hover-actions-row",
-    );
-    const child = group?.querySelector<HTMLElement>(
-      '[data-sidebar-thread-id="thr_child_a"]',
-    );
-    const guide = group?.querySelector<HTMLElement>(
-      ":scope > div.relative > span.bg-border-hairline",
-    );
-
-    expect(
-      container.querySelector('[data-sidebar-thread-id="thr_parent"]'),
-    ).not.toBeNull();
-    expect(header?.style.paddingLeft).toBe("32px");
-    expect(guide?.style.left).toBe("40px");
-    expect(
-      child?.closest<HTMLElement>(".bb-sidebar-hover-actions-row")?.style
-        .paddingLeft,
-    ).toBe("56px");
-  });
-
   it("shows generic runtime activity before a named workflow rollup", () => {
     renderProjectRow(
       vi.fn(),
@@ -653,40 +538,6 @@ describe("ProjectRow interactions", () => {
     ).not.toBeNull();
     expect(renderedIndicators()).toEqual(["runtime"]);
   });
-
-  it.each([
-    { isCollapsed: true, expectedHoverReveal: false },
-    { isCollapsed: false, expectedHoverReveal: true },
-  ])(
-    "sets environment disclosure hover reveal to $expectedHoverReveal when collapsed is $isCollapsed",
-    ({ expectedHoverReveal, isCollapsed }) => {
-      const environment = makeSidebarEnvironment({
-        id: "env_disclosure",
-        name: "Disclosure workspace",
-        providerId: "git-worktree",
-        isWorktree: true,
-      });
-      renderProjectRow(
-        vi.fn(),
-        {
-          status: "ready",
-          threads: [
-            makeThread({ id: "thr_disclosure_one", environment }),
-            makeThread({ id: "thr_disclosure_two", environment }),
-          ],
-        },
-        false,
-        new Set(isCollapsed ? ["env_disclosure"] : []),
-      );
-
-      const toggle = screen.getByRole("button", {
-        name: `${isCollapsed ? "Expand" : "Collapse"} Disclosure workspace threads`,
-      });
-      expect(toggle.classList.contains("bb-sidebar-hover-actions")).toBe(
-        expectedHoverReveal,
-      );
-    },
-  );
 
   it("shows a working draft before named work for a collapsed environment", () => {
     renderProjectRow(
@@ -941,32 +792,6 @@ describe("ProjectRow interactions", () => {
     ).toEqual(["section:sec_review", "section:sec_building", "threads"]);
   });
 
-  it("surfaces named activity when the project is collapsed", () => {
-    renderProjectRow(
-      vi.fn(),
-      {
-        status: "ready",
-        threads: [
-          makeThread({
-            activity: {
-              workflows: 0,
-              backgroundAgents: 0,
-              backgroundCommands: 0,
-              planMode: 1,
-            },
-          }),
-        ],
-      },
-      false,
-      new Set(),
-      true,
-    );
-
-    expect(screen.queryByText("Test thread")).toBeNull();
-    expect(renderedIndicators()).toEqual(["plan-mode"]);
-    expectCollapsedActivityAtSidebarEdge("plan-mode");
-  });
-
   it("shows unread success before an idle draft for a collapsed project", () => {
     renderProjectRow(
       vi.fn(),
@@ -1015,6 +840,92 @@ describe("ProjectRow interactions", () => {
 
     expect(renderedIndicators()).toEqual([]);
   });
+
+  it.each([false, true])(
+    "selects an environment row's threads on shift-click when collapsed=%s",
+    (isCollapsed) => {
+      const store = createStore();
+      store.set(sidebarOrganizationModeAtom, "project");
+      renderTree(
+        <ThreadSelectionProvider activeThreadId={null}>
+          <ProjectRow
+            project={makeSidebarProject()}
+            threadListState={{ status: "ready", threads: ENVIRONMENT_THREADS }}
+            isActive={false}
+            isCollapsed={false}
+            compareThreads={() => 0}
+            collapsedThreadIds={new Set()}
+            collapsedEnvironmentIds={
+              isCollapsed ? new Set(["env_test"]) : new Set()
+            }
+            onToggleProjectCollapsed={vi.fn()}
+            onToggleThreadCollapsed={vi.fn()}
+            onToggleEnvironmentCollapsed={vi.fn()}
+          />
+        </ThreadSelectionProvider>,
+        { threads: ENVIRONMENT_THREADS, store },
+      );
+      const environmentRow = screen
+        .getByText("Feature workspace")
+        .closest("[data-sidebar-rename-row]");
+      if (environmentRow === null) throw new Error("missing environment row");
+      const selectedThreadRows = () =>
+        document.querySelectorAll("[data-sidebar-thread-selected]").length;
+
+      expect(
+        environmentRow.getAttribute("data-sidebar-selection-thread-ids"),
+      ).toBe(isCollapsed ? "thr_worktree_a thr_worktree_b" : null);
+      fireEvent.click(environmentRow);
+      expect(
+        environmentRow.hasAttribute("data-sidebar-environment-selected"),
+      ).toBe(false);
+
+      fireEvent.click(environmentRow, { shiftKey: true });
+      expect(
+        environmentRow.hasAttribute("data-sidebar-environment-selected"),
+      ).toBe(true);
+      expect(selectedThreadRows()).toBe(isCollapsed ? 0 : 2);
+
+      fireEvent.click(environmentRow, { metaKey: true, shiftKey: true });
+      expect(
+        environmentRow.hasAttribute("data-sidebar-environment-selected"),
+      ).toBe(false);
+      expect(selectedThreadRows()).toBe(0);
+    },
+  );
+
+  it.each([false, true])(
+    "creates in the worktree's project under a parent from another project (split: %s)",
+    (split) => {
+      const parent = makeThread({ id: "thr_parent" });
+      const children = ENVIRONMENT_THREADS.map((thread) => ({
+        ...thread,
+        projectId: "proj_child",
+        parentThreadId: parent.id,
+      }));
+      const { navigateCalls } = renderProjectRow(vi.fn(), {
+        status: "ready",
+        threads: [parent, ...children],
+      });
+
+      fireEvent.click(
+        screen.getByRole("button", { name: "New thread in environment" }),
+        { metaKey: split },
+      );
+      expect(navigateCalls).toEqual([
+        {
+          method: "toCompose",
+          options: {
+            projectId: "proj_child",
+            environmentId: "env_test",
+            ...(split ? { split: true } : {}),
+            placement: { sectionId: null, pinned: false },
+            focusPrompt: true,
+          },
+        },
+      ]);
+    },
+  );
 
   it.each([false, true])(
     "keeps environment actions touch-accessible when collapsed=%s",

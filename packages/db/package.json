@@ -8,6 +8,11 @@
       "types": "./src/index.ts",
       "default": "./src/index.ts"
     },
+    "./history-fixture": {
+      "source": "./src/history-fixture.ts",
+      "types": "./src/history-fixture.ts",
+      "default": "./src/history-fixture.ts"
+    },
     "./internal-environment-lifecycle": {
       "source": "./src/internal-environment-lifecycle.ts",
       "types": "./src/internal-environment-lifecycle.ts",
@@ -35,6 +40,7 @@
     "test": "vitest run --config vitest.config.ts",
     "db:generate": "drizzle-kit generate",
     "db:studio": "drizzle-kit studio",
+    "check:query-costs": "tsx scripts/check-query-costs.ts",
     "check:query-plan-report": "tsx scripts/check-query-plan-report.ts",
     "list:query-functions": "tsx scripts/list-query-functions.ts"
   },
@@ -42,18 +48,18 @@
     "@bb/config": "workspace:*",
     "@bb/domain": "workspace:*",
     "@bb/text-utils": "workspace:*",
-    "better-sqlite3": "12.11.1",
+    "better-sqlite3": "13.0.3",
     "drizzle-orm": "^0.45.4",
-    "nanoid": "^5.1.16"
+    "nanoid": "^6.0.2"
   },
   "devDependencies": {
     "@bb/tsconfig": "workspace:*",
-    "@types/better-sqlite3": "^7.6.13",
+    "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^22.20.5",
     "drizzle-kit": "^0.31.11",
     "esbuild": "^0.28.2",
     "tsrs": "0.18.0-ts7.1.0-dev.20260929",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "vitest": "^4.1.12"
+    "vitest": "^5.1.2"
   }
 }

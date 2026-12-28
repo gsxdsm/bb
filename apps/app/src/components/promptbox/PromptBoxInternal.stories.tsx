@@ -9,12 +9,12 @@ import type {
   ProviderCommandSuggestion,
 } from "@bb/client-core";
 import {
-  ComposerBox,
   type HistoryConfig,
   type PromptBoxAction,
   type PromptBoxSubmissionConfig,
   type PromptVoiceConfig,
 } from "@/components/promptbox/ComposerBox";
+import { ControlledComposerBox } from "@/test/fixtures/controlled-composer-box";
 import { StoryCard, StoryRow } from "../../../.ladle/story-card";
 import {
   makeAttachmentsConfig as makeAttachments,
@@ -66,6 +66,7 @@ const idleVoice: PromptVoiceConfig = {
   microphoneWarning: null,
   isSupported: true,
   stream: null,
+  levels: null,
   failedRecordings: [],
   start: noop,
   stop: noop,
@@ -120,7 +121,6 @@ const historyEntries = [
 ];
 
 const baseHistory: HistoryConfig = {
-  currentDraft: { text: "", mentions: [], attachments: [] },
   entries: historyEntries,
   onSelectEntry: noop,
 };
@@ -207,6 +207,7 @@ const liveCommandSuggestions: ProviderCommandSuggestion[] = [
     origin: "user",
     description: "Run a hardening review for Moss persistence paths",
     argumentHint: "[branch | staged] [base=<ref>]",
+    submitOnSelect: false,
   },
   {
     kind: "command",
@@ -215,6 +216,7 @@ const liveCommandSuggestions: ProviderCommandSuggestion[] = [
     origin: "user",
     description: "Debug failing GitHub Actions checks",
     argumentHint: null,
+    submitOnSelect: false,
   },
   {
     kind: "command",
@@ -223,6 +225,7 @@ const liveCommandSuggestions: ProviderCommandSuggestion[] = [
     origin: "user",
     description: "Open and inspect local web targets",
     argumentHint: null,
+    submitOnSelect: false,
   },
   {
     kind: "command",
@@ -231,6 +234,7 @@ const liveCommandSuggestions: ProviderCommandSuggestion[] = [
     origin: "project",
     description: "Create or update a project component",
     argumentHint: "$ARGUMENTS",
+    submitOnSelect: false,
   },
   {
     kind: "command",
@@ -239,6 +243,7 @@ const liveCommandSuggestions: ProviderCommandSuggestion[] = [
     origin: "user",
     description: "Review local changes",
     argumentHint: "[target]",
+    submitOnSelect: false,
   },
 ];
 
@@ -350,7 +355,7 @@ function PromptBoxStoryInstance({
     fixture.mentions,
   );
   return (
-    <ComposerBox
+    <ControlledComposerBox
       surface="thread"
       value={value}
       mentionRanges={mentionRanges}
@@ -638,7 +643,7 @@ const planGoalCommandPillsFixture = buildPromptPillsFixture(
 function DefaultRow() {
   const { value, mentionRanges, onChange } = useControlledValue("");
   return (
-    <ComposerBox
+    <ControlledComposerBox
       surface="thread"
       value={value}
       mentionRanges={mentionRanges}
@@ -660,7 +665,7 @@ function WithAttachmentsRow() {
     "Take a look at this screenshot and the diff.",
   );
   return (
-    <ComposerBox
+    <ControlledComposerBox
       surface="thread"
       value={value}
       mentionRanges={mentionRanges}
@@ -668,7 +673,7 @@ function WithAttachmentsRow() {
       onSubmit={noop}
       typeahead={makeTypeahead()}
       mentionMenuPlacement="bottom"
-      attachments={makeAttachments({ items: mockAttachments })}
+      attachments={{ ...makeAttachments(), items: mockAttachments }}
       history={baseHistory}
       submission={makeSubmission()}
       voice={idleVoice}
@@ -682,7 +687,7 @@ function WithBlockquoteRow() {
     "> First we backfill the new column with a default value at the server\n> boundary, then flip reads once every row is populated.\nWhich phase is safe to deploy on a Friday?",
   );
   return (
-    <ComposerBox
+    <ControlledComposerBox
       surface="thread"
       value={value}
       mentionRanges={mentionRanges}
@@ -725,7 +730,7 @@ function WithMentionsRow() {
     }),
   ]);
   return (
-    <ComposerBox
+    <ControlledComposerBox
       surface="thread"
       value={value}
       mentionRanges={mentionRanges}
@@ -761,7 +766,7 @@ function WithSkillPillRow() {
     }),
   ]);
   return (
-    <ComposerBox
+    <ControlledComposerBox
       surface="thread"
       value={value}
       mentionRanges={mentionRanges}
@@ -793,7 +798,7 @@ function WithLiveSkillsRow() {
         };
       }}
     >
-      <ComposerBox
+      <ControlledComposerBox
         surface="thread"
         value={value}
         mentionRanges={mentionRanges}
@@ -815,7 +820,7 @@ function WithLiveSkillsRow() {
 function WithPromptActionsRow() {
   const { value, mentionRanges, onChange } = useControlledValue("");
   return (
-    <ComposerBox
+    <ControlledComposerBox
       surface="thread"
       value={value}
       mentionRanges={mentionRanges}
@@ -852,7 +857,7 @@ function WithLiveMentionsRow() {
               ),
       })}
     >
-      <ComposerBox
+      <ControlledComposerBox
         surface="thread"
         value={value}
         mentionRanges={mentionRanges}
@@ -876,7 +881,7 @@ function SubmittingRow() {
     "Review thread workspace.",
   );
   return (
-    <ComposerBox
+    <ControlledComposerBox
       surface="thread"
       value={value}
       mentionRanges={mentionRanges}
@@ -900,7 +905,7 @@ function SubmittingRow() {
 function RunningWithStopRow() {
   const { value, mentionRanges, onChange } = useControlledValue("");
   return (
-    <ComposerBox
+    <ControlledComposerBox
       surface="thread"
       value={value}
       mentionRanges={mentionRanges}
@@ -925,7 +930,7 @@ function RunningWithStopRow() {
 function RecordingActiveRow() {
   const { value, mentionRanges, onChange } = useControlledValue("");
   return (
-    <ComposerBox
+    <ControlledComposerBox
       surface="thread"
       value={value}
       mentionRanges={mentionRanges}
@@ -947,7 +952,7 @@ function RecordingWithExistingDraftRow() {
     "Keep this existing prompt visible while I dictate the rest of the request.",
   );
   return (
-    <ComposerBox
+    <ControlledComposerBox
       surface="thread"
       value={value}
       mentionRanges={mentionRanges}
@@ -967,7 +972,7 @@ function RecordingWithExistingDraftRow() {
 function RecordingProcessingRow() {
   const { value, mentionRanges, onChange } = useControlledValue("");
   return (
-    <ComposerBox
+    <ControlledComposerBox
       surface="thread"
       value={value}
       mentionRanges={mentionRanges}
@@ -1153,7 +1158,7 @@ function CompactVoiceComparisonRow({
   const { value, mentionRanges, onChange } = useControlledValue(initialValue);
   const [state, setState] = useState<PromptVoiceConfig["state"]>("idle");
   return (
-    <ComposerBox
+    <ControlledComposerBox
       surface="thread"
       value={value}
       mentionRanges={mentionRanges}
@@ -1167,7 +1172,7 @@ function CompactVoiceComparisonRow({
       }
       typeahead={makeTypeahead()}
       mentionMenuPlacement="bottom"
-      attachments={makeAttachments({ items: attachmentItems })}
+      attachments={{ ...makeAttachments(), items: attachmentItems }}
       history={baseHistory}
       submission={makeSubmission({ isRunning: running, onStop: noop })}
       compactBeforeSend={compactBeforeSend}

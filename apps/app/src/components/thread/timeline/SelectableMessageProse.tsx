@@ -1,6 +1,6 @@
 import { isIOSWebKit } from "@/lib/ios-webkit";
 import { selectionClipboard } from "@/lib/markdown-clipboard";
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, type ReactNode } from "react";
 
 export interface SelectionAnchorPoint {
   x: number;
@@ -539,10 +539,6 @@ function handleSharedPointerCancel(): void {
   scheduleSharedReport();
 }
 
-function handleSharedKeyUp(): void {
-  scheduleSharedReport();
-}
-
 export function readSelectedMessageMarkdown(): string | null {
   const selection = window.getSelection();
   if (!selection || selection.isCollapsed || selection.rangeCount !== 1)
@@ -638,7 +634,6 @@ function attachSharedDocumentListeners(): void {
   });
   document.addEventListener("mouseup", handleSharedPointerRelease);
   document.addEventListener("selectionchange", handleSharedSelectionChange);
-  document.addEventListener("keyup", handleSharedKeyUp);
   document.addEventListener("copy", handleSharedCopy);
 }
 
@@ -648,7 +643,6 @@ function detachSharedDocumentListeners(): void {
   document.removeEventListener("pointercancel", handleSharedPointerCancel);
   document.removeEventListener("mouseup", handleSharedPointerRelease);
   document.removeEventListener("selectionchange", handleSharedSelectionChange);
-  document.removeEventListener("keyup", handleSharedKeyUp);
   document.removeEventListener("copy", handleSharedCopy);
 }
 
@@ -687,7 +681,9 @@ export function SelectableMessageProse({
 }: SelectableMessageProseProps) {
   const nodeRef = useRef<HTMLDivElement>(null);
   const onSelectRef = useRef(onSelect);
-  onSelectRef.current = onSelect;
+  useLayoutEffect(() => {
+    onSelectRef.current = onSelect;
+  });
 
   useEffect(() => {
     if (typeof window === "undefined") return;

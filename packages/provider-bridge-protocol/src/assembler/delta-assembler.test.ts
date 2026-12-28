@@ -36,6 +36,85 @@ function bashOpen(providerItemId: string): ThreadDelta {
 }
 
 describe("delta assembler", () => {
+  it("derives item ids from the provider's item ids when the host asks for stable ids", () => {
+    const stable = (): DeltaAssembler =>
+      createDeltaAssembler({
+        providerId: "pi",
+        textDeltaFlushMs: 0,
+        stableItemId: (threadId, providerItemId) =>
+          `stable:${threadId}:${providerItemId}`,
+      });
+    const deltas: ThreadDelta[] = [
+      { kind: "turn.open" },
+      bashOpen("call-1"),
+      {
+        kind: "item.textDelta",
+        key: { providerItemId: "message-1" },
+        channel: "agentMessage",
+        text: "hello",
+      },
+    ];
+    const first = assemble(stable(), ...deltas);
+    const second = assemble(stable(), ...deltas);
+    const itemIds = (events: ThreadEvent[]): string[] =>
+      events.flatMap((event) =>
+        event.type === "item/started" ? [event.item.id] : [],
+      );
+    expect(itemIds(first)).toEqual([
+      "stable:thr_1:call-1",
+      "stable:thr_1:message-1",
+    ]);
+    expect(itemIds(second)).toEqual(itemIds(first));
+  });
+
+  it("adopts a turn that is already open instead of starting another", () => {
+    const assembler = createAssembler();
+    assembler.adoptOpenTurn(THREAD_ID, "turn-before-restart");
+    expect(assembler.getOpenTurnId(THREAD_ID)).toBe("turn-before-restart");
+
+    const events = assemble(
+      assembler,
+      { kind: "input.accepted", clientRequestId: CREQ },
+      { kind: "turn.open" },
+      { kind: "turn.boundary", status: "completed" },
+    );
+    expect(events.map((event) => event.type)).toEqual([
+      "turn/input/accepted",
+      "turn/completed",
+    ]);
+    expect(events.map((event) => event.scope)).toEqual([
+      turnScope("turn-before-restart"),
+      turnScope("turn-before-restart"),
+    ]);
+    expect(assembler.getOpenTurnId(THREAD_ID)).toBeUndefined();
+  });
+
+  it("attaches what comes between turns to the last turn, also one adopted from before a restart", () => {
+    const assembler = createAssembler();
+    expect(assembler.getLastTurnId(THREAD_ID)).toBeUndefined();
+    expect(assemble(assembler, { kind: "context.compacted" })).toEqual([]);
+
+    assembler.adoptLastTurn(THREAD_ID, "turn-before-restart");
+    expect(assembler.getLastTurnId(THREAD_ID)).toBe("turn-before-restart");
+    expect(assembler.getOpenTurnId(THREAD_ID)).toBeUndefined();
+    const between = assemble(assembler, { kind: "context.compacted" });
+    expect(between.map((event) => [event.type, event.scope])).toEqual([
+      ["thread/compacted", turnScope("turn-before-restart")],
+    ]);
+
+    const next = assemble(
+      assembler,
+      { kind: "turn.open" },
+      { kind: "turn.boundary", status: "completed" },
+    );
+    expect(next.map((event) => event.type)).toEqual([
+      "turn/started",
+      "turn/completed",
+    ]);
+    expect(assembler.getLastTurnId(THREAD_ID)).not.toBe("turn-before-restart");
+    expect(assembler.getLastTurnId(THREAD_ID)).toBeDefined();
+  });
+
   it("queues accepted input and drains it right after turn/started", () => {
     const assembler = createAssembler();
     expect(
@@ -980,6 +1059,60 @@ describe("delta assembler", () => {
     expect(assembler.getOpenTurnId("thr_a")).toBe(turnIdOf(a[0]));
     expect(assembler.getOpenTurnId("thr_b")).toBe(turnIdOf(b[0]));
   });
+
+  it("starts and assembles turns for more concurrent threads than its idle-state cap", () => {
+    const assembler = createAssembler();
+    const threadIds = Array.from({ length: 300 }, (_, index) => `thr_${index}`);
+    const assistantKey = { channel: "assistant" };
+    for (const threadId of threadIds) {
+      const started = assembler.assemble({
+        threadId,
+        deltas: [{ kind: "turn.open" }],
+      });
+      expect(started.map((event) => event.type)).toEqual(["turn/started"]);
+      assembler.assemble({
+        threadId,
+        deltas: [
+          {
+            kind: "item.textDelta",
+            key: assistantKey,
+            channel: "agentMessage",
+            text: `hello ${threadId}`,
+          },
+        ],
+      });
+    }
+    for (const threadId of threadIds) {
+      const settled = assembler.assemble({
+        threadId,
+        deltas: [
+          {
+            kind: "item.textClose",
+            key: assistantKey,
+            channel: "agentMessage",
+          },
+          { kind: "turn.boundary", status: "completed" },
+        ],
+      });
+      expect(settled).toEqual([
+        expect.objectContaining({
+          type: "item/completed",
+          item: expect.objectContaining({ text: `hello ${threadId}` }),
+        }),
+        expect.objectContaining({ type: "turn/completed" }),
+      ]);
+    }
+
+    assembler.assemble({
+      threadId: "thr_new",
+      deltas: [{ kind: "turn.open" }],
+    });
+    expect(assembler.getLastTurnId("thr_0")).toBeUndefined();
+    expect(assembler.getLastTurnId("thr_44")).toBeUndefined();
+    expect(assembler.getLastTurnId("thr_45")).toBeDefined();
+    expect(assembler.getLastTurnId("thr_299")).toBeDefined();
+    expect(assembler.getOpenTurnId("thr_new")).toBeDefined();
+  });
 });
 
 describe("delta assembler (keyed provider turns)", () => {
@@ -1714,6 +1847,114 @@ describe("delta assembler grammar v3 core kinds", () => {
     });
   });
 
+  it.each([1023, 1024])(
+    "links a final message to its open delegation after %i unrelated completions",
+    (count) => {
+      const assembler = createAssembler();
+      assemble(assembler, { kind: "turn.open" });
+      const [started] = assemble(assembler, {
+        kind: "item.open",
+        key: { providerItemId: "review" },
+        item: {
+          type: "delegation",
+          childRef: "reviewer",
+          label: "Review",
+          background: false,
+        },
+      });
+      const delegationId = itemOf(started)?.id;
+      expect(delegationId).toBeDefined();
+
+      for (let i = 0; i < count; i++) {
+        assemble(assembler, {
+          kind: "item.textClose",
+          key: { providerItemId: `note-${i}` },
+          channel: "agentMessage",
+          text: "Update",
+        });
+      }
+
+      const [reply] = assemble(assembler, {
+        kind: "item.textClose",
+        key: { providerItemId: "verdict", parentRef: "review" },
+        channel: "agentMessage",
+        text: "Looks good",
+      });
+      expect(reply).toMatchObject({
+        type: "item/completed",
+        item: { type: "agentMessage", parentToolCallId: delegationId },
+      });
+    },
+  );
+
+  it("retains both ID lookups for open items but bounds history after turn cleanup", () => {
+    const assembler = createAssembler();
+    assemble(
+      assembler,
+      { kind: "turn.open" },
+      bashOpen("first"),
+      bashOpen("first"),
+    );
+    const firstId = assembler.getBbItemId(THREAD_ID, "first") ?? "";
+    for (let i = 0; i < 1024; i++) {
+      assemble(assembler, bashOpen(`parallel-${i}`));
+    }
+    expect(assembler.getBbItemId(THREAD_ID, "first")).toBe(firstId);
+    expect(assembler.getProviderItemId(THREAD_ID, firstId)).toBe("first");
+
+    assemble(assembler, { kind: "turn.boundary", status: "completed" });
+    expect(assembler.getBbItemId(THREAD_ID, "first")).toBeUndefined();
+    expect(assembler.getProviderItemId(THREAD_ID, firstId)).toBeUndefined();
+    expect(assembler.getBbItemId(THREAD_ID, "parallel-1023")).toBeDefined();
+  });
+
+  it("keeps a background delegation across turns and releases its mapping after completion", () => {
+    const assembler = createAssembler();
+    const item: DeltaItemShape = {
+      type: "delegation",
+      childRef: "worker",
+      label: "Review",
+      background: true,
+    };
+    const key = { providerItemId: "background" };
+    assemble(
+      assembler,
+      { kind: "turn.open" },
+      { kind: "item.open", key, item },
+      { kind: "turn.boundary", status: "completed" },
+      { kind: "turn.open" },
+    );
+    const id = assembler.getBbItemId(THREAD_ID, key.providerItemId);
+    expect(id).toBeDefined();
+    function fillHistory(prefix: string) {
+      for (let index = 0; index < 1024; index++) {
+        assemble(assembler, {
+          kind: "item.textClose",
+          key: { providerItemId: prefix + index },
+          channel: "agentMessage",
+          text: "Update",
+        });
+      }
+    }
+    fillHistory("during");
+    expect(assembler.getBbItemId(THREAD_ID, key.providerItemId)).toBe(id);
+    const [closed] = assemble(assembler, {
+      kind: "item.close",
+      key,
+      item,
+      status: "completed",
+    });
+    expect(closed).toMatchObject({
+      type: "item/delegation/completed",
+      item: { id },
+    });
+    fillHistory("after");
+    expect(
+      assembler.getBbItemId(THREAD_ID, key.providerItemId),
+    ).toBeUndefined();
+    expect(assembler.getProviderItemId(THREAD_ID, id!)).toBeUndefined();
+  });
+
   it("settles a foreground delegation through the turn-scoped item/completed", () => {
     const assembler = createAssembler();
     assemble(assembler, { kind: "turn.open" });
@@ -2089,6 +2330,71 @@ describe("delta assembler background tasks and progress policy", () => {
           id: itemId,
           familyId: "wf-1",
           status: "completed",
+          taskStatus: "completed",
+        }),
+      }),
+    ]);
+  });
+
+  it("gives a task that a new assembler first hears of by its progress the id it was opened with, under the call it hangs from, when the host asks for stable ids", () => {
+    const stable = (): DeltaAssembler =>
+      createDeltaAssembler({
+        providerId: "pi",
+        stableItemId: (threadId, providerItemId) =>
+          `stable:${threadId}:${providerItemId}`,
+      });
+    const key = { providerItemId: "job:j_1", parentRef: "tool:call-1" };
+    const script = taskShape({
+      familyId: "j_1",
+      taskType: "local_script",
+      stoppable: true,
+      script: { jobId: "j_1", currentCall: "bash {}", outputBytes: 4 },
+    });
+    const before = stable();
+    const [opened] = assemble(
+      before,
+      { kind: "turn.open" },
+      { kind: "item.open", key, item: script },
+    ).filter((event) => event.type === "item/started");
+
+    const after = stable();
+    const progress = assemble(after, {
+      kind: "item.progress",
+      key,
+      snapshot: script,
+      flush: true,
+    });
+    const closed = assemble(after, {
+      kind: "item.close",
+      key,
+      status: "completed",
+      item: { ...script, status: "completed", taskStatus: "completed" },
+    });
+    expect(opened).toMatchObject({
+      item: {
+        id: "stable:thr_1:job:j_1",
+        parentToolCallId: "stable:thr_1:tool:call-1",
+        script: { jobId: "j_1", currentCall: "bash {}", outputBytes: 4 },
+      },
+    });
+    expect(progress).toEqual([
+      expect.objectContaining({
+        type: "item/backgroundTask/progress",
+        scope: threadScope(),
+        item: expect.objectContaining({
+          id: "stable:thr_1:job:j_1",
+          parentToolCallId: "stable:thr_1:tool:call-1",
+          taskType: "local_script",
+          stoppable: true,
+          script: { jobId: "j_1", currentCall: "bash {}", outputBytes: 4 },
+        }),
+      }),
+    ]);
+    expect(closed).toEqual([
+      expect.objectContaining({
+        type: "item/backgroundTask/completed",
+        item: expect.objectContaining({
+          id: "stable:thr_1:job:j_1",
           taskStatus: "completed",
         }),
       }),

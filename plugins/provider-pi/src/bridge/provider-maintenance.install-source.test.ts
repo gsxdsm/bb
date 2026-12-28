@@ -8,7 +8,7 @@ import {
 } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { experimental_npmGlobalInstallCommand as npmGlobalInstallCommand } from "@get-bb/plugin-sdk/provider-bridge";
+import { npmGlobalInstallCommand } from "@get-bb/plugin/provider-bridge";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const probeState = vi.hoisted(() => ({
@@ -17,26 +17,24 @@ const probeState = vi.hoisted(() => ({
   version: "1.4.0",
 }));
 
-vi.mock("@get-bb/plugin-sdk/provider-bridge", async (importOriginal) => {
+vi.mock("@get-bb/plugin/provider-bridge", async (importOriginal) => {
   const original =
-    await importOriginal<typeof import("@get-bb/plugin-sdk/provider-bridge")>();
+    await importOriginal<typeof import("@get-bb/plugin/provider-bridge")>();
   return {
     ...original,
-    experimental_commandOutput: vi.fn(async () => null),
-    experimental_npmLatestVersion: vi.fn(async () => "1.5.0"),
-    experimental_probeNpmGlobalPackage: vi.fn(async () => ({
+    commandOutput: vi.fn(async () => null),
+    npmLatestVersion: vi.fn(async () => "1.5.0"),
+    probeNpmGlobalPackage: vi.fn(async () => ({
       npmBin: probeState.npmBin,
       npmGlobalPackageVersion: null,
     })),
-    experimental_resolveExecutablePath: vi.fn(
-      async () => probeState.executablePath,
-    ),
+    resolveExecutablePath: vi.fn(async () => probeState.executablePath),
   };
 });
 
-vi.mock("@get-bb/plugin-sdk/process", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@get-bb/plugin-sdk/process")>()),
-  experimental_execHostFile: vi.fn(async () => ({
+vi.mock("@get-bb/plugin/process", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@get-bb/plugin/process")>()),
+  execHostFile: vi.fn(async () => ({
     stdout: `${probeState.version}\n`,
     stderr: "",
   })),
@@ -90,8 +88,8 @@ async function managedInstall(layout = "releases-v1") {
 }
 
 async function offeredUpdate() {
-  const status = await getPiProviderInstallationStatus();
-  const run = await getPiProviderInstallationRun("update");
+  const status = await getPiProviderInstallationStatus(process.env, true);
+  const run = await getPiProviderInstallationRun(process.env, "update");
   return {
     action: status.installAction,
     command: run.available ? run.command : null,
@@ -164,11 +162,11 @@ describe("Pi provider update command by install source", () => {
     probeState.executablePath = install.launcher;
     probeState.version = "0.83.0";
 
-    expect(await getPiInstallGate()).toMatchObject({
+    expect(await getPiInstallGate(process.env)).toMatchObject({
       ok: false,
       status: "unsupported_version",
       statusMessage:
-        "Pi 0.83.0 is older than the supported minimum 0.84.0. Update Pi to 0.84.0 or newer: pi update --self",
+        "Pi 0.83.0 is older than the supported minimum 0.84.3. Update Pi to 0.84.3 or newer: pi update --self",
     });
   });
 });

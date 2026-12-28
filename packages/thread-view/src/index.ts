@@ -36,6 +36,8 @@ export type {
   TimelineTitleSegmentAccent,
   TimelineTitleTone,
 } from "./timeline-row-title.js";
+export { isProviderInputRow } from "./provider-input-row.js";
+export { TIMELINE_PROJECTION_VERSION } from "./timeline-projection-version.js";
 export { THREAD_TIMELINE_EXCLUDED_EVENT_TYPES } from "./timeline-noise-events.js";
 export {
   extractShellCommandFromString,
@@ -44,18 +46,19 @@ export {
 } from "./tool-call-parsing.js";
 export { formatShellCommandForDisplay } from "./shell-command-display.js";
 export {
-  getFileChangeAction,
-  getFileChangeDiffLines,
-  isPlainFileContentDiff,
-} from "./file-change-summary.js";
-export type { FileChangeAction } from "./file-change-summary.js";
-export {
   buildThreadTimelineFromEvents,
   buildThreadTimelineFromProjection,
+  type ThreadTimelineLiveStatus,
   projectThreadTimelineEvents,
   startThreadTimelineProjectionFold,
   buildThreadTimelineTurnDetailsFromEvents,
+  collectSteerRequestSettlements,
+  type SteerRequestSettlement,
 } from "./build-thread-timeline.js";
+export {
+  ThreadTimelineProjector,
+  type ThreadTimelineProjectorOptions,
+} from "./timeline-projector.js";
 export { extractThreadTimelineActivePlanTurn } from "./active-prompt-mode-extraction.js";
 export {
   extractThreadExtensionStates,
@@ -63,11 +66,15 @@ export {
   extractThreadSessionOptions,
 } from "./provider-state-extraction.js";
 export { extractThreadTimelineModelFallback } from "./model-fallback-extraction.js";
+export { threadEventJoinsRunningTurn } from "./running-turn-thread-events.js";
 export { extractThreadTimelinePendingTodos } from "./todo-snapshot-extraction.js";
 export type { AcceptedClientRequestContext } from "./accepted-client-request-context.js";
+export { extractThinkingStatusLine } from "./thinking-status-line.js";
 export {
   buildTimelineViewRows,
   createTimelineViewRowsCache,
+  endsInRollUpStep,
+  trailingRollUpReasoningRow,
 } from "./timeline-view.js";
 export type {
   BuildTimelineViewRowsOptions,
@@ -91,8 +98,3 @@ export {
 export type { EventProjection } from "./event-projection.js";
 
 export { extractThreadContextWindowUsage } from "./thread-context-window-usage.js";
-export {
-  isExternalUserBoundaryForTurn,
-  type ExternalUserBoundaryMessage,
-  type ExternalUserBoundaryTurnSpan,
-} from "./external-user-boundaries.js";

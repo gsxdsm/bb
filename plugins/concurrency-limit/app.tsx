@@ -1,29 +1,27 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import {
-  definePluginApp,
-  useRealtime,
-  useRpc,
-  type StandardSchemaV1InferOutput,
-} from "@get-bb/plugin-sdk/app";
+import { useEffect, useRef, useState } from "react";
+import { Shell } from "@get-bb/plugin";
+import { definePlugin, useObserve, useService } from "@get-bb/plugin/app";
+import { ConcurrencyLimit, type ConfigurationView } from "./configuration.js";
 import { Input } from "@/components/ui/input";
+import {
+  SettingsList,
+  SettingsListItem,
+  SettingsListMessage,
+} from "@/components/ui/settings-section";
 import {
   commitGlobalLimitDraft,
   commitHostLimitDraft,
   MAX_LIMIT_VALUE,
   type LimitDraftCommit,
 } from "./limits.js";
-import type { concurrencyLimitRpcContract } from "./server.js";
+import { isNonImeKey } from "@/lib/ime-keyboard";
 
-type ConfigurationView = StandardSchemaV1InferOutput<
-  (typeof concurrencyLimitRpcContract)["getConfiguration"]["output"]
->;
 type ConfigurationInput = Pick<
   ConfigurationView,
   "globalLimit" | "hostOverrides"
 >;
 type SaveState = "idle" | "saving" | "saved" | "error";
 
-const CONFIGURATION_CHANGED_CHANNEL = "configuration-changed";
 const GLOBAL_FIELD = "global";
 
 function errorMessage(error: unknown): string {
@@ -41,52 +39,46 @@ function draftsFor(view: ConfigurationView): Record<string, string> {
 }
 
 function ConcurrencyLimitSettings() {
-  const rpc = useRpc<typeof concurrencyLimitRpcContract>();
+  const limits = useService(ConcurrencyLimit);
+  const snapshot = useObserve(limits.configuration());
   const [view, setView] = useState<ConfigurationView | null>(null);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [saveState, setSaveState] = useState<SaveState>("idle");
   const [error, setError] = useState<string | null>(null);
   const [invalidField, setInvalidField] = useState<string | null>(null);
   const activeRef = useRef(true);
-  const savingRef = useRef(false);
+  const [previous, setPrevious] = useState<typeof snapshot>();
 
-  const applyView = useCallback((next: ConfigurationView) => {
+  function applyView(next: ConfigurationView) {
     setView(next);
     setDrafts(draftsFor(next));
-  }, []);
-
-  const refetch = useCallback(() => {
-    if (savingRef.current) return;
-    void rpc.call("getConfiguration").then(
-      (configuration) => {
-        if (!activeRef.current || savingRef.current) return;
-        applyView(configuration);
-        setError(null);
-        setSaveState("saved");
-      },
-      (loadError: unknown) => {
-        if (!activeRef.current) return;
-        setError(errorMessage(loadError));
-        setSaveState("error");
-      },
-    );
-  }, [applyView, rpc]);
+  }
 
   useEffect(() => {
     activeRef.current = true;
-    refetch();
     return () => {
       activeRef.current = false;
     };
-  }, [refetch]);
-  useRealtime(CONFIGURATION_CHANGED_CHANNEL, refetch);
+  }, []);
+  if (snapshot !== previous) {
+    setPrevious(snapshot);
+    if (saveState !== "saving") {
+      if (snapshot.status === "ready") {
+        applyView(snapshot.data);
+        setSaveState("saved");
+        setError(null);
+      } else if (snapshot.status === "error") {
+        setSaveState("error");
+        setError(errorMessage(snapshot.error));
+      }
+    }
+  }
 
   async function save(next: ConfigurationInput): Promise<void> {
-    savingRef.current = true;
     setSaveState("saving");
     setError(null);
     try {
-      const saved = await rpc.call("setConfiguration", next);
+      const saved = await limits.update(next);
       if (!activeRef.current) return;
       applyView(saved);
       setSaveState("saved");
@@ -94,8 +86,6 @@ function ConcurrencyLimitSettings() {
       if (!activeRef.current) return;
       setError(errorMessage(saveError));
       setSaveState("error");
-    } finally {
-      savingRef.current = false;
     }
   }
 
@@ -130,16 +120,11 @@ function ConcurrencyLimitSettings() {
 
   if (view === null) {
     return (
-      <p
-        className={
-          error === null
-            ? "text-sm text-muted-foreground"
-            : "text-sm text-destructive"
-        }
-        role={error === null ? "status" : "alert"}
-      >
-        {error ?? "Loading limits…"}
-      </p>
+      <SettingsList>
+        <SettingsListMessage tone={error === null ? "muted" : "error"}>
+          {error ?? "Loading limits…"}
+        </SettingsListMessage>
+      </SettingsList>
     );
   }
 
@@ -148,91 +133,76 @@ function ConcurrencyLimitSettings() {
 
   return (
     <div className="w-full space-y-5">
-      <div className="flex items-start justify-between gap-6 pr-2">
-        <div className="min-w-0">
-          <h3 className="text-sm font-medium text-foreground">Overall limit</h3>
-          <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-            Leave blank for no overall limit. Use 0 to pause new work.
-          </p>
-        </div>
-        <Input
-          aria-label="Overall thread limit"
-          aria-invalid={invalidField === GLOBAL_FIELD}
-          className="w-28 shrink-0"
-          disabled={disabled}
-          inputMode="numeric"
-          max={MAX_LIMIT_VALUE}
-          min={0}
-          placeholder="Unlimited"
-          step={1}
-          type="number"
-          value={drafts[GLOBAL_FIELD] ?? ""}
-          onBlur={commitGlobal}
-          onChange={(event) => changeDraft(GLOBAL_FIELD, event.target.value)}
-          onKeyDown={(event) => {
-            if (event.key === "Enter") event.currentTarget.blur();
-          }}
+      <SettingsList>
+        <SettingsListItem
+          title="Overall limit"
+          description="Leave blank for no overall limit. Use 0 to pause new work."
+          control={
+            <Input
+              aria-label="Overall thread limit"
+              aria-invalid={invalidField === GLOBAL_FIELD}
+              className="w-28"
+              disabled={disabled}
+              inputMode="numeric"
+              max={MAX_LIMIT_VALUE}
+              min={0}
+              placeholder="Unlimited"
+              step={1}
+              type="number"
+              value={drafts[GLOBAL_FIELD] ?? ""}
+              onBlur={commitGlobal}
+              onChange={(event) =>
+                changeDraft(GLOBAL_FIELD, event.target.value)
+              }
+              onKeyDown={(event) => {
+                if (isNonImeKey(event, "Enter")) event.currentTarget.blur();
+              }}
+            />
+          }
         />
-      </div>
+      </SettingsList>
 
-      <div className="border-t border-border/60 pt-4">
-        <h3 className="text-sm font-medium text-foreground">Host limits</h3>
-        <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-          Auto allows one thread per available processor.
-        </p>
-
-        <div className="ml-2 mt-2 border-l border-border/60 pl-2">
-          {view.hosts.length === 0 ? (
-            <p className="px-2 py-2 text-sm text-muted-foreground">
-              No hosts available.
-            </p>
-          ) : (
-            <div className="space-y-1">
-              {view.hosts.map((host) => (
-                <div
-                  key={host.id}
-                  className="flex min-h-14 items-center gap-3 rounded-md px-2 py-2"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="truncate text-sm font-medium text-foreground">
-                      {host.name}
-                    </div>
-                    <div className="text-xs text-muted-foreground">
-                      {host.status === "disconnected"
-                        ? host.availableParallelism === null
-                          ? "Offline"
-                          : `${host.availableParallelism} processors · Offline`
-                        : host.availableParallelism === null
-                          ? "Detecting processors…"
-                          : `${host.availableParallelism} processors`}
-                    </div>
-                  </div>
-                  <Input
-                    aria-label={`${host.name} thread limit`}
-                    aria-invalid={invalidField === host.id}
-                    className="w-28 shrink-0"
-                    disabled={disabled}
-                    inputMode="numeric"
-                    max={MAX_LIMIT_VALUE}
-                    min={0}
-                    placeholder={`Auto (${host.automaticLimit})`}
-                    step={1}
-                    type="number"
-                    value={drafts[host.id] ?? ""}
-                    onBlur={() => commitHost(host.id)}
-                    onChange={(event) =>
-                      changeDraft(host.id, event.target.value)
-                    }
-                    onKeyDown={(event) => {
-                      if (event.key === "Enter") event.currentTarget.blur();
-                    }}
-                  />
-                </div>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
+      <SettingsList
+        title="Host limits"
+        description="Auto allows one thread per available processor."
+      >
+        {view.hosts.length === 0 ? (
+          <SettingsListMessage>No hosts available.</SettingsListMessage>
+        ) : (
+          view.hosts.map((host) => (
+            <SettingsListItem
+              key={host.id}
+              title={host.name}
+              meta={[
+                host.availableParallelism === null
+                  ? host.status !== "disconnected" && "Detecting processors…"
+                  : `${host.availableParallelism} processors`,
+                host.status === "disconnected" && "Offline",
+              ]}
+              control={
+                <Input
+                  aria-label={`${host.name} thread limit`}
+                  aria-invalid={invalidField === host.id}
+                  className="w-28"
+                  disabled={disabled}
+                  inputMode="numeric"
+                  max={MAX_LIMIT_VALUE}
+                  min={0}
+                  placeholder={`Auto (${host.automaticLimit})`}
+                  step={1}
+                  type="number"
+                  value={drafts[host.id] ?? ""}
+                  onBlur={() => commitHost(host.id)}
+                  onChange={(event) => changeDraft(host.id, event.target.value)}
+                  onKeyDown={(event) => {
+                    if (isNonImeKey(event, "Enter")) event.currentTarget.blur();
+                  }}
+                />
+              }
+            />
+          ))
+        )}
+      </SettingsList>
 
       <div className="flex min-h-5 justify-end" aria-live="polite">
         {invalidField !== null ? (
@@ -253,9 +223,12 @@ function ConcurrencyLimitSettings() {
   );
 }
 
-export default definePluginApp((app) => {
-  app.slots.settingsSection({
-    id: "configuration",
-    component: ConcurrencyLimitSettings,
-  });
+export default definePlugin({
+  inject: [Shell, ConcurrencyLimit],
+  apply(ctx) {
+    ctx.shell.settingsSection.add({
+      id: "configuration",
+      component: ConcurrencyLimitSettings,
+    });
+  },
 });

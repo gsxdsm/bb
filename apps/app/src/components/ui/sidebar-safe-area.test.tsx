@@ -3,8 +3,12 @@
 import { cleanup, render } from "@testing-library/react";
 import { CompactViewportOverrideProvider } from "@bb/shared-ui/hooks/use-compact-viewport";
 import { compile } from "tailwindcss";
-import { afterEach, expect, it } from "vitest";
-import { Sidebar, SidebarProvider } from "./sidebar";
+import { afterEach, beforeAll, expect, it } from "vitest";
+import { preloadSidebarMobile, Sidebar, SidebarProvider } from "./sidebar";
+
+beforeAll(async () => {
+  await preloadSidebarMobile();
+});
 
 afterEach(cleanup);
 
@@ -41,7 +45,7 @@ it.each([
       expect(computed.paddingLeft).toBe(`${left}px`);
       expect(computed.paddingTop).toBe("20px");
       expect(computed.paddingBottom).toBe("30px");
-      expect(computed.paddingRight).toBe(`${compact ? right : 0}px`);
+      expect(computed.paddingRight).toBe("0px");
     } finally {
       style.remove();
     }

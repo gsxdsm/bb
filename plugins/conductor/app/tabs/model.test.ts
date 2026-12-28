@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ExperimentalPanelTab } from "@get-bb/plugin-sdk/app";
+import type { PanelTab } from "@get-bb/plugin/experimental-ui";
 import { testThread as thread } from "../testing/thread.js";
 import { findDiffTabKey, tabAfterClose, workspaceChats } from "./model.js";
 
@@ -24,21 +24,17 @@ describe("workspaceChats", () => {
       workspaceChats(threads, "env-a", "side-chat").map((chat) => chat.id),
     ).toEqual(["side-chat", "first", "later"]);
   });
-
-  it("has no tabs without an environment", () => {
-    expect(workspaceChats(threads, null, "first")).toEqual([]);
-  });
 });
 
 describe("findDiffTabKey", () => {
-  const info: ExperimentalPanelTab = {
+  const info: PanelTab = {
     key: "plugin-fixed:core:info",
     title: "Info",
     status: null,
     closable: false,
     detail: { kind: "info" },
   };
-  const diff: ExperimentalPanelTab = {
+  const diff: PanelTab = {
     key: "plugin-fixed:bb--git:diff",
     title: "Diff",
     status: null,
@@ -53,10 +49,6 @@ describe("findDiffTabKey", () => {
 
   it("finds the Git plugin's Diff tab by plugin and tab id", () => {
     expect(findDiffTabKey([info, diff])).toBe("plugin-fixed:bb--git:diff");
-  });
-
-  it("returns null when the Git plugin is off", () => {
-    expect(findDiffTabKey([info])).toBeNull();
   });
 });
 

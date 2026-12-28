@@ -28,6 +28,8 @@ vi.mock("node:fs/promises", () => ({
         JSON.stringify({
           oauthAccount: {
             accountUuid: "4f6c1d2e-8a9b-4c3d-9e1f-2a3b4c5d6e7f",
+            organizationType: "claude_pro",
+            organizationRateLimitTier: "default_claude_ai",
           },
         }),
       );
@@ -35,12 +37,10 @@ vi.mock("node:fs/promises", () => ({
   },
 }));
 
-vi.mock("@get-bb/plugin-sdk/provider-bridge", async (importOriginal) => ({
-  ...(await importOriginal<
-    typeof import("@get-bb/plugin-sdk/provider-bridge")
-  >()),
-  experimental_resolveExecutablePath: () => Promise.resolve("/test/claude"),
-  experimental_readCliVersion: () => Promise.resolve("2.1.317"),
+vi.mock("@get-bb/plugin/provider-bridge", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@get-bb/plugin/provider-bridge")>()),
+  resolveExecutablePath: () => Promise.resolve("/test/claude"),
+  readCliVersion: () => Promise.resolve("2.1.317"),
 }));
 
 import {
@@ -50,7 +50,7 @@ import {
 
 const signedIn: AccountInfo = {
   email: "claude@example.com",
-  subscriptionType: "Claude Ultra",
+  subscriptionType: "max",
   apiProvider: "firstParty",
 };
 const signedOut: AccountInfo = {
@@ -79,13 +79,13 @@ describe("Claude Code account status", () => {
     const profile = path.resolve("/profiles/work");
     vi.stubEnv("CLAUDE_CONFIG_DIR", profile);
 
-    expect(await getClaudeProviderUsage()).toEqual({
+    expect(await getClaudeProviderUsage(process.env)).toEqual({
       supported: true,
       usage: {
         status: "ok",
         accountEmail: "claude@example.com",
-        planLabel: "Ultra",
-        plan: { id: "ultra", multiplier: null },
+        planLabel: "Pro",
+        plan: { id: "pro", multiplier: null },
         windows: [
           {
             kind: "five-hour",
@@ -100,36 +100,76 @@ describe("Claude Code account status", () => {
     expect(state.files).toEqual([path.join(profile, ".claude.json")]);
   });
 
-  it.each([
-    ["Claude Code has no usable login", signedOut, true],
-    ["plan limits do not apply to the login", signedIn, false],
-  ])(
-    "reports usage as signed out when %s",
-    async (_case, account, rateLimitsAvailable) => {
-      state.account = account;
+  it.each([true, false])(
+    "reports usage as signed out when Claude Code has no usable login (rate limits available: %s)",
+    async (rateLimitsAvailable) => {
+      state.account = signedOut;
       state.usage = {
         rate_limits_available: rateLimitsAvailable,
         rate_limits: null,
       };
 
-      expect(await getClaudeProviderUsage()).toEqual({
+      expect(await getClaudeProviderUsage(process.env)).toEqual({
         supported: true,
         usage: { status: "unauthenticated" },
       });
     },
   );
 
+  it.each([
+    [
+      "a long-lived OAuth token",
+      {
+        email: "claude@example.com",
+        subscriptionType: "max",
+        tokenSource: "CLAUDE_CODE_OAUTH_TOKEN",
+        apiProvider: "firstParty",
+      },
+      { accountEmail: "claude@example.com", planLabel: "Max" },
+    ],
+    [
+      "an API key",
+      { tokenSource: "none", apiKeySource: "ANTHROPIC_API_KEY" },
+      { accountEmail: null, planLabel: null },
+    ],
+    [
+      "a cloud provider",
+      { apiProvider: "bedrock" },
+      { accountEmail: null, planLabel: null },
+    ],
+  ] satisfies [
+    string,
+    AccountInfo,
+    { accountEmail: string | null; planLabel: string | null },
+  ][])(
+    "does not ask to sign in when Claude Code is signed in with %s that cannot read plan usage",
+    async (_case, account, accountFields) => {
+      state.account = account;
+      state.usage = { rate_limits_available: false, rate_limits: null };
+
+      expect(await getClaudeProviderUsage(process.env)).toEqual({
+        supported: true,
+        usage: {
+          status: "error",
+          message:
+            "Claude Code is signed in with an API key, a cloud provider or a `claude setup-token` token, which cannot read plan usage.",
+          ...accountFields,
+        },
+      });
+    },
+  );
+
   it("reports health from the account Claude Code signs in with", async () => {
-    expect(await getClaudeProviderHealth()).toMatchObject({
+    expect(await getClaudeProviderHealth(process.env)).toMatchObject({
       health: {
         status: "ready",
         accountEmail: "claude@example.com",
-        planLabel: "Ultra",
+        planLabel: "Pro",
       },
     });
 
     state.account = signedOut;
-    expect(await getClaudeProviderHealth()).toMatchObject({
+    expect(await getClaudeProviderHealth(process.env)).toMatchObject({
       health: { status: "unauthenticated", accountEmail: null },
     });
   });

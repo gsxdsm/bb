@@ -37,40 +37,48 @@ const rootComposeStoredProjectIdAtom = atomWithStorage<string | null>(
 const rootComposeProjectChosenAtom = atom(false);
 const rootComposeProjectIdAtom = atom(
   (get) => get(rootComposeStoredProjectIdAtom) ?? PERSONAL_PROJECT_ID,
-  (_get, set, projectId: string) => {
+  (get, set, projectId: string) => {
+    if (get(rootComposeProjectIdAtom) !== projectId) {
+      set(rootComposeReuseEnvironmentAtom, null);
+    }
     set(rootComposeProjectChosenAtom, true);
     set(rootComposeStoredProjectIdAtom, projectId);
   },
 );
 
+function createImportedProjectDefault(store: ReturnType<typeof useStore>) {
+  let lastDefault: string | null = null;
+  return (projectId: string) => {
+    if (
+      store.get(rootComposeStoredProjectIdAtom) !== lastDefault ||
+      store.get(rootComposeProjectChosenAtom)
+    )
+      return;
+    store.set(rootComposeStoredProjectIdAtom, projectId);
+    lastDefault = projectId;
+  };
+}
+
 export function useImportedProjectDefault() {
   const store = useStore();
   useAtomValue(rootComposeStoredProjectIdAtom);
-  return useMemo(() => {
-    let lastDefault: string | null = null;
-    return (projectId: string) => {
-      if (
-        store.get(rootComposeStoredProjectIdAtom) !== lastDefault ||
-        store.get(rootComposeProjectChosenAtom)
-      )
-        return;
-      store.set(rootComposeStoredProjectIdAtom, projectId);
-      lastDefault = projectId;
-    };
-  }, [store]);
+  return useMemo(() => createImportedProjectDefault(store), [store]);
 }
 
 const rootComposeReuseEnvironmentAtom = atomWithStorage<string | null>(
   "bb.root-compose.reuse-environment",
   null,
-  createTabScopedStorage<string | null>({
-    parse: (storedValue) =>
-      storedValue !== null &&
-      parseEnvironmentValue(storedValue)?.type === "reuse"
-        ? storedValue
-        : null,
-    serialize: (value) => value ?? "",
-  }),
+  createTabScopedStorage<string | null>(
+    {
+      parse: (storedValue) =>
+        storedValue !== null &&
+        parseEnvironmentValue(storedValue)?.type === "reuse"
+          ? storedValue
+          : null,
+      serialize: (value) => value ?? "",
+    },
+    { persistInitialValue: true },
+  ),
   { getOnInit: true },
 );
 
@@ -110,6 +118,13 @@ export function useRootComposePlacement() {
 
 export function useRootComposeProjectId() {
   return useAtom(rootComposeProjectIdAtom);
+}
+
+export function selectRootComposeProject(
+  store: ReturnType<typeof useStore>,
+  projectId: string,
+): void {
+  store.set(rootComposeProjectIdAtom, projectId);
 }
 
 export function useSetRootComposeProjectId() {

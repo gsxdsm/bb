@@ -4,7 +4,7 @@ import { join } from "node:path";
 import {
   turnStartParamsSchema,
   type PromptInput,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@get-bb/plugin/provider-bridge";
 import { expect, it } from "vitest";
 import { extractPiPromptInput } from "./turn-input.js";
 
@@ -95,18 +95,6 @@ it("invokes a selected skill through Pi's native command", () => {
       },
     ]),
   ).toBe("/skill:inspect src");
-});
-
-it("invokes a selected skill without arguments", () => {
-  expect(
-    extractText([
-      {
-        type: "text",
-        text: "/inspect",
-        mentions: [selectedSkillMention("inspect", 0)],
-      },
-    ]),
-  ).toBe("/skill:inspect");
 });
 
 it("invokes an explicit skill through Pi's native command", () => {

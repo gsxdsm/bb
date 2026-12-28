@@ -15,17 +15,20 @@ import {
 import { createThread } from "../../src/data/threads.js";
 import { createMigratedConnection } from "../../src/testing.js";
 
+import { getOwnerUserId } from "../../src/data/users.js";
 const RETRY_DELAYS_MS = [10, 20] as const;
 
 function setup() {
   const db = createMigratedConnection();
   const thread = createThread(db, noopNotifier, {
+    createdByUserId: getOwnerUserId(db),
     projectId: PERSONAL_PROJECT_ID,
     providerId: "codex",
     status: "idle",
   });
   const queue = (waitingOn: QueuedMessageWaitingOn | null, sendAt: number | null) =>
     createQueuedThreadMessage(db, noopNotifier, {
+      senderUserId: null,
       threadId: thread.id,
       content: [{ type: "text", text: "hello", mentions: [] }],
       model: "gpt-5",
@@ -61,12 +64,14 @@ describe("queued message state", () => {
     expect(claimed?.state).toBe("claimed");
 
     const requeued = requeueClaimedQueuedThreadMessages(db, noopNotifier, {
-      claims: [{ id: row.id, claimToken: claimed!.claimToken }],
+            compactFirstDone: false,
+claims: [{ id: row.id, claimToken: claimed!.claimToken }],
       threadId,
       waitingOn: { kind: "plugin", pluginId: "limiter", reason: "full" },
-      sendAt: null,
+      preserveSchedule: false,
+      recheckAt: null,
     });
-    expect(requeued).toMatchObject({
+    expect(requeued[0]).toMatchObject({
       state: "waiting",
       waitHolder: "plugin:limiter",
       claimedAt: null,
@@ -124,7 +129,6 @@ describe("queued message state", () => {
         id: row.id,
         threadId,
         waitingOn: { kind: "thread-busy" },
-        sendAt: null,
       }),
     ).toMatchObject({
       state: "waiting",

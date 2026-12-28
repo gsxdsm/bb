@@ -1,4 +1,4 @@
-import { GIT_PLUGIN_ID } from "@bb/domain";
+import { CORE_PLUGIN_ID, GIT_PLUGIN_ID } from "@bb/domain";
 import { z } from "zod";
 import {
   BB_DESKTOP_BROWSER_MAX_TITLE_LENGTH,
@@ -30,7 +30,9 @@ export const FIXED_PANEL_TABS_IDLE_EXPIRY_MS = 14 * 24 * 60 * 60 * 1000;
 const SECONDARY_PANEL_TAB_ID_ENVIRONMENT_NONE = "none";
 const THREAD_INFO_TAB_ID = "thread-info:thread-info:none";
 const GIT_DIFF_TAB_ID = "git-diff:git-diff:none";
+const LEGACY_CORE_PLUGIN_ID = "core";
 const CORE_GIT_DIFF_TAB_ID = "plugin-fixed:core:diff";
+const LEGACY_CORE_THREAD_INFO_TAB_ID = "plugin-fixed:core:info";
 const NEW_TAB_TAB_ID = "new-tab:new-tab:none";
 
 const environmentFilePreviewSourceSchema: z.ZodType<EnvironmentFilePreviewSource> =
@@ -455,6 +457,7 @@ interface CreatePluginDetailFixedPanelTabArgs {
 
 interface CreatePluginPanelFixedPanelTabArgs {
   actionId: string;
+  key?: string | null;
   paramsJson: string | null;
   pluginId: string;
   title: string;
@@ -583,7 +586,7 @@ function buildAttachmentFilePreviewTabId({
 }
 
 export function createThreadInfoFixedPanelTab(): PluginFixedPanelTab {
-  return createPluginFixedPanelTab({ pluginId: "core", tabId: "info" });
+  return createPluginFixedPanelTab({ pluginId: CORE_PLUGIN_ID, tabId: "info" });
 }
 
 export function createGitDiffFixedPanelTab(): PluginFixedPanelTab {
@@ -594,7 +597,9 @@ export function createGitDiffFixedPanelTab(): PluginFixedPanelTab {
 }
 
 export function migrateLegacyFixedPanelTabId(id: string): string {
-  if (id === THREAD_INFO_TAB_ID) return createThreadInfoFixedPanelTab().id;
+  if (id === THREAD_INFO_TAB_ID || id === LEGACY_CORE_THREAD_INFO_TAB_ID) {
+    return createThreadInfoFixedPanelTab().id;
+  }
   if (id === GIT_DIFF_TAB_ID || id === CORE_GIT_DIFF_TAB_ID) {
     return createGitDiffFixedPanelTab().id;
   }
@@ -604,11 +609,18 @@ export function migrateLegacyFixedPanelTabId(id: string): string {
 export function migrateLegacyFixedPanelTab<Tab extends FixedPanelTab>(
   tab: Tab,
 ): Tab | PluginFixedPanelTab {
-  if (tab.kind === "thread-info") return createThreadInfoFixedPanelTab();
+  if (
+    tab.kind === "thread-info" ||
+    (tab.kind === "plugin-fixed" &&
+      tab.pluginId === LEGACY_CORE_PLUGIN_ID &&
+      tab.tabId === "info")
+  ) {
+    return createThreadInfoFixedPanelTab();
+  }
   if (
     tab.kind === "git-diff" ||
     (tab.kind === "plugin-fixed" &&
-      tab.pluginId === "core" &&
+      tab.pluginId === LEGACY_CORE_PLUGIN_ID &&
       tab.tabId === "diff")
   ) {
     return createGitDiffFixedPanelTab();
@@ -665,19 +677,39 @@ export function createPluginDetailFixedPanelTab({
   };
 }
 
+const PLUGIN_PANEL_TAB_KEY_PREFIX = "key:";
+
+function pluginPanelTabKey(tabId: string): string | null {
+  const segments = tabId.split(":");
+  if (segments.length !== 3 || segments[0] !== "plugin-panel") return null;
+  const owner = decodeStorageSegment(segments[2] ?? "");
+  return owner.startsWith(PLUGIN_PANEL_TAB_KEY_PREFIX)
+    ? owner.slice(PLUGIN_PANEL_TAB_KEY_PREFIX.length)
+    : null;
+}
+
 export function createPluginPanelFixedPanelTab({
   actionId,
+  key = null,
   paramsJson,
   pluginId,
   title,
 }: CreatePluginPanelFixedPanelTabArgs): PluginPanelFixedPanelTab {
   return {
     actionId,
-    id: buildFixedPanelTabId({
-      environmentId: null,
-      kind: "plugin-panel",
-      path: `${pluginId}:${actionId}:${paramsJson ?? ""}`,
-    }),
+    id: buildFixedPanelTabId(
+      key === null
+        ? {
+            environmentId: null,
+            kind: "plugin-panel",
+            path: `${pluginId}:${actionId}:${paramsJson ?? ""}`,
+          }
+        : {
+            environmentId: `${PLUGIN_PANEL_TAB_KEY_PREFIX}${key}`,
+            kind: "plugin-panel",
+            path: `${pluginId}:${actionId}`,
+          },
+    ),
     kind: "plugin-panel",
     paramsJson,
     pluginId,
@@ -893,6 +925,7 @@ function normalizeFixedPanelTab(legacyTab: FixedPanelTab): FixedPanelTab {
     case "plugin-panel": {
       const id = createPluginPanelFixedPanelTab({
         actionId: tab.actionId,
+        key: pluginPanelTabKey(tab.id),
         paramsJson: tab.paramsJson,
         pluginId: tab.pluginId,
         title: tab.title,

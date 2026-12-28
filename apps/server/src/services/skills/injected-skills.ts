@@ -5,18 +5,25 @@ import { createHash } from "node:crypto";
 import path from "node:path";
 import { scanSkillFiles, SKILL_FILE_NAME } from "@bb/skill-index";
 import { parseSkillMetadata } from "@bb/skill-index/metadata";
+import { mapFilesConcurrently } from "@bb/file-transfer";
 import { resolveDataDirSkillsRootPath } from "@bb/config/skill-storage-paths";
 import type {
   HostDaemonInjectedSkillSource,
   HostDaemonSkillTreeFile,
 } from "@bb/host-daemon-contract";
-import { hashSkillTreeFiles } from "@bb/host-daemon-contract/skill-tree";
+import {
+  hashSkillTreeFiles,
+  isSkillTreeFilePath,
+  MAX_SKILL_TREE_DEPTH,
+  MAX_SKILL_TREE_FILES,
+} from "@bb/host-daemon-contract/skill-tree";
 import { z } from "zod";
 import type { ServerLogger } from "../../types.js";
 import { joinHostPathSegments } from "../lib/host-path.js";
 import { REGISTRY_SKILL_PROVENANCE_FILE_NAME } from "./registry-skill-provenance.js";
 
-const SKILL_NAME_PATTERN = /^(?!.*--)[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/u;
+export const SKILL_NAME_PATTERN =
+  /^(?!.*--)[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/u;
 
 const skillFrontmatterSchema = z
   .object({
@@ -58,19 +65,22 @@ export async function discoverPluginSkillIds(
     skillTreeRegistry: SkillTreeRegistry;
   },
 ): Promise<ReadonlyMap<string, readonly string[]>> {
+  const sourcesByRoot = await mapFilesConcurrently(
+    args.pluginSkillRoots,
+    ({ rootPath }) =>
+      readSkillsRoot({
+        logger,
+        skillTreeRegistry: args.skillTreeRegistry,
+        skillsRootPath: rootPath,
+        sourceType: "data-dir",
+      }),
+  );
   const idsByPlugin = new Map<string, Set<string>>();
-  for (const { pluginId, rootPath } of args.pluginSkillRoots) {
+  args.pluginSkillRoots.forEach(({ pluginId }, index) => {
     const ids = idsByPlugin.get(pluginId) ?? new Set<string>();
-    for (const source of await readSkillsRoot({
-      logger,
-      skillTreeRegistry: args.skillTreeRegistry,
-      skillsRootPath: rootPath,
-      sourceType: "data-dir",
-    })) {
-      ids.add(source.name);
-    }
+    for (const source of sourcesByRoot[index]!) ids.add(source.name);
     idsByPlugin.set(pluginId, ids);
-  }
+  });
   return new Map(
     [...idsByPlugin].map(([pluginId, ids]) => [
       pluginId,
@@ -124,6 +134,19 @@ interface HashedFile {
   statKey: string;
 }
 
+interface CollectSkillTreeFilesArgs {
+  currentPath: string;
+  depth: number;
+  files: FoundSkillTreeFile[];
+  rootPath: string;
+}
+
+interface FoundSkillTreeFile {
+  entryPath: string;
+  followSymlink: boolean;
+  path: string;
+}
+
 const MAX_REGISTERED_SKILL_TREES = 4_096;
 const MAX_FILE_HASH_ATTEMPTS = 3;
 const HASH_REUSE_SETTLE_NS = 2_000_000_000n;
@@ -140,7 +163,16 @@ export class SkillTreeRegistry {
         : (this.#manifestsByHash.get(previousHash)?.files ?? [])
       ).map((file) => [file.sourcePath, file]),
     );
-    const files = await this.#collectFiles(rootPath, rootPath, previousFiles);
+    const found: FoundSkillTreeFile[] = [];
+    await this.#collectFiles({
+      currentPath: rootPath,
+      depth: 0,
+      files: found,
+      rootPath,
+    });
+    const files = await mapFilesConcurrently(found, (file) =>
+      this.#readFile(file, previousFiles),
+    );
     const manifest: SkillTreeManifest = {
       files,
       rootPath,
@@ -180,12 +212,11 @@ export class SkillTreeRegistry {
     }
   }
 
-  async #collectFiles(
-    rootPath: string,
-    currentPath: string,
-    previousFiles: ReadonlyMap<string, SkillTreeFile>,
-  ): Promise<SkillTreeFile[]> {
-    const files: SkillTreeFile[] = [];
+  async #collectFiles(args: CollectSkillTreeFilesArgs): Promise<void> {
+    const { currentPath, files, rootPath } = args;
+    if (args.depth > MAX_SKILL_TREE_DEPTH) {
+      throw new Error(`Skill tree exceeds max depth ${MAX_SKILL_TREE_DEPTH}`);
+    }
     for (const entry of (
       await fsPromises.readdir(currentPath, { withFileTypes: true })
     ).sort(sortDirentsByName)) {
@@ -196,47 +227,72 @@ export class SkillTreeRegistry {
         continue;
       }
       const entryPath = path.join(currentPath, entry.name);
-      const linkStat = await fsPromises.lstat(entryPath);
+      const followSymlink = entry.isSymbolicLink();
       if (
-        linkStat.isSymbolicLink() &&
+        followSymlink &&
         !(currentPath === rootPath && entry.name === SKILL_FILE_NAME)
       ) {
         throw new Error(`Skill tree contains a symlink: ${entryPath}`);
       }
-      const stat = linkStat.isSymbolicLink()
-        ? await fsPromises.stat(entryPath, { bigint: true })
-        : await fsPromises.lstat(entryPath, { bigint: true });
-      if (stat.isDirectory()) {
-        files.push(
-          ...(await this.#collectFiles(rootPath, entryPath, previousFiles)),
-        );
+      const isDirectory = followSymlink
+        ? (await fsPromises.stat(entryPath)).isDirectory()
+        : entry.isDirectory();
+      if (isDirectory) {
+        await this.#collectFiles({
+          ...args,
+          currentPath: entryPath,
+          depth: args.depth + 1,
+        });
         continue;
       }
-      if (!stat.isFile()) {
+      if (!followSymlink && !entry.isFile()) {
         throw new Error(`Skill tree entry is not a regular file: ${entryPath}`);
       }
-      const previous = previousFiles.get(entryPath);
-      const { hashed, stat: hashedStat } =
-        previous?.hashReusable === true &&
-        previous.statKey === fileStatKey(stat)
-          ? {
-              hashed: {
-                hashReusable: true,
-                sha256: previous.sha256,
-                statKey: previous.statKey,
-              },
-              stat,
-            }
-          : await this.#hashFile(entryPath, stat);
-      files.push({
-        ...hashed,
-        mode: Number(hashedStat.mode & 0o777n),
-        path: normalizeRelativePath(path.relative(rootPath, entryPath)),
-        sizeBytes: Number(hashedStat.size),
-        sourcePath: entryPath,
-      });
+      const relativePath = normalizeRelativePath(
+        path.relative(rootPath, entryPath),
+      );
+      if (!isSkillTreeFilePath(relativePath)) {
+        throw new Error(`Skill tree entry has unsafe path: ${entryPath}`);
+      }
+      if (files.length >= MAX_SKILL_TREE_FILES) {
+        throw new Error(
+          `Skill tree exceeds max file count ${MAX_SKILL_TREE_FILES}`,
+        );
+      }
+      files.push({ entryPath, followSymlink, path: relativePath });
     }
-    return files;
+  }
+
+  async #readFile(
+    file: FoundSkillTreeFile,
+    previousFiles: ReadonlyMap<string, SkillTreeFile>,
+  ): Promise<SkillTreeFile> {
+    const { entryPath } = file;
+    const stat = file.followSymlink
+      ? await fsPromises.stat(entryPath, { bigint: true })
+      : await fsPromises.lstat(entryPath, { bigint: true });
+    if (!stat.isFile()) {
+      throw new Error(`Skill tree entry is not a regular file: ${entryPath}`);
+    }
+    const previous = previousFiles.get(entryPath);
+    const { hashed, stat: hashedStat } =
+      previous?.hashReusable === true && previous.statKey === fileStatKey(stat)
+        ? {
+            hashed: {
+              hashReusable: true,
+              sha256: previous.sha256,
+              statKey: previous.statKey,
+            },
+            stat,
+          }
+        : await this.#hashFile(entryPath, stat);
+    return {
+      ...hashed,
+      mode: Number(hashedStat.mode & 0o777n),
+      path: file.path,
+      sizeBytes: Number(hashedStat.size),
+      sourcePath: entryPath,
+    };
   }
 
   async #hashFile(
@@ -307,12 +363,6 @@ interface InvalidSkillLogArgs extends SkillCandidateSource {
   reason: string;
 }
 
-interface SkillCollisionLogArgs {
-  colliding: readonly HostDaemonInjectedSkillSource[];
-  logger: ServerLogger;
-  name: string;
-}
-
 function compactZodIssues(issues: z.ZodIssue[]): string {
   return issues
     .map((issue) => `${issue.path.join(".") || "root"}: ${issue.message}`)
@@ -330,19 +380,6 @@ function logInvalidSkill(args: InvalidSkillLogArgs): void {
   );
 }
 
-function logSkillCollision(args: SkillCollisionLogArgs): void {
-  for (const source of args.colliding) {
-    args.logger.warn(
-      {
-        name: args.name,
-        sourceRootPath: sourceRootPath(source),
-        sourceType: source.sourceType,
-      },
-      "Skipping colliding injected skill",
-    );
-  }
-}
-
 function sortDirentsByName(left: Dirent, right: Dirent): number {
   return compareStringsByCodePoint(left.name, right.name);
 }
@@ -353,12 +390,6 @@ function compareStringsByCodePoint(left: string, right: string): number {
 
 function normalizeRelativePath(relativePath: string): string {
   return relativePath.split(path.sep).join("/");
-}
-
-function sourceRootPath(source: HostDaemonInjectedSkillSource): string {
-  return source.kind === "tree"
-    ? `skill-tree:${source.treeHash}`
-    : source.sourceRootPath;
 }
 
 function validateSkillContent(
@@ -425,13 +456,12 @@ export function resolveProjectSkillSourceFromContent(
 async function readSkillsRoot(
   args: SkillRootScanArgs,
 ): Promise<HostDaemonInjectedSkillSource[]> {
-  const sources: HostDaemonInjectedSkillSource[] = [];
   const files = await scanSkillFiles({
     path: args.skillsRootPath,
     shape: "skill",
     boundaryPath: null,
   });
-  for (const file of files) {
+  const skills = files.flatMap((file) => {
     const candidatePath = path.dirname(file.filePath);
     const validated = validateSkillContent(args.logger, {
       candidatePath,
@@ -439,27 +469,38 @@ async function readSkillsRoot(
       directoryName: file.name,
       sourceType: args.sourceType,
     });
-    if (validated === null) continue;
-    try {
-      const manifest = await args.skillTreeRegistry.readTree(candidatePath);
-      sources.push({
-        kind: "tree",
-        sourceType: args.sourceType,
-        name: validated.name,
-        description: validated.description,
-        treeHash: manifest.treeHash,
-        entryPath: SKILL_FILE_NAME,
-      });
-    } catch (error) {
+    return validated === null ? [] : [{ candidatePath, ...validated }];
+  });
+  const trees = await mapFilesConcurrently(skills, ({ candidatePath }) =>
+    args.skillTreeRegistry.readTree(candidatePath).then(
+      (manifest) => ({ manifest }),
+      (error: unknown) => ({ error }),
+    ),
+  );
+  return skills.flatMap(({ candidatePath, name, description }, index) => {
+    const tree = trees[index]!;
+    if ("error" in tree) {
       logInvalidSkill({
         ...args,
         candidatePath,
         reason:
-          error instanceof Error ? error.message : "Unable to read skill tree",
+          tree.error instanceof Error
+            ? tree.error.message
+            : "Unable to read skill tree",
       });
+      return [];
     }
-  }
-  return sources;
+    return [
+      {
+        kind: "tree" as const,
+        sourceType: args.sourceType,
+        name,
+        description,
+        treeHash: tree.manifest.treeHash,
+        entryPath: SKILL_FILE_NAME,
+      },
+    ];
+  });
 }
 
 export async function resolveServerOwnedSkillCatalogEntries(
@@ -492,206 +533,54 @@ export async function resolveServerOwnedSkillCatalogEntries(
   return [...builtin, ...user];
 }
 
-interface ExcludeOverriddenLowerPriorityUserSourcesArgs {
-  higherPrioritySources: readonly HostDaemonInjectedSkillSource[];
-  lowerPrioritySources: readonly HostDaemonInjectedSkillSource[];
-}
-
-function excludeOverriddenLowerPriorityUserSources(
-  logger: ServerLogger,
-  args: ExcludeOverriddenLowerPriorityUserSourcesArgs,
-): HostDaemonInjectedSkillSource[] {
-  const higherPriorityNames = new Set(
-    args.higherPrioritySources.map((source) => source.name),
-  );
-  return args.lowerPrioritySources.filter((source) => {
-    if (!higherPriorityNames.has(source.name)) {
-      return true;
-    }
-    logger.debug(
-      {
-        name: source.name,
-        sourceRootPath: sourceRootPath(source),
-      },
-      "Lower-priority injected skill overridden by higher-priority skill",
-    );
-    return false;
-  });
-}
-
-function excludeCollisions(
-  logger: ServerLogger,
-  sources: readonly HostDaemonInjectedSkillSource[],
-): HostDaemonInjectedSkillSource[] {
-  const byName = new Map<string, HostDaemonInjectedSkillSource[]>();
-  for (const source of sources) {
-    const existing = byName.get(source.name) ?? [];
-    existing.push(source);
-    byName.set(source.name, existing);
-  }
-
-  const resolved: HostDaemonInjectedSkillSource[] = [];
-  for (const [name, entries] of byName) {
-    if (entries.length === 1) {
-      const source = entries[0];
-      if (source) {
-        resolved.push(source);
-      }
-      continue;
-    }
-    logSkillCollision({
-      colliding: entries,
-      logger,
-      name,
-    });
-  }
-
-  return resolved.sort((left, right) =>
-    compareStringsByCodePoint(left.name, right.name),
-  );
-}
-
-export async function resolveSkillCatalogEntries(
+export async function listSkillCandidates(
   logger: ServerLogger,
   args: ResolveInjectedSkillSourcesArgs,
 ): Promise<ResolvedSkillCatalogEntry[]> {
   const { skillTreeRegistry } = args;
-  const projectSources = [...(args.projectSkillSources ?? [])];
-  const sharedProjectSources = (args.sharedSkillSources ?? []).filter(
-    (source) => source.sourceType === "shared-project",
-  );
-  const sharedUserSources = (args.sharedSkillSources ?? []).filter(
-    (source) => source.sourceType === "shared-user",
-  );
-
-  const dataDirSources = await readSkillsRoot({
-    logger,
-    skillTreeRegistry,
-    skillsRootPath: resolveDataDirSkillsRootPath(args.dataDir),
-    sourceType: "data-dir",
-  });
-  const inheritedSourceGroups = await Promise.all(
-    (args.additionalSkillsRootPaths ?? []).map((skillsRootPath) =>
-      readSkillsRoot({
-        logger,
-        skillTreeRegistry,
-        skillsRootPath,
-        sourceType: "data-dir",
-      }),
-    ),
-  );
-
-  const configuredUserSources = [
-    ...dataDirSources,
-    ...excludeOverriddenLowerPriorityUserSources(logger, {
-      higherPrioritySources: dataDirSources,
-      lowerPrioritySources: sharedUserSources,
-    }),
-  ];
-  const userSources = inheritedSourceGroups.reduce<
-    HostDaemonInjectedSkillSource[]
-  >(
-    (higherPrioritySources, lowerPrioritySources) => [
-      ...higherPrioritySources,
-      ...excludeOverriddenLowerPriorityUserSources(logger, {
-        higherPrioritySources,
-        lowerPrioritySources,
-      }),
-    ],
-    configuredUserSources,
-  );
-  const pluginSourceGroups = await Promise.all(
-    (args.pluginSkillRoots ?? []).map(async ({ pluginId, rootPath }) => ({
-      pluginId,
-      sources: (
-        await readSkillsRoot({
-          logger,
-          skillTreeRegistry,
-          skillsRootPath: rootPath,
-          sourceType: "data-dir",
-        })
-      ).filter(
-        (source) =>
-          !args.pluginSkillSelections?.has(pluginId) ||
-          args.pluginSkillSelections.get(pluginId)?.has(source.name) === true,
-      ),
-    })),
-  );
-  const pluginSources = pluginSourceGroups.reduce<
-    HostDaemonInjectedSkillSource[]
-  >(
-    (higherPrioritySources, { sources: lowerPrioritySources }) => [
-      ...higherPrioritySources,
-      ...excludeOverriddenLowerPriorityUserSources(logger, {
-        higherPrioritySources,
-        lowerPrioritySources,
-      }),
-    ],
-    [],
-  );
-  const activePluginSources = excludeOverriddenLowerPriorityUserSources(
-    logger,
-    {
-      higherPrioritySources: userSources,
-      lowerPrioritySources: pluginSources,
-    },
-  );
-  const globalSources = excludeCollisions(logger, [
-    ...userSources,
-    ...activePluginSources,
-  ]);
-  const activeProjectSources = excludeCollisions(logger, projectSources);
-  const activeSharedProjectSources = excludeOverriddenLowerPriorityUserSources(
-    logger,
-    {
-      higherPrioritySources: activeProjectSources,
-      lowerPrioritySources: excludeCollisions(logger, sharedProjectSources),
-    },
-  );
-  const projectTierSources = [
-    ...activeProjectSources,
-    ...activeSharedProjectSources,
-  ];
-  const projectNames = new Set(projectTierSources.map((source) => source.name));
-
-  const provenanceBySource = new Map<
-    HostDaemonInjectedSkillSource,
-    SkillCatalogProvenance
-  >();
-  for (const source of projectSources) {
-    provenanceBySource.set(source, { kind: "project" });
-  }
-  for (const source of sharedProjectSources) {
-    provenanceBySource.set(source, { kind: "project" });
-  }
-  for (const source of sharedUserSources) {
-    provenanceBySource.set(source, { kind: "user" });
-  }
-  for (const source of [...dataDirSources, ...inheritedSourceGroups.flat()]) {
-    provenanceBySource.set(source, { kind: "user" });
-  }
-  for (const group of pluginSourceGroups) {
-    for (const source of group.sources) {
-      provenanceBySource.set(source, {
-        kind: "plugin",
-        pluginId: group.pluginId,
-      });
-    }
-  }
-
-  return [...projectTierSources, ...globalSources]
-    .filter(
-      (source) =>
-        source.sourceType === "project" ||
-        source.sourceType === "shared-project" ||
-        !projectNames.has(source.name),
-    )
-    .sort((left, right) => compareStringsByCodePoint(left.name, right.name))
-    .map((runtimeSource) => {
-      const provenance = provenanceBySource.get(runtimeSource);
-      if (provenance === undefined) {
-        throw new Error(`Missing skill provenance for ${runtimeSource.name}`);
-      }
-      return { provenance, runtimeSource };
+  const readRoot = (skillsRootPath: string) =>
+    readSkillsRoot({
+      logger,
+      skillTreeRegistry,
+      skillsRootPath,
+      sourceType: "data-dir",
     });
+  const entriesOf = (
+    provenance: SkillCatalogProvenance,
+    sources: readonly HostDaemonInjectedSkillSource[],
+  ) => sources.map((runtimeSource) => ({ provenance, runtimeSource }));
+  const sharedSources = (sourceType: SharedInjectedSkillSource["sourceType"]) =>
+    (args.sharedSkillSources ?? []).filter(
+      (source) => source.sourceType === sourceType,
+    );
+
+  const [dataDirSources, inheritedSourceGroups, pluginEntryGroups] =
+    await Promise.all([
+      readRoot(resolveDataDirSkillsRootPath(args.dataDir)),
+      Promise.all((args.additionalSkillsRootPaths ?? []).map(readRoot)),
+      Promise.all(
+        (args.pluginSkillRoots ?? []).map(async ({ pluginId, rootPath }) => {
+          const selection = args.pluginSkillSelections?.get(pluginId);
+          const sources = await readRoot(rootPath);
+          return entriesOf(
+            { kind: "plugin", pluginId },
+            selection === undefined
+              ? sources
+              : sources.filter((source) => selection.has(source.name)),
+          );
+        }),
+      ),
+    ]);
+  return [
+    ...entriesOf({ kind: "project" }, [
+      ...(args.projectSkillSources ?? []),
+      ...sharedSources("shared-project"),
+    ]),
+    ...entriesOf({ kind: "user" }, [
+      ...dataDirSources,
+      ...sharedSources("shared-user"),
+      ...inheritedSourceGroups.flat(),
+    ]),
+    ...pluginEntryGroups.flat(),
+  ];
 }

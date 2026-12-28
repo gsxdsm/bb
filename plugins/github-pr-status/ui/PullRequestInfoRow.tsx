@@ -1,7 +1,7 @@
 import {
-  experimental_DetailRow as DetailRow,
-  type ExperimentalThreadInfoProps,
-} from "@get-bb/plugin-sdk/app";
+  DetailRow,
+  type ThreadInfoProps,
+} from "@get-bb/plugin/experimental-ui";
 import {
   describePullRequestStatus,
   getPullRequestNextStep,
@@ -12,7 +12,7 @@ import { GithubFaviconIcon } from "./GithubFaviconIcon";
 import { useOpenUrlClick } from "./PullRequestContextSegment";
 import { PullRequestNextStepLabel } from "./PullRequestNextStepLabel";
 import { PullRequestStateIcon } from "./PullRequestStatusPill";
-import { useEnvironmentPullRequest } from "./queries";
+import { useThreadPullRequests } from "./queries";
 import type { PullRequest } from "../contract";
 
 export function PullRequestSummary({
@@ -64,9 +64,10 @@ export function PullRequestRow({ pullRequest }: { pullRequest: PullRequest }) {
   );
 }
 
-export function PullRequestInfoRow({
-  environment,
-}: ExperimentalThreadInfoProps) {
-  const { pullRequest } = useEnvironmentPullRequest(environment?.id ?? null);
-  return pullRequest ? <PullRequestRow pullRequest={pullRequest} /> : null;
+export function PullRequestInfoRow({ threadId, environment }: ThreadInfoProps) {
+  const entries = useThreadPullRequests({ threadId, environment });
+  if (entries.length > 1) return null;
+  return entries.map(({ environmentId, pullRequest }) => (
+    <PullRequestRow key={environmentId} pullRequest={pullRequest} />
+  ));
 }

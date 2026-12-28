@@ -1,10 +1,15 @@
-import { ChildProcess } from "node:child_process";
-import { channel } from "node:diagnostics_channel";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { threadEventSchema, type ThreadEvent } from "@bb/domain";
+import { trackChildProcesses } from "@bb/test-helpers/child-processes";
 import { replayRecording } from "./parity.js";
 
 function writeLane(
@@ -206,18 +211,6 @@ function createStartupFixture() {
   const bridgePath = join(dir, "startup-bridge.mjs");
   const initializeGate = join(dir, "initialize");
   const turnGate = join(dir, "turn");
-  const children: ChildProcess[] = [];
-  const childProcessChannel = channel("child_process");
-  const onChild = (message: unknown): void => {
-    if (
-      typeof message === "object" &&
-      message !== null &&
-      "process" in message &&
-      message.process instanceof ChildProcess
-    ) {
-      children.push(message.process);
-    }
-  };
   writeLane(dir, "runtime→bridge", [
     {
       seq: 1,
@@ -252,10 +245,10 @@ function createStartupFixture() {
       "}).on('close', () => process.exit(0));",
     ].join("\n"),
   );
-  childProcessChannel.subscribe(onChild);
+  const tracker = trackChildProcesses();
   return {
     children: () =>
-      children.filter((child) =>
+      tracker.children.filter((child) =>
         child.spawnargs.join(" ").includes(bridgePath),
       ),
     releaseInitialize: () => writeFileSync(initializeGate, ""),
@@ -283,7 +276,7 @@ function createStartupFixture() {
         timeoutMs,
       }),
     cleanup: () => {
-      childProcessChannel.unsubscribe(onChild);
+      tracker.dispose();
       rmSync(dir, { recursive: true, force: true });
     },
   };
@@ -443,5 +436,49 @@ it("reports the exit and stderr when the bridge keeps crashing before initialize
     expect(fixture.launches()).toBe(2);
   } finally {
     fixture.cleanup();
+  }
+});
+
+it("removes the replay's state and workspace dirs when prepareState throws", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "bb-parity-setup-throws-test-"));
+  const seen: string[] = [];
+  try {
+    writeLane(dir, "runtime→bridge", [
+      {
+        seq: 1,
+        line: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "thread/start",
+          params: {},
+        }),
+      },
+    ]);
+    writeLane(dir, "bridge→runtime", []);
+    await expect(
+      replayRecording({
+        recordingDir: dir,
+        providerId: "test-provider",
+        bridge: {
+          command: process.execPath,
+          args: ["-e", ""],
+          cwd: dir,
+          env: {},
+        },
+        createAssembler: () => ({ assembleMessage: () => [] }),
+        profile: {
+          dialect: "json-rpc",
+          env: () => ({}),
+          prepareState: ({ stateDir, workspaceDir }) => {
+            seen.push(stateDir, workspaceDir);
+            throw new Error("prepareState failed");
+          },
+        },
+      }),
+    ).rejects.toThrow("prepareState failed");
+    expect(seen).toHaveLength(2);
+    expect(seen.filter((path) => existsSync(path))).toEqual([]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

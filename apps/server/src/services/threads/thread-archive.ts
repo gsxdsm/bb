@@ -23,15 +23,14 @@ import {
   resetActiveThreadEventPruningState,
 } from "../system/event-pruning.js";
 import { emitPluginThreadArchived } from "../plugins/plugin-thread-events.js";
-import {
-  dispatchSettledArchivedThreadProviderArchiveCommand,
-  requestThreadStopForCurrentState,
-} from "./thread-lifecycle.js";
+import { requestThreadStopForCurrentState } from "./thread-lifecycle.js";
+import { dispatchSettledArchivedThreadProviderArchiveCommand } from "./lifecycle/finish.js";
 import {
   archiveUndoGraceKeepsTerminals,
   archiveUndoGraceKeepsTurnRunning,
 } from "./archive-undo-grace.js";
 import { archiveThreadAndReleaseChildren } from "./thread-ownership.js";
+import { releaseEndedThreadOwnedResources } from "./thread-environment-providers.js";
 import { resolveThreadHostCommandEnvironment } from "./thread-command-environment.js";
 
 interface ArchiveThreadEnvironment {
@@ -70,7 +69,7 @@ function archiveThreadWithLifecycleEffects(
     });
   }
   if (!archiveUndoGraceKeepsTurnRunning(archivedThread, now)) {
-    requestThreadStopForCurrentState(deps, archivedThread, args.environment);
+    requestThreadStopForCurrentState(deps, archivedThread);
   }
   dispatchSettledArchivedThreadProviderArchiveCommand(deps, {
     threadId: archivedThread.id,
@@ -97,6 +96,7 @@ function archiveThreadWithLifecycleEffects(
       deps.logger.warn({ error }, "Machine retirement failed"),
     );
   }
+  releaseEndedThreadOwnedResources(deps, archivedThread.id);
   emitPluginThreadArchived(archivedThread);
 
   return archivedThread;
@@ -148,11 +148,7 @@ function archiveThreadTrees(
     if (thread.deletedAt !== null) continue;
     if (thread.archivedAt !== null) {
       if (!archiveUndoGraceKeepsTurnRunning(thread, Date.now()))
-        requestThreadStopForCurrentState(
-          deps,
-          thread,
-          thread.environmentId === null ? null : resolveEnvironment(thread),
-        );
+        requestThreadStopForCurrentState(deps, thread);
       continue;
     }
     const environment = resolveEnvironment(thread);

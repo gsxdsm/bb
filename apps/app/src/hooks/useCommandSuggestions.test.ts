@@ -35,6 +35,7 @@ describe("promptActionCommandSuggestions", () => {
         origin: "user",
         description: null,
         argumentHint: null,
+        submitOnSelect: false,
       },
       {
         kind: "command",
@@ -43,18 +44,9 @@ describe("promptActionCommandSuggestions", () => {
         origin: "user",
         description: null,
         argumentHint: null,
+        submitOnSelect: false,
       },
     ]);
-  });
-
-  it("filters prompt action commands by the active query", () => {
-    expect(
-      promptActionCommandSuggestions({
-        promptActions,
-        query: "pl",
-        trigger: "/",
-      }).map((suggestion) => suggestion.name),
-    ).toEqual(["plan"]);
   });
 });
 
@@ -66,6 +58,7 @@ describe("threadProviderCommandSuggestions", () => {
       origin: "builtin",
       description: "Review the diff",
       argumentHint: null,
+      submitOnSelect: false,
     },
     {
       name: "web",
@@ -73,6 +66,7 @@ describe("threadProviderCommandSuggestions", () => {
       origin: "builtin",
       description: null,
       argumentHint: "query",
+      submitOnSelect: false,
     },
   ] as const;
 
@@ -92,6 +86,7 @@ describe("threadProviderCommandSuggestions", () => {
         origin: "builtin",
         description: "Review the diff",
         argumentHint: null,
+        submitOnSelect: false,
       },
       {
         kind: "command",
@@ -100,6 +95,7 @@ describe("threadProviderCommandSuggestions", () => {
         origin: "builtin",
         description: null,
         argumentHint: "query",
+        submitOnSelect: false,
       },
     ]);
     expect(
@@ -120,17 +116,6 @@ describe("threadProviderCommandSuggestions", () => {
     ).toEqual([]);
   });
 
-  it("filters them by the typed query", () => {
-    expect(
-      threadProviderCommandSuggestions({
-        commands,
-        catalog: [],
-        query: "we",
-        trigger: "/",
-      }).map((suggestion) => suggestion.name),
-    ).toEqual(["web"]);
-  });
-
   it("leaves names the scanned catalog already offers to the catalog", () => {
     expect(
       threadProviderCommandSuggestions({
@@ -142,6 +127,7 @@ describe("threadProviderCommandSuggestions", () => {
             origin: "user",
             description: "Review from the user's skill",
             argumentHint: null,
+            submitOnSelect: false,
           },
         ],
         query: "",
@@ -162,6 +148,7 @@ describe("discoveredCommandSuggestions", () => {
             origin: "user",
             description: "Write agent instructions",
             argumentHint: null,
+            submitOnSelect: false,
           },
           {
             name: "plan",
@@ -169,6 +156,7 @@ describe("discoveredCommandSuggestions", () => {
             origin: "builtin",
             description: "Plan work",
             argumentHint: null,
+            submitOnSelect: false,
           },
         ],
         trigger: "$",

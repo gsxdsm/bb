@@ -22,15 +22,21 @@ import {
 import {
   classifyAcpToolCall as classifyAcpToolCallOperation,
   extractAcpToolCallPaths,
+  isAcpLocalAbsolutePath,
   resolveAcpToolCallPath,
   type AcpToolCallOperation,
   type AcpToolCallPathOptions,
 } from "./tool-call-operation.js";
 import { extractAcpContentText, type AcpToolCallUpdateEvent } from "./wire.js";
+import { truncateWithMarker } from "@bb/text-utils";
+import {
+  BRIDGE_CALL_TOOL_NAME,
+  readProxiedToolCall,
+} from "./bridge/deferred-tools.js";
 
 export interface AcpClassifiedToolCall {
   item: DeltaItemShape;
-  presentation: DeltaPresentation;
+  presentation: DeltaPresentation | undefined;
 }
 
 export interface AcpInjectedTool {
@@ -39,6 +45,14 @@ export interface AcpInjectedTool {
 }
 
 const BB_TOOL_SERVER = "bb";
+
+export function proxiedBridgeToolCall(
+  event: AcpToolCallUpdateEvent,
+): { name: string; arguments: Record<string, unknown> } | undefined {
+  if (!event.title?.includes(BRIDGE_CALL_TOOL_NAME)) return undefined;
+  const call = readProxiedToolCall(event.rawInput);
+  return call.ok ? { name: call.name, arguments: call.arguments } : undefined;
+}
 
 export function isInjectedToolCandidate(
   event: AcpToolCallUpdateEvent,
@@ -77,11 +91,7 @@ function scrubToolPayloadStrings(value: unknown): unknown {
 }
 
 function truncatedPayloadText(text: string): string {
-  if (text.length <= ACP_TOOL_PAYLOAD_MAX_CHARS) {
-    return text;
-  }
-  const removed = text.length - ACP_TOOL_PAYLOAD_MAX_CHARS;
-  return `${text.slice(0, ACP_TOOL_PAYLOAD_MAX_CHARS)}\n…[${removed.toLocaleString("en-US")} more characters truncated]`;
+  return truncateWithMarker(text, ACP_TOOL_PAYLOAD_MAX_CHARS);
 }
 
 export function boundAcpToolPayload(value: unknown): unknown {
@@ -375,21 +385,31 @@ function fileChangeItem(
   };
 }
 
+const IMAGE_PATH_PATTERN = /\.(?:png|jpe?g|gif|webp|bmp)$/i;
+
 function fileReadItem(
   event: AcpToolCallUpdateEvent,
   title: string | undefined,
   options: AcpToolCallPathOptions | undefined,
 ): AcpClassifiedToolCall | null {
   const ticked = tickedTokenFromTitle(title);
-  const path =
+  const readPath =
     extractAcpToolCallPaths(event, options)[0] ??
-    (ticked !== undefined && looksLikePath(ticked) ? ticked : undefined);
-  if (path === undefined) {
+    (ticked !== undefined && looksLikePath(ticked)
+      ? resolveAcpToolCallPath(ticked, options)
+      : undefined);
+  if (readPath === undefined) {
     return null;
   }
+  if (isAcpLocalAbsolutePath(readPath) && IMAGE_PATH_PATTERN.test(readPath)) {
+    return {
+      item: { type: "imageView", path: readPath },
+      presentation: undefined,
+    };
+  }
   return {
-    item: { type: "fileRead", path },
-    presentation: fileReadPresentation(path),
+    item: { type: "fileRead", path: readPath },
+    presentation: fileReadPresentation(readPath),
   };
 }
 
@@ -454,6 +474,24 @@ function reasoningItem(event: AcpToolCallUpdateEvent): AcpClassifiedToolCall {
   };
 }
 
+const acpTextBlocksSchema = z
+  .array(z.object({ type: z.literal("text"), text: z.string() }))
+  .nonempty();
+
+const acpTextResultSchema = z.union([
+  acpTextBlocksSchema,
+  z.object({ content: acpTextBlocksSchema }),
+]);
+
+function acpTextResult(rawOutput: unknown): string | undefined {
+  const parsed = acpTextResultSchema.safeParse(rawOutput);
+  if (!parsed.success) {
+    return undefined;
+  }
+  const blocks = Array.isArray(parsed.data) ? parsed.data : parsed.data.content;
+  return blocks.map((block) => block.text).join("\n");
+}
+
 function genericToolFields(
   event: AcpToolCallUpdateEvent,
 ): Pick<
@@ -461,13 +499,26 @@ function genericToolFields(
   "args" | "result" | "error"
 > {
   const args = boundAcpToolArgs(event.rawInput);
-  const result = boundAcpToolPayload(event.rawOutput);
+  const result = boundAcpToolPayload(
+    acpTextResult(event.rawOutput) ?? event.rawOutput,
+  );
   const error =
     event.status === "failed" ? extractAcpToolCallOutputText(event) : undefined;
   return {
     ...(args === undefined ? {} : { args }),
     ...(result === undefined ? {} : { result }),
     ...(error === undefined ? {} : { error }),
+  };
+}
+
+export function acpToolItem(
+  event: AcpToolCallUpdateEvent,
+  tool: string,
+  presentation: DeltaPresentation,
+): AcpClassifiedToolCall {
+  return {
+    item: { type: "tool", tool, ...genericToolFields(event) },
+    presentation,
   };
 }
 
@@ -490,12 +541,17 @@ function bbToolItem(
   event: AcpToolCallUpdateEvent,
   injected: AcpInjectedTool,
 ): AcpClassifiedToolCall {
+  const proxied = proxiedBridgeToolCall(event);
   return {
     item: {
       type: "tool",
       tool: injected.name,
       server: BB_TOOL_SERVER,
-      ...genericToolFields(event),
+      ...genericToolFields(
+        proxied?.name === injected.name
+          ? { ...event, rawInput: proxied.arguments }
+          : event,
+      ),
     },
     presentation: injected.presentation ?? toolPresentation(injected.name),
   };
@@ -506,7 +562,7 @@ export function classifyAcpToolCall(
   injected?: AcpInjectedTool,
   options?: AcpToolCallPathOptions,
 ): AcpClassifiedToolCall {
-  if (injected !== undefined && isInjectedToolCandidate(event)) {
+  if (injected !== undefined) {
     return bbToolItem(event, injected);
   }
   const operation = classifyAcpToolCallOperation(event, options);

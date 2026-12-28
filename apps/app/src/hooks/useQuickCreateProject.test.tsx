@@ -17,7 +17,6 @@ const mocks = vi.hoisted(() => ({
   onOpenChange: vi.fn(),
   openPathEntry: vi.fn(),
   openPicker: vi.fn(),
-  setRootComposeProjectId: vi.fn(),
 }));
 
 vi.mock("react-router-dom", () => ({
@@ -74,10 +73,6 @@ function mutateCallbacks() {
   };
 }
 
-vi.mock("@/lib/root-compose-selection", () => ({
-  useSetRootComposeProjectId: () => mocks.setRootComposeProjectId,
-}));
-
 function host(
   id: string,
   name: string,
@@ -101,14 +96,6 @@ afterEach(() => {
 });
 
 describe("useQuickCreateProject", () => {
-  it("delegates opening to the shared path-entry surface", () => {
-    const { result } = renderHook(() => useQuickCreateProject());
-
-    act(() => result.current.openCreateDialog());
-
-    expect(mocks.openPathEntry).toHaveBeenCalledWith({ kind: "create" });
-  });
-
   it("reports a create opened with an observer as started, then its outcome", () => {
     const { result } = renderHook(() => useQuickCreateProject());
     const submit = () =>
@@ -141,25 +128,5 @@ describe("useQuickCreateProject", () => {
     act(() => result.current.openCreateDialog());
     act(() => submit());
     expect(observer.onStarted).toHaveBeenCalledTimes(2);
-  });
-
-  it("exposes every machine for the dialog's picker", () => {
-    mocks.hosts = [
-      host("host_atum", "atum"),
-      host("host_thoth", "Thoth"),
-      makeHost({
-        id: "host_sandbox",
-        name: "Sandbox",
-        type: "ephemeral",
-        machineProviderId: "modal-sandbox",
-      }),
-    ];
-    const { result } = renderHook(() => useQuickCreateProject());
-
-    expect(result.current.hosts.map((item) => item.id)).toEqual([
-      "host_atum",
-      "host_thoth",
-      "host_sandbox",
-    ]);
   });
 });

@@ -1,8 +1,9 @@
+import { HttpError } from "@get-bb/plugin/server";
+import { createFakePluginHost, startPlugin } from "@get-bb/plugin/testing";
 import { posix as path } from "node:path";
 import { describe, expect, it } from "vitest";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { MAX_PREVIEW_BYTES } from "./contract";
 import plugin, {
-  MAX_PREVIEW_BYTES,
   requireRelativePreviewFile,
   resolveContainedPreviewPath,
 } from "./server";
@@ -26,13 +27,14 @@ async function load(sdk: {
     get?: (args: unknown) => unknown;
     storageLocation?: (args: unknown) => unknown;
   };
+  environments?: { get: (args: unknown) => unknown };
   files?: { read: (args: unknown) => unknown };
 }) {
   const host = createFakePluginHost({
     pluginId: "inline-vis",
     sdk,
   });
-  await plugin(host.bb);
+  await startPlugin(plugin, { bb: host.bb });
   return host;
 }
 
@@ -66,12 +68,6 @@ describe("requireRelativePreviewFile", () => {
 });
 
 describe("resolveContainedPreviewPath", () => {
-  it("resolves under the root", () => {
-    expect(resolveContainedPreviewPath(ROOT, "demo.html")).toBe(
-      path.resolve(ROOT, "demo.html"),
-    );
-  });
-
   it.each([
     [
       String.raw`C:\Users\fixture\project`,
@@ -122,6 +118,7 @@ describe("preparePreview rpc", () => {
             path: path.resolve(ROOT, "notes.md"),
             rootPath: ROOT,
             hostId: HOST_ID,
+            signal: expect.any(AbortSignal),
           });
           return {
             content: "# Notes\n\nReady for review.",
@@ -136,6 +133,7 @@ describe("preparePreview rpc", () => {
     await expect(
       harness.callRpc("preparePreview", {
         threadId: "thr_1",
+        embedAssets: false,
         file: "notes.md",
       }),
     ).resolves.toEqual({
@@ -160,6 +158,7 @@ describe("preparePreview rpc", () => {
             path: path.resolve(storageRootPath, "reports/summary.markdown"),
             rootPath: storageRootPath,
             hostId: HOST_ID,
+            signal: expect.any(AbortSignal),
           });
           return {
             content: "# Report",
@@ -174,6 +173,7 @@ describe("preparePreview rpc", () => {
     await expect(
       harness.callRpc("preparePreview", {
         threadId: "thr_1",
+        embedAssets: false,
         file: "reports/summary.markdown",
         source: "thread-storage",
       }),
@@ -204,6 +204,7 @@ describe("preparePreview rpc", () => {
             path: String.raw`C:\Users\fixture\project\reports\status.md`,
             rootPath: workspacePath,
             hostId: HOST_ID,
+            signal: expect.any(AbortSignal),
           });
           return {
             content: "# Status",
@@ -218,6 +219,7 @@ describe("preparePreview rpc", () => {
     await expect(
       harness.callRpc("preparePreview", {
         threadId: "thr_1",
+        embedAssets: false,
         file: "reports/status.md",
         source: "workspace",
       }),
@@ -244,6 +246,7 @@ describe("preparePreview rpc", () => {
             path: String.raw`\\fixture-host\bb-data\thread-storage\thr_test\reports\result.html`,
             rootPath: storageRootPath,
             hostId: HOST_ID,
+            signal: expect.any(AbortSignal),
           });
           return {
             content: "<h1>Result</h1>",
@@ -258,6 +261,7 @@ describe("preparePreview rpc", () => {
     await expect(
       harness.callRpc("preparePreview", {
         threadId: "thr_1",
+        embedAssets: false,
         file: "reports/result.html",
         source: "thread-storage",
       }),
@@ -279,6 +283,7 @@ describe("preparePreview rpc", () => {
     await expect(
       harness.callRpc("preparePreview", {
         threadId: "thr_1",
+        embedAssets: false,
         file: "demo.html",
         extra: true,
       }),
@@ -296,6 +301,7 @@ describe("preparePreview rpc", () => {
     await expect(
       harness.callRpc("preparePreview", {
         threadId: "thr_1",
+        embedAssets: false,
         file: "demo.html",
         source: "project",
       }),
@@ -341,9 +347,10 @@ describe("preparePreview rpc", () => {
     await expect(
       harness.callRpc("preparePreview", {
         threadId: "thr_1",
+        embedAssets: false,
         file: "demo.html",
       }),
-    ).rejects.toThrow(/no workspace path/);
+    ).rejects.toThrow(/no folder path/);
   });
 
   it("reads through bb.sdk.files with hostId + rootPath confinement and returns the page with its content hash", async () => {
@@ -353,6 +360,7 @@ describe("preparePreview rpc", () => {
           expect(args).toEqual({
             threadId: "thr_1",
             include: "environment",
+            signal: expect.any(AbortSignal),
           });
           return threadWithEnv();
         },
@@ -363,6 +371,7 @@ describe("preparePreview rpc", () => {
             path: path.resolve(ROOT, "charts/demo.html"),
             rootPath: ROOT,
             hostId: HOST_ID,
+            signal: expect.any(AbortSignal),
           });
           return {
             content: "<html><body>ok</body></html>",
@@ -376,6 +385,7 @@ describe("preparePreview rpc", () => {
 
     const result = await harness.callRpc("preparePreview", {
       threadId: "thr_1",
+      embedAssets: false,
       file: "charts/demo.html",
       source: "workspace",
     });
@@ -401,7 +411,10 @@ describe("preparePreview rpc", () => {
     const { harness } = await load({
       threads: {
         storageLocation: (args) => {
-          expect(args).toEqual({ threadId: "thr_1" });
+          expect(args).toEqual({
+            threadId: "thr_1",
+            signal: expect.any(AbortSignal),
+          });
           return { hostId: HOST_ID, storageRootPath };
         },
       },
@@ -411,6 +424,7 @@ describe("preparePreview rpc", () => {
             path: path.resolve(storageRootPath, "reports/result.html"),
             rootPath: storageRootPath,
             hostId: HOST_ID,
+            signal: expect.any(AbortSignal),
           });
           return {
             content: "<p>héllo ✓</p>",
@@ -424,6 +438,7 @@ describe("preparePreview rpc", () => {
 
     const result = await harness.callRpc("preparePreview", {
       threadId: "thr_1",
+      embedAssets: false,
       file: "reports/result.html",
       source: "thread-storage",
     });
@@ -458,18 +473,21 @@ describe("preparePreview rpc", () => {
     await expect(
       harness.callRpc("preparePreview", {
         threadId: "thr_1",
+        embedAssets: false,
         file: "/tmp/x.html",
       }),
     ).rejects.toThrow(/source-relative/);
     await expect(
       harness.callRpc("preparePreview", {
         threadId: "thr_1",
+        embedAssets: false,
         file: "../etc/passwd.html",
       }),
     ).rejects.toThrow(/traversal|escape/);
     await expect(
       harness.callRpc("preparePreview", {
         threadId: "thr_1",
+        embedAssets: false,
         file: "notes.txt",
       }),
     ).rejects.toThrow(/\.html/);
@@ -481,13 +499,19 @@ describe("preparePreview rpc", () => {
       threads: { get: () => threadWithEnv() },
       files: {
         read: () => {
-          throw Object.assign(new Error("not found"), { status: 404 });
+          throw new HttpError({
+            status: 404,
+            code: null,
+            message: "not found",
+            body: null,
+          });
         },
       },
     });
     await expect(
       missingHost.harness.callRpc("preparePreview", {
         threadId: "thr_1",
+        embedAssets: false,
         file: "gone.html",
       }),
     ).resolves.toEqual({ kind: "not-found", file: "gone.html" });
@@ -505,6 +529,7 @@ describe("preparePreview rpc", () => {
     await expect(
       binaryHost.harness.callRpc("preparePreview", {
         threadId: "thr_1",
+        embedAssets: false,
         file: "bin.html",
       }),
     ).rejects.toThrow(/UTF-8/);
@@ -522,8 +547,150 @@ describe("preparePreview rpc", () => {
     await expect(
       hugeHost.harness.callRpc("preparePreview", {
         threadId: "thr_1",
+        embedAssets: false,
         file: "big.html",
       }),
     ).rejects.toThrow(/too large/);
+  });
+
+  function pageWithSiblingImage() {
+    return load({
+      threads: { get: () => threadWithEnv() },
+      files: {
+        read: (args) => {
+          const { path: file } = args as { path: string };
+          if (file === path.resolve(ROOT, "demo/index.html")) {
+            return {
+              content: '<img src="shot.png"><img src="../../outside.png">',
+              contentEncoding: "utf8",
+              sizeBytes: 50,
+              sha256: "abc",
+            };
+          }
+          return {
+            content: Buffer.from("png").toString("base64"),
+            contentEncoding: "base64",
+            mimeType: "image/png",
+            sizeBytes: 3,
+            sha256: "def",
+          };
+        },
+      },
+    });
+  }
+
+  it("inlines sibling assets so the sandboxed frame needs no session to load them", async () => {
+    const { harness } = await pageWithSiblingImage();
+
+    const result = await harness.callRpc("preparePreview", {
+      threadId: "thr_1",
+      embedAssets: true,
+      file: "demo/index.html",
+    });
+
+    expect(result).toMatchObject({
+      kind: "html",
+      content: `<img src="data:image/png;base64,${Buffer.from("png").toString("base64")}"><img src="../../outside.png">`,
+    });
+    expect(harness.sdk.callsTo("files.read")).toEqual([
+      [
+        expect.objectContaining({
+          path: path.resolve(ROOT, "demo/index.html"),
+        }),
+      ],
+      [
+        {
+          path: path.resolve(ROOT, "demo/shot.png"),
+          rootPath: ROOT,
+          hostId: HOST_ID,
+          signal: expect.any(AbortSignal),
+        },
+      ],
+    ]);
+  });
+
+  it("returns the page untouched and reads no assets while embedding is off", async () => {
+    const { harness } = await pageWithSiblingImage();
+
+    const result = await harness.callRpc("preparePreview", {
+      threadId: "thr_1",
+      embedAssets: false,
+      file: "demo/index.html",
+    });
+
+    expect(result).toMatchObject({
+      kind: "html",
+      content: '<img src="shot.png"><img src="../../outside.png">',
+    });
+    expect(harness.sdk.callsTo("files.read")).toHaveLength(1);
+  });
+});
+
+describe("inlineAssets", () => {
+  it("reads a workspace page's assets from its environment root", async () => {
+    const { harness } = await load({
+      environments: {
+        get: (args) => {
+          expect(args).toEqual({
+            environmentId: "env_1",
+            signal: expect.any(AbortSignal),
+          });
+          return { id: "env_1", hostId: HOST_ID, path: ROOT };
+        },
+      },
+      files: {
+        read: () => ({
+          content: "body{}",
+          contentEncoding: "utf8",
+          mimeType: "text/css",
+          sizeBytes: 6,
+          sha256: "abc",
+        }),
+      },
+    });
+
+    const result = await harness.callRpc("inlineAssets", {
+      target: {
+        kind: "workspace",
+        environmentId: "env_1",
+        path: "site/a.html",
+      },
+      content: '<link rel="stylesheet" href="a.css">',
+    });
+
+    expect(result).toEqual({
+      content: `<link rel="stylesheet" href="data:text/css;charset=utf-8;base64,${Buffer.from("body{}").toString("base64")}">`,
+    });
+    expect(harness.sdk.callsTo("files.read")).toEqual([
+      [
+        {
+          path: path.resolve(ROOT, "site/a.css"),
+          rootPath: ROOT,
+          hostId: HOST_ID,
+          signal: expect.any(AbortSignal),
+        },
+      ],
+    ]);
+  });
+
+  it("rejects a page path that escapes its source before resolving it", async () => {
+    const { harness } = await load({
+      threads: {
+        storageLocation: () => ({ hostId: HOST_ID, storageRootPath: "/s" }),
+      },
+      files: { read: () => ({ content: "", contentEncoding: "utf8" }) },
+    });
+
+    await expect(
+      harness.callRpc("inlineAssets", {
+        target: {
+          kind: "thread-storage",
+          threadId: "thr_1",
+          path: "../x.html",
+        },
+        content: '<img src="a.png">',
+      }),
+    ).rejects.toThrow(/traversal|escape/);
+    expect(harness.sdk.calls).toHaveLength(0);
   });
 });

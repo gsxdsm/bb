@@ -1,11 +1,4 @@
-import {
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type {
   AvailableModel,
   PermissionMode,
@@ -30,7 +23,7 @@ import {
   PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID,
   GIT_WORKTREE_ENVIRONMENT_PROVIDER_ID,
 } from "@bb/client-core";
-import type { PickerOption } from "@/components/pickers/OptionPicker";
+import type { PickerOption } from "@bb/shared-ui/option-picker";
 import type { ModelPickerOption } from "@/components/pickers/model-picker-option";
 import type { ProviderPickerOption } from "@/components/pickers/model-brand-prefix";
 import {
@@ -76,6 +69,7 @@ import {
   type UseComponentLocalCreationOptions,
   type UseNewThreadCreationOptions,
   type UsePromptModelReasoningOptions,
+  type ExecutionOptionsRouting,
   updateThreadPromptSelections,
 } from "./thread-creation-options/selection-state";
 import {
@@ -115,7 +109,7 @@ type ProviderModelReasoningSelectionSetter = (
 ) => void;
 
 interface UseThreadCreationOptionsResult<TExecutionInputSources> {
-  executionOptionsRouting: SystemProvidersQuery;
+  executionOptionsRouting: ExecutionOptionsRouting;
   selectedProviderId: string;
   setSelectedProviderId: StringSelectionSetter;
   setProviderModelReasoning: ProviderModelReasoningSelectionSetter;
@@ -144,6 +138,7 @@ interface UseThreadCreationOptionsResult<TExecutionInputSources> {
   modelCatalogIsVerified: boolean;
   modelCatalogIsSettled: boolean;
   reasoningOptions: PickerOption<ReasoningLevel>[];
+  isLoadingReasoning: boolean;
   resolveReasoningForModel: (
     model: string,
     preferredReasoningLevel: ReasoningLevel,
@@ -205,6 +200,16 @@ type InitialReadyProviderResolution =
   | { status: "unresolved" }
   | { status: "resolved"; providerId: string | null };
 
+const NO_PROMPT_MODEL_REASONING_OPTIONS: UsePromptModelReasoningOptions = {};
+
+function addTouchedThreadFields(
+  current: ReadonlySet<ThreadPromptField>,
+  fields: readonly ThreadPromptField[],
+): ReadonlySet<ThreadPromptField> {
+  if (fields.every((field) => current.has(field))) return current;
+  return new Set([...current, ...fields]);
+}
+
 const LEGACY_MANAGED_WORKTREE_VALUE = /^host:[^:]+:worktree$/;
 const LEGACY_HOST_LOCAL_VALUE = /^host:[^:]+:local$/;
 
@@ -255,7 +260,7 @@ export function useThreadCreationOptions(
     resetKey,
     scope = "new-thread",
     sessionOptionSelections: sessionOptionSelectionsOverride,
-  } = options ?? {};
+  } = options ?? NO_PROMPT_MODEL_REASONING_OPTIONS;
   const { setValue: setStoredProviderId, value: storedProviderId } =
     usePromptBoxProviderPreference();
   const setStoredProviderModelReasoning =
@@ -289,10 +294,10 @@ export function useThreadCreationOptions(
   >(new Map());
   const [localProvidersUsingDefaults, setLocalProvidersUsingDefaults] =
     useState<ReadonlySet<string>>(() => new Set());
-  const touchedThreadFieldsRef = useRef<Set<ThreadPromptField>>(new Set());
-  const threadResetKeyRef = useRef<string | number | null | undefined>(
-    resetKey,
-  );
+  const [touchedThreadFields, setTouchedThreadFields] = useState<
+    ReadonlySet<ThreadPromptField>
+  >(() => new Set());
+  const [threadResetKey, setThreadResetKey] = useState(resetKey);
   const usesLocalThreadSelections = scope !== "new-thread";
   const usesStoredCreateSelections = scope === "new-thread";
   const nextThreadSelections = useMemo(
@@ -314,22 +319,44 @@ export function useThreadCreationOptions(
       initialServiceTier,
     ],
   );
+  const [syncedNextThreadSelections, setSyncedNextThreadSelections] =
+    useState(nextThreadSelections);
+  if (usesLocalThreadSelections) {
+    if (threadResetKey !== resetKey) {
+      setThreadResetKey(resetKey);
+      setTouchedThreadFields(new Set());
+      setLocalProvidersUsingDefaults(new Set());
+      setThreadSelections(nextThreadSelections);
+      setSyncedNextThreadSelections(nextThreadSelections);
+    } else if (syncedNextThreadSelections !== nextThreadSelections) {
+      setSyncedNextThreadSelections(nextThreadSelections);
+      setThreadSelections((currentSelections) =>
+        syncUntouchedThreadPromptSelections({
+          currentSelections,
+          nextSelections: nextThreadSelections,
+          touchedFields: touchedThreadFields,
+        }),
+      );
+    }
+  }
   const renderedThreadSelections = useMemo(() => {
     if (!usesLocalThreadSelections) {
       return nextThreadSelections;
     }
-    if (threadResetKeyRef.current !== resetKey) {
+    if (threadResetKey !== resetKey) {
       return nextThreadSelections;
     }
     return syncUntouchedThreadPromptSelections({
       currentSelections: threadSelections,
       nextSelections: nextThreadSelections,
-      touchedFields: touchedThreadFieldsRef.current,
+      touchedFields: touchedThreadFields,
     });
   }, [
     nextThreadSelections,
     resetKey,
+    threadResetKey,
     threadSelections,
+    touchedThreadFields,
     usesLocalThreadSelections,
   ]);
 
@@ -380,9 +407,11 @@ export function useThreadCreationOptions(
       routing: defaultCatalogRouting,
     });
   }
-  const executionOptionsRouting = resolveProviderRouting
-    ? resolveProviderRouting(rawEnvironmentSelectionValue)
-    : defaultCatalogRouting;
+  const providerRouting = resolveProviderRouting?.(
+    rawEnvironmentSelectionValue,
+  );
+  const executionOptionsRouting: ExecutionOptionsRouting =
+    providerRouting?.query ?? defaultCatalogRouting;
   const canResolveReadyProvider =
     executionOptionsQueryEnabled &&
     scope === "new-thread" &&
@@ -392,7 +421,8 @@ export function useThreadCreationOptions(
     canResolveReadyProvider && initialReadyProvider.status === "unresolved";
   const providerStatesQuery = useSystemProviderStates({
     enabled: shouldResolveReadyProvider,
-    ...executionOptionsRouting,
+    environmentId: executionOptionsRouting.environmentId,
+    hostId: executionOptionsRouting.hostId,
     poll: false,
   });
   const queriedReadyProviderId = shouldResolveReadyProvider
@@ -404,23 +434,12 @@ export function useThreadCreationOptions(
     initialReadyProvider.status === "resolved"
       ? (initialReadyProvider.providerId ?? undefined)
       : queriedReadyProviderId;
-  useEffect(() => {
-    if (!shouldResolveReadyProvider || providerStatesQuery.isPending) {
-      return;
-    }
-    setInitialReadyProvider((current) =>
-      current.status === "resolved"
-        ? current
-        : {
-            status: "resolved",
-            providerId: queriedReadyProviderId ?? null,
-          },
-    );
-  }, [
-    providerStatesQuery.isPending,
-    queriedReadyProviderId,
-    shouldResolveReadyProvider,
-  ]);
+  if (shouldResolveReadyProvider && !providerStatesQuery.isPending) {
+    setInitialReadyProvider({
+      status: "resolved",
+      providerId: queriedReadyProviderId ?? null,
+    });
+  }
   const rawSelectedProviderId =
     selectedProviderIdBeforeReadyFallback || readyProviderId || "";
   const executionOptionsProviderId = executionOptionsQueryEnabled
@@ -430,11 +449,12 @@ export function useThreadCreationOptions(
     rawSelectedProviderId,
   );
   const executionOptionsProjectId =
-    catalogProjectId !== undefined &&
+    executionOptionsRouting.projectId ??
+    (catalogProjectId !== undefined &&
     executionOptionsRouting.environmentId === undefined &&
     selectedProviderCatalogScope === "workspace"
       ? catalogProjectId
-      : undefined;
+      : undefined);
   const executionOptionsQuery = useSystemExecutionOptions({
     enabled: executionOptionsQueryEnabled,
     ...executionOptionsRouting,
@@ -539,6 +559,7 @@ export function useThreadCreationOptions(
         value: p.id,
         label: p.displayName,
         icon: getProviderIconInfo("agent", p.id, p)?.icon,
+        ...(p.reasoningLevels ? { reasoningLevels: p.reasoningLevels } : {}),
         ...(p.strings?.brandPrefix === undefined
           ? {}
           : { brandPrefix: p.strings.brandPrefix }),
@@ -577,10 +598,7 @@ export function useThreadCreationOptions(
   );
 
   const resolveReasoningForModel = useCallback(
-    (
-      model: string,
-      preferred: ReasoningLevel,
-    ): ModelReasoningOptions => {
+    (model: string, preferred: ReasoningLevel): ModelReasoningOptions => {
       const selection = resolveModelCatalogSelection({
         models: executionOptionsQuery.data?.models ?? [],
         selectedOnlyModels:
@@ -616,6 +634,11 @@ export function useThreadCreationOptions(
     projectId: executionOptionsProjectId,
     selectedModel: baseCatalogSelection.selectedModel || undefined,
   });
+  const isLoadingReasoning =
+    executionOptionsQueryEnabled &&
+    needsSelectedModelDiscovery &&
+    !selectedModelQuery.isError &&
+    (selectedModelQuery.isPending || selectedModelQuery.isPlaceholderData);
   const selectedCatalog =
     needsSelectedModelDiscovery &&
     !selectedModelQuery.isPlaceholderData &&
@@ -639,6 +662,12 @@ export function useThreadCreationOptions(
   const routedHostCeiling = useMemo(() => {
     const hosts = hostsQuery.data;
     if (!hosts) return null;
+    if (
+      executionOptionsRouting.hostId === undefined &&
+      executionOptionsRouting.projectId !== undefined
+    ) {
+      return null;
+    }
     const routedHostId =
       executionOptionsRouting.hostId ??
       selectPrimaryHost(hosts, systemConfig.data?.primaryHostId ?? null)?.id ??
@@ -649,14 +678,16 @@ export function useThreadCreationOptions(
     );
   }, [
     executionOptionsRouting.hostId,
+    executionOptionsRouting.projectId,
     hostsQuery.data,
     systemConfig.data?.primaryHostId,
   ]);
   const routedCeiling = executionOptionsQuery.isPlaceholderData
     ? undefined
     : executionOptionsQuery.data?.permissionCeiling;
-  const permissionCeiling: PermissionMode =
-    routedCeiling ?? routedHostCeiling ?? "full";
+  const permissionCeiling: PermissionMode = providerRouting?.newMachine
+    ? "full"
+    : (routedCeiling ?? routedHostCeiling ?? "full");
   const allowedPermissionModes = useMemo(
     () =>
       permissionModes.filter(
@@ -783,7 +814,7 @@ export function useThreadCreationOptions(
   });
   const environmentSelectionValue = rawEnvironmentSelectionValue;
   const touchedFieldsPendingReset =
-    usesLocalThreadSelections && threadResetKeyRef.current !== resetKey;
+    usesLocalThreadSelections && threadResetKey !== resetKey;
   const fellBackFromUnofferedProvider =
     rawSelectedProviderId.length > 0 &&
     effectiveProviderId.length > 0 &&
@@ -818,7 +849,7 @@ export function useThreadCreationOptions(
         },
         touchedFields: touchedFieldsPendingReset
           ? new Set<ThreadPromptField>()
-          : touchedThreadFieldsRef.current,
+          : touchedThreadFields,
       }),
     [
       effectiveProviderId,
@@ -836,32 +867,24 @@ export function useThreadCreationOptions(
       storedSelectedModel,
       storedServiceTier,
       touchedFieldsPendingReset,
+      touchedThreadFields,
     ],
   );
 
+  const localProviderMemoryResetKeyRef = useRef(resetKey);
   useLayoutEffect(() => {
     if (!usesLocalThreadSelections) return;
-    if (threadResetKeyRef.current !== resetKey) {
-      threadResetKeyRef.current = resetKey;
-      touchedThreadFieldsRef.current = new Set();
-      localProviderSelectionsRef.current = new Map();
-      localProviderServiceTiersRef.current = new Map();
-      setLocalProvidersUsingDefaults(new Set());
-      setThreadSelections(nextThreadSelections);
-      return;
-    }
-    setThreadSelections((currentSelections) =>
-      syncUntouchedThreadPromptSelections({
-        currentSelections,
-        nextSelections: nextThreadSelections,
-        touchedFields: touchedThreadFieldsRef.current,
-      }),
-    );
-  }, [nextThreadSelections, resetKey, usesLocalThreadSelections]);
+    if (localProviderMemoryResetKeyRef.current === resetKey) return;
+    localProviderMemoryResetKeyRef.current = resetKey;
+    localProviderSelectionsRef.current = new Map();
+    localProviderServiceTiersRef.current = new Map();
+  }, [resetKey, usesLocalThreadSelections]);
 
   const setSelectedProviderId = useCallback(
     (value: string) => {
-      touchedThreadFieldsRef.current.add("selectedProviderId");
+      setTouchedThreadFields((current) =>
+        addTouchedThreadFields(current, ["selectedProviderId"]),
+      );
       if (usesStoredCreateSelections) {
         if (effectiveProviderId.length > 0) {
           setStoredSelectedModel(selectedModel);
@@ -870,9 +893,13 @@ export function useThreadCreationOptions(
         setStoredProviderId(value);
         return;
       }
-      touchedThreadFieldsRef.current.add("selectedModel");
-      touchedThreadFieldsRef.current.add("reasoningLevel");
-      touchedThreadFieldsRef.current.add("serviceTier");
+      setTouchedThreadFields((current) =>
+        addTouchedThreadFields(current, [
+          "selectedModel",
+          "reasoningLevel",
+          "serviceTier",
+        ]),
+      );
       if (effectiveProviderId.length > 0) {
         localProviderSelectionsRef.current.set(effectiveProviderId, {
           model: selectedModel,
@@ -923,9 +950,13 @@ export function useThreadCreationOptions(
       model,
       reasoningLevel: nextReasoningLevel,
     }: ProviderModelReasoningSelection) => {
-      touchedThreadFieldsRef.current.add("selectedProviderId");
-      touchedThreadFieldsRef.current.add("selectedModel");
-      touchedThreadFieldsRef.current.add("reasoningLevel");
+      setTouchedThreadFields((current) =>
+        addTouchedThreadFields(current, [
+          "selectedProviderId",
+          "selectedModel",
+          "reasoningLevel",
+        ]),
+      );
       if (usesStoredCreateSelections) {
         if (
           effectiveProviderId.length > 0 &&
@@ -945,7 +976,9 @@ export function useThreadCreationOptions(
       const switchesProvider =
         effectiveProviderId.length > 0 && effectiveProviderId !== providerId;
       if (switchesProvider) {
-        touchedThreadFieldsRef.current.add("serviceTier");
+        setTouchedThreadFields((current) =>
+          addTouchedThreadFields(current, ["serviceTier"]),
+        );
         localProviderSelectionsRef.current.set(effectiveProviderId, {
           model: selectedModel,
           reasoningLevel,
@@ -989,16 +1022,17 @@ export function useThreadCreationOptions(
     ],
   );
 
+  const catalogModels = executionOptionsQuery.data?.models;
+  const catalogSelectedOnlyModels =
+    executionOptionsQuery.data?.selectedOnlyModels;
   const setSelectedModel = useCallback(
     (value: string) => {
-      touchedThreadFieldsRef.current.add("selectedModel");
+      setTouchedThreadFields((current) =>
+        addTouchedThreadFields(current, ["selectedModel"]),
+      );
       const nextModel =
-        executionOptionsQuery.data?.models.find(
-          (model) => model.model === value,
-        ) ??
-        executionOptionsQuery.data?.selectedOnlyModels.find(
-          (model) => model.model === value,
-        );
+        catalogModels?.find((model) => model.model === value) ??
+        catalogSelectedOnlyModels?.find((model) => model.model === value);
       const nextReasoningLevel = resolveModelReasoningLevel(
         nextModel,
         reasoningLevel,
@@ -1028,9 +1062,9 @@ export function useThreadCreationOptions(
       }));
     },
     [
+      catalogModels,
+      catalogSelectedOnlyModels,
       effectiveProviderId,
-      executionOptionsQuery.data?.models,
-      executionOptionsQuery.data?.selectedOnlyModels,
       reasoningLevel,
       setStoredProviderModelReasoning,
       usesStoredCreateSelections,
@@ -1038,7 +1072,9 @@ export function useThreadCreationOptions(
   );
   const setServiceTier = useCallback(
     (value: ServiceTier | undefined) => {
-      touchedThreadFieldsRef.current.add("serviceTier");
+      setTouchedThreadFields((current) =>
+        addTouchedThreadFields(current, ["serviceTier"]),
+      );
       if (usesStoredCreateSelections) {
         setStoredServiceTier(value ?? "");
         return;
@@ -1055,7 +1091,9 @@ export function useThreadCreationOptions(
   );
   const setReasoningLevel = useCallback(
     (value: ReasoningLevel) => {
-      touchedThreadFieldsRef.current.add("reasoningLevel");
+      setTouchedThreadFields((current) =>
+        addTouchedThreadFields(current, ["reasoningLevel"]),
+      );
       if (usesStoredCreateSelections) {
         setStoredReasoningLevel(value);
         return;
@@ -1087,7 +1125,9 @@ export function useThreadCreationOptions(
   );
   const setPermissionMode = useCallback(
     (value: PermissionMode) => {
-      touchedThreadFieldsRef.current.add("permissionMode");
+      setTouchedThreadFields((current) =>
+        addTouchedThreadFields(current, ["permissionMode"]),
+      );
       if (usesStoredCreateSelections) {
         setStoredPermissionMode(value);
         return;
@@ -1114,7 +1154,9 @@ export function useThreadCreationOptions(
         setStoredEnvironmentSelectionValue(value);
         return;
       }
-      touchedThreadFieldsRef.current.add("environmentSelectionValue");
+      setTouchedThreadFields((current) =>
+        addTouchedThreadFields(current, ["environmentSelectionValue"]),
+      );
       setThreadSelections((currentSelections) =>
         updateThreadPromptSelections({
           currentSelections,
@@ -1161,6 +1203,7 @@ export function useThreadCreationOptions(
     modelCatalogIsVerified,
     modelCatalogIsSettled,
     reasoningOptions,
+    isLoadingReasoning,
     resolveReasoningForModel,
     declaredSessionOptions,
     sessionOptionSelections,

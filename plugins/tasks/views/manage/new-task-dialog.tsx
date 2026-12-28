@@ -20,7 +20,7 @@ import {
   selectLabels,
   useProjects,
   useTasksQuery,
-  useTasksRpc,
+  useTasksUi,
 } from "../../shell/data.js";
 import { useTasksNavigation } from "../../shell/routes.js";
 import { TasksEditor } from "../../editor/tasks-editor.js";
@@ -56,6 +56,7 @@ import {
   type NewTaskDraft,
 } from "./new-task-draft.js";
 import { PRIORITY_LABELS, STATUS_LABELS } from "../list/lib.js";
+import { isNonImeKey } from "@/lib/ime-keyboard";
 
 const NO_LABELS: Label[] = [];
 
@@ -163,7 +164,7 @@ export function NewTaskDialog({
   projectId,
   defaultStatus,
 }: NewTaskDialogProps) {
-  const rpc = useTasksRpc();
+  const api = useTasksUi();
   const navigation = useTasksNavigation();
   const projects = useProjects();
 
@@ -230,10 +231,11 @@ export function NewTaskDialog({
   }, [open, draft.projectId, effectiveProjectId]);
 
   const labelsQuery = useTasksQuery(
-    "listLabels",
-    { projectId: effectiveProjectId ?? "" },
+    (api) =>
+      effectiveProjectId !== null
+        ? api.listLabels({ projectId: effectiveProjectId ?? "" })
+        : undefined,
     selectLabels,
-    { enabled: effectiveProjectId !== null },
   );
   const labels =
     effectiveProjectId === null
@@ -266,7 +268,7 @@ export function NewTaskDialog({
     if (!name || effectiveProjectId === null || creatingLabel) return;
     setCreatingLabel(true);
     try {
-      const { label } = await rpc.call("createLabel", {
+      const { label } = await api.createLabel({
         projectId: effectiveProjectId,
         name,
         color: DEFAULT_COLOR,
@@ -327,7 +329,7 @@ export function NewTaskDialog({
     setSubmitting(true);
     setError(null);
     try {
-      const result = await rpc.call("createTask", {
+      const result = await api.createTask({
         projectId: effectiveProjectId,
         title: title.trim(),
         description,
@@ -384,7 +386,7 @@ export function NewTaskDialog({
       <DialogContent
         className="flex max-h-[85dvh] min-h-0 max-w-xl flex-col gap-0 p-0"
         onKeyDown={(event) => {
-          if (event.key === "Enter" && (event.metaKey || event.ctrlKey)) {
+          if (isNonImeKey(event, "Enter") && (event.metaKey || event.ctrlKey)) {
             event.preventDefault();
             void submit();
           }
@@ -454,7 +456,7 @@ export function NewTaskDialog({
               updateDraft(() => ({ title: next }));
             }}
             onKeyDown={(event) => {
-              if (event.key === "Enter" && !event.nativeEvent.isComposing) {
+              if (isNonImeKey(event, "Enter")) {
                 event.preventDefault();
                 event.stopPropagation();
                 void submit();

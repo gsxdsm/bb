@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   createPluginArtifact,
   createPluginStateSnapshot,
-  getInstalledPluginRegistration,
+  getInstalledPlugin,
   listPluginArtifacts,
   upsertInstalledPlugin,
   type DbConnection,
@@ -19,7 +19,7 @@ import {
   prunePluginCache,
   removeUnusedPluginArtifacts,
 } from "../../../src/services/plugins/plugin-artifact-gc.js";
-import { createAiServiceRegistry } from "../../../src/services/ai/ai-service-registry.js";
+import { createAiServices } from "../../../src/services/ai/ai-services.js";
 import {
   createPluginService,
   type PluginService,
@@ -73,7 +73,6 @@ function installGitRow(
     rootDir: args.rootDir,
     version: "1.0.0",
     enabled: true,
-    enabledFollowsDefault: false,
   });
 }
 
@@ -282,7 +281,6 @@ describe("plugin cache pruning", () => {
           rootDir,
           version: "1.0.0",
           enabled: true,
-          enabledFollowsDefault: false,
         });
         protectedRoots.push(rootDir);
       }
@@ -392,7 +390,7 @@ describe("git plugin cache lifecycle", () => {
     await git(["config", "user.name", "Test"]);
     await commitPlugin("1.0.0");
     service = createPluginService({
-      aiServices: createAiServiceRegistry(),
+      aiServices: createAiServices({ changed: () => {} }),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
@@ -418,7 +416,7 @@ describe("git plugin cache lifecycle", () => {
   });
 
   function activeRoot(): string {
-    const registration = getInstalledPluginRegistration(db, "cached");
+    const registration = getInstalledPlugin(db, "cached");
     const artifact = listPluginArtifacts(db, "cached").find(
       (candidate) => candidate.id === registration?.activeArtifactId,
     );

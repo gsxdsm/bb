@@ -4,7 +4,8 @@ import {
   defaultAppSettings,
   defaultExperiments,
   earlyAdopterExperiments,
-  experimentsSchema,
+  graduatedExperiments,
+  reportedExperimentsSchema,
 } from "@bb/domain";
 import { systemConfigResponseSchema } from "@bb/server-contract";
 import { readJson } from "../helpers/json.js";
@@ -28,24 +29,14 @@ function putGeneralSettings(harness: TestAppHarness, body: object) {
 
 async function configExperiments(harness: TestAppHarness) {
   const response = await harness.app.request("/api/v1/system/config");
-  return systemConfigResponseSchema.parse(await readJson(response)).experiments;
+  const { reasoningSlider, ...experiments } = systemConfigResponseSchema.parse(
+    await readJson(response),
+  ).experiments;
+  expect(reasoningSlider).toBe(true);
+  return experiments;
 }
 
 describe("experiments settings", () => {
-  it.each([false, true])(
-    "reports startup permission %s independently of the experiment",
-    async (available) => {
-      await withTestHarness(async (harness) => {
-        harness.deps.config.performanceDiagnosticsAvailable = available;
-        await putExperiments(harness, { performanceDiagnostics: true });
-        const response = await harness.app.request("/api/v1/system/config");
-        const body = systemConfigResponseSchema.parse(await readJson(response));
-        expect(body.performanceDiagnosticsAvailable).toBe(available);
-        expect(body.experiments.performanceDiagnostics).toBe(true);
-      });
-    },
-  );
-
   it("persists every experiment a PUT sets and serves it in /system/config", async () => {
     await withTestHarness(async (harness) => {
       const allOn = Object.fromEntries(
@@ -53,7 +44,10 @@ describe("experiments settings", () => {
       );
       const put = await putExperiments(harness, allOn);
       expect(put.status).toBe(200);
-      expect(experimentsSchema.parse(await readJson(put))).toEqual(allOn);
+      expect(reportedExperimentsSchema.parse(await readJson(put))).toEqual({
+        ...allOn,
+        ...graduatedExperiments,
+      });
       expect(getExperiments(harness.db)).toEqual(allOn);
       expect(await configExperiments(harness)).toEqual(allOn);
     });
@@ -62,21 +56,13 @@ describe("experiments settings", () => {
   it("changes only the experiments a PUT names", async () => {
     await withTestHarness(async (harness) => {
       await putExperiments(harness, { serverMove: true });
-      const put = await putExperiments(harness, { updateWhenIdle: true });
+      const put = await putExperiments(harness, { serverRoutes: true });
       expect(put.status).toBe(200);
-      expect(experimentsSchema.parse(await readJson(put))).toEqual({
-        agentCpuPriority: false,
-        compactExpiredCache: false,
-        dismissReadNotifications: false,
+      expect(reportedExperimentsSchema.parse(await readJson(put))).toEqual({
+        ...defaultExperiments,
+        ...graduatedExperiments,
         serverMove: true,
-        performanceDiagnostics: false,
-        pluginUpdates: false,
-        resumeThreadsAfterRestart: false,
-        skipFocusedThreadNotifications: false,
-        threadContextCard: false,
-        threadRowMetadata: false,
-        updateWhenIdle: true,
-        walCheckpointWorker: false,
+        serverRoutes: true,
       });
       expect(
         harness.db.$client
@@ -85,7 +71,7 @@ describe("experiments settings", () => {
           )
           .all()
           .map((row) => row.key),
-      ).toEqual(["serverMove", "updateWhenIdle"]);
+      ).toEqual(["serverMove", "serverRoutes"]);
     });
   });
 
@@ -123,6 +109,13 @@ describe("experiments settings", () => {
       harness.db.$client.prepare("DELETE FROM system_experiments").run();
       expect(await configExperiments(harness)).toEqual(earlyAdopterExperiments);
       expect((await configExperiments(harness)).pluginUpdates).toBe(true);
+      expect((await configExperiments(harness)).sidebarPagination).toBe(true);
+
+      expect(
+        (await putExperiments(harness, { sidebarPagination: false })).status,
+      ).toBe(200);
+      expect((await configExperiments(harness)).sidebarPagination).toBe(false);
+      harness.db.$client.prepare("DELETE FROM system_experiments").run();
 
       const { earlyAdopter: omitted, ...legacy } = defaultAppSettings;
       expect(omitted).toBe(false);
@@ -134,6 +127,11 @@ describe("experiments settings", () => {
         earlyAdopter: false,
       });
       expect(await configExperiments(harness)).toEqual(defaultExperiments);
+      expect((await configExperiments(harness)).sidebarPagination).toBe(false);
+      expect(
+        (await putExperiments(harness, { sidebarPagination: true })).status,
+      ).toBe(200);
+      expect((await configExperiments(harness)).sidebarPagination).toBe(true);
     });
   });
 });

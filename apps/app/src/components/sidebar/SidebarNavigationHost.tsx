@@ -1,3 +1,4 @@
+import { RequiredPluginNotice } from "@/components/plugin/RequiredPluginNotice";
 import {
   useCallback,
   useEffect,
@@ -14,7 +15,7 @@ import { appToast } from "@/components/ui/app-toast";
 import { schedulePluginFrontendReconcile } from "@/lib/plugin-frontend-lazy";
 import { useSidebar } from "@/components/ui/sidebar.js";
 import type { ExperimentalSidebarNavigationSlot } from "@/lib/plugin-slots";
-import { SidebarNavigationCustomizePopoverContent } from "./SidebarNavigationCustomize";
+import { SidebarNavigationCustomizePopoverContent } from "./SidebarNavigationCustomizePopover";
 import type { ResolvedSidebarNavigation } from "./sidebarNavigationProvider";
 
 const SIDEBAR_NAVIGATION_SLOT_KIND = "sidebarNavigation";
@@ -130,12 +131,12 @@ export function SidebarNavigationProviderMount({
   if (resolved.kind === "loading") return null;
   if (resolved.kind === "missing") {
     return (
-      <div
-        role="status"
-        data-sidebar-navigation-placeholder="missing"
-        className="px-4 py-2 text-sm text-muted-foreground"
-      >
-        No navigation plugin is enabled.
+      <div data-sidebar-navigation-placeholder="missing">
+        <RequiredPluginNotice
+          pluginId="navigation"
+          part="sidebar navigation"
+          className="px-4 py-2"
+        />
       </div>
     );
   }
@@ -197,14 +198,13 @@ export function SidebarNavigationRegion({
   children: ReactNode;
 }) {
   const isRail = placement === "rail";
+  const { isCustomizing, setCustomizing, containerRef, focusReturnRef } =
+    customize;
   return (
-    <Popover
-      open={customize.isCustomizing}
-      onOpenChange={customize.setCustomizing}
-    >
+    <Popover open={isCustomizing} onOpenChange={setCustomizing}>
       <PopoverAnchor asChild>
         <nav
-          ref={customize.containerRef}
+          ref={containerRef}
           aria-label="Sidebar navigation"
           data-testid={
             isRail ? "sidebar-navigation-rail" : "sidebar-navigation-region"
@@ -218,8 +218,8 @@ export function SidebarNavigationRegion({
       <SidebarNavigationCustomizePopoverContent
         testId={isRail ? "nav-rail-customize" : "sidebar-navigation-customize"}
         placement={placement}
-        focusReturnRef={customize.focusReturnRef}
-        onClose={() => customize.setCustomizing(false)}
+        focusReturnRef={focusReturnRef}
+        onClose={() => setCustomizing(false)}
       />
     </Popover>
   );

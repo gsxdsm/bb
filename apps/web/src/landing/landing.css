@@ -43,7 +43,8 @@
   --gap-md: 12px;
   --text-meta: 13px;
   --z-site-header: 30;
-  --site-header-height: 82px;
+  --site-width: 1180px;
+  --site-header-height: 80px;
   --site-header-offset: 0px;
   /* Display type sits a step darker than the body ink (and a step lighter in
      dark) so headings lead without a weight change; --ink-strong is the same
@@ -109,8 +110,6 @@
   --mock-panel-open-dur: 900ms;
   --mock-panel-close-dur: 250ms;
   --mock-panel-ease: cubic-bezier(0.45, 0, 0.2, 1);
-  --mock-slide-dur: 1400ms;
-  --mock-slide-ease: cubic-bezier(0.45, 0, 0.55, 1);
   --font-sans:
     "Inter Variable", "Inter Fallback", Inter, -apple-system,
     BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
@@ -188,6 +187,7 @@ body {
 }
 
 .wrap {
+  --rule: color-mix(in oklab, var(--ink) 12%, var(--bg));
   max-width: 980px;
   margin: 0 auto;
   padding: 0 var(--wrap-gutter);
@@ -196,12 +196,11 @@ body {
 /* ── Nav ────────────────────────────────────────────────────────── */
 
 .nav {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  gap: 30px;
   align-items: center;
-  justify-content: space-between;
-  padding: 22px 0;
-  position: relative;
-  z-index: 10;
+  padding-block: 22px;
   animation: hdr-down 0.55s cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
@@ -210,7 +209,10 @@ body {
   top: 0;
   z-index: var(--z-site-header);
   margin-inline: calc(50% - 50vw);
-  padding-inline: calc(50vw - 50%);
+  /* Match the homepage width even inside narrower article and marketplace wraps. */
+  padding-inline: calc(
+    var(--wrap-gutter) + max(0px, (100vw - var(--site-width)) / 2)
+  );
   background-color: var(--bg);
 }
 
@@ -253,23 +255,8 @@ body:has(.nav-sticky)::before {
   position: absolute;
   inset: auto calc(50% - 50vw) 0;
   height: 1px;
-  background: var(--border-soft);
-  opacity: 0;
+  background: var(--rule);
   pointer-events: none;
-}
-
-@supports (animation-timeline: scroll()) {
-  .nav-sticky::after {
-    animation: nav-hairline linear both;
-    animation-timeline: scroll(root);
-    animation-range: 0 48px;
-  }
-}
-
-@keyframes nav-hairline {
-  to {
-    opacity: 1;
-  }
 }
 
 html:has(.nav-sticky) {
@@ -306,10 +293,10 @@ html:has(.nav-sticky) {
   background-image: url("../assets/bb-icon-dark.png");
 }
 
-.nav-centered {
-  display: grid;
-  grid-template-columns: 1fr auto 1fr;
-  column-gap: var(--gap-md);
+.bb-mark.logo-mark,
+.home .bb-mark {
+  background: var(--heading);
+  mask: url("/brand/bb-logo-flat-black.svg") center / contain no-repeat;
 }
 
 .logo {
@@ -323,16 +310,24 @@ html:has(.nav-sticky) {
 
 .nav-actions {
   display: flex;
-  gap: var(--gap-sm);
+  gap: 18px;
   align-items: center;
-  justify-self: end;
 }
 
 .nav-links {
   display: flex;
-  gap: 26px;
+  gap: 30px;
   align-items: center;
-  font-size: 14.5px;
+  font-size: 14px;
+  font-weight: 460;
+}
+
+.nav-mobile {
+  display: none;
+}
+
+.nav-sign-in {
+  margin-left: auto;
 }
 
 .nav-links a:not(.btn) {
@@ -343,8 +338,7 @@ html:has(.nav-sticky) {
   color: var(--ink);
 }
 
-.nav-links .nav-current,
-.nav-links a.nav-current {
+.nav-links a[aria-current="page"] {
   color: var(--ink);
 }
 
@@ -497,14 +491,12 @@ html:has(.nav-sticky) {
   height: 17px;
 }
 
-@media (min-width: 481px) {
-  .nav-github-stars {
-    display: inline-flex;
-    align-items: center;
-    gap: 5px;
-    width: auto;
-    padding: 0 var(--gap-sm);
-  }
+.nav-github-stars {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: auto;
+  padding: 0 var(--gap-sm);
 }
 
 .nav-star-count {
@@ -518,6 +510,7 @@ html:has(.nav-sticky) {
   display: inline-block;
   padding: 10px 20px;
   border-radius: calc(var(--radius) - 2px);
+  font-family: var(--font-sans);
   font-size: 14.5px;
   font-weight: 500;
   cursor: pointer;
@@ -559,26 +552,30 @@ html:has(.nav-sticky) {
   font-size: 13.5px;
 }
 
-.cta-row {
-  display: flex;
-  gap: 12px;
-  justify-content: center;
-  margin-top: 38px;
-  flex-wrap: wrap;
-}
-
-.cta-row-secondary {
-  margin-top: 18px;
-}
-
-/* Two equal-height CTAs — solid "Download for macOS" and an outline button
-   whose body is the copyable run command — over one centered caption. */
 .install-options {
   margin: 38px auto 0;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 13px;
+}
+
+.install-phone {
+  margin: 0;
+  font-size: 13.5px;
+  color: var(--subtle);
+}
+
+.install-phone a {
+  color: var(--ink);
+  font-weight: 500;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklab, var(--ink) 35%, transparent);
+  text-underline-offset: 3px;
+}
+
+.install-phone a:hover {
+  text-decoration-color: currentColor;
 }
 
 .install-actions {
@@ -590,7 +587,7 @@ html:has(.nav-sticky) {
 
 /* Hero-sized CTA: a touch larger than the base button. An explicit line-height
    keeps the <a> (inherits the body's 1.6) and the <button> (UA resets it to
-   `normal`) the same height, so their captions sit on one baseline. */
+   `normal`) the same height. */
 .btn-install {
   display: inline-flex;
   align-items: center;
@@ -600,16 +597,26 @@ html:has(.nav-sticky) {
   line-height: 1.5;
 }
 
-.nav-download,
+:is(.home, .nav) .btn {
+  border-radius: 9px;
+}
+
+:is(.home, .nav) .btn-primary {
+  background: var(--heading);
+}
+
+:is(.home, .nav) .btn-primary:hover {
+  background: var(--ink);
+}
+
+.nav-download {
+  padding: 6px 16px;
+}
+
 .dl-row-action .btn {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-}
-
-.nav-download .btn-ic {
-  width: var(--icon-sm);
-  height: var(--icon-sm);
 }
 
 .btn-ic {
@@ -704,8 +711,6 @@ html:has(.nav-sticky) {
   border-top-color: var(--ink);
 }
 
-/* Each button carries its own caption, directly beneath it, so the platform
-   note clearly targets its option rather than the pair. */
 .install-choice {
   display: flex;
   flex-direction: column;
@@ -727,21 +732,6 @@ html:has(.nav-sticky) {
 
 .install-note-link:hover {
   color: var(--ink);
-}
-
-.oss-link {
-  white-space: nowrap;
-}
-
-[data-download-area="test"] .btn:not(.cmd-btn) {
-  font-family: var(--font-sans);
-}
-
-.oss-ic {
-  width: var(--icon-sm);
-  height: var(--icon-sm);
-  margin-right: var(--gap-xs);
-  vertical-align: -2px;
 }
 
 .install-choice .install-send,
@@ -1233,147 +1223,6 @@ html:has(.nav-sticky) {
     0 30px 70px -32px color-mix(in oklab, var(--shade) 34%, transparent);
 }
 
-/* ── Self-constructing mock ───────────────────────────────────────────
-   On scroll-in the app assembles itself: frame drops in, title bar slides
-   down (dots pop), sidebar rows cascade from the left, then the
-   conversation rises and the composer settles in last. The `html.js` gate
-   holds it hidden from first paint; JS adds .constructing to play it.
-   Without JS the mock renders finished. */
-@keyframes c-frame {
-  from {
-    opacity: 0;
-    transform: translateY(26px) scale(0.985);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-
-@keyframes c-down {
-  from {
-    opacity: 0;
-    transform: translateY(-12px);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-
-@keyframes c-pop {
-  from {
-    opacity: 0;
-    transform: scale(0.3);
-  }
-  to {
-    opacity: 1;
-    transform: scale(1);
-  }
-}
-
-@keyframes c-left {
-  from {
-    opacity: 0;
-    transform: translateX(-14px);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-
-@keyframes c-up {
-  from {
-    opacity: 0;
-    transform: translateY(16px);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-
-/* When JS is available, hold the whole mock hidden from the first paint until
-   it scrolls into view and assembles. No-JS/prerender skip the `js` class, so
-   the finished mock stays visible. */
-html.js .mock[data-construct]:not(.constructing):not(.constructed) {
-  opacity: 0;
-}
-
-.mock.constructing {
-  animation: c-frame 0.5s cubic-bezier(0.16, 1, 0.3, 1) both;
-}
-
-/* title bar drops down, traffic-light dots pop in */
-.mock.constructing .mock-bar {
-  animation: c-down 0.44s cubic-bezier(0.16, 1, 0.3, 1) both;
-  animation-delay: 0.16s;
-}
-
-.mock.constructing .mock-dots i {
-  animation: c-pop 0.34s cubic-bezier(0.34, 1.56, 0.64, 1) both;
-}
-
-.mock.constructing .mock-dots i:nth-child(1) {
-  animation-delay: 0.3s;
-}
-
-.mock.constructing .mock-dots i:nth-child(2) {
-  animation-delay: 0.37s;
-}
-
-.mock.constructing .mock-dots i:nth-child(3) {
-  animation-delay: 0.44s;
-}
-
-/* sidebar rows cascade in from the left */
-.mock.constructing .side > *:not(.threads) {
-  animation: c-left 0.42s cubic-bezier(0.16, 1, 0.3, 1) both;
-}
-
-.mock.constructing .side > *:nth-child(1) {
-  animation-delay: 0.34s;
-}
-
-.mock.constructing .side > *:nth-child(2) {
-  animation-delay: 0.4s;
-}
-
-.mock.constructing .side > *:nth-child(3) {
-  animation-delay: 0.46s;
-}
-
-.mock.constructing .side > *:nth-child(4) {
-  animation-delay: 0.52s;
-}
-
-.mock.constructing .side > *:nth-child(5) {
-  animation-delay: 0.58s;
-}
-
-/* gear in the footer lands last */
-.mock.constructing .side > *:nth-child(7) {
-  animation-delay: 0.88s;
-}
-
-.mock.constructing .threads li {
-  animation: c-left 0.4s cubic-bezier(0.16, 1, 0.3, 1) both;
-  /* per-row delay set inline */
-}
-
-/* conversation rises message by message, composer settles in last */
-.mock.constructing .feed > * {
-  animation: c-up 0.46s cubic-bezier(0.16, 1, 0.3, 1) both;
-  /* per-message delay set inline */
-}
-
-.mock.constructing .main-new .composer,
-.mock.constructing .feed ~ .composer {
-  animation: c-up 0.5s cubic-bezier(0.16, 1, 0.3, 1) both;
-  animation-delay: 1s;
-}
-
 /* window title bar (mirrors the desktop app) */
 .mock-bar {
   display: flex;
@@ -1442,37 +1291,6 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
   gap: 8px;
 }
 
-.editor-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 3px 7px;
-}
-
-.editor-ic {
-  width: 17px;
-  height: 17px;
-  border-radius: 3px;
-  display: block;
-}
-
-.chev-xs {
-  width: 13px;
-  height: 13px;
-  color: var(--subtle);
-}
-
-.commit-btn {
-  border: 1px solid var(--border);
-  border-radius: 8px;
-  padding: 4px 12px;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--ink);
-}
-
 .mock-dots {
   display: inline-flex;
   gap: 7px;
@@ -1534,11 +1352,6 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
   margin-top: auto;
 }
 
-.trow-pin .trow-title {
-  font-weight: 500;
-  color: var(--ink);
-}
-
 .ri {
   width: 18px;
   height: 18px;
@@ -1577,11 +1390,6 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
   border: 0;
   font: inherit;
   cursor: pointer;
-}
-
-.active-act {
-  background: color-mix(in oklab, var(--ink) 7%, var(--bg));
-  color: var(--ink);
 }
 
 .side-foot {
@@ -1737,11 +1545,6 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
   background: var(--bg);
 }
 
-.main-new {
-  justify-content: flex-start;
-  padding: 16px 18px;
-}
-
 .feed {
   flex: 1;
   min-height: 0;
@@ -1798,181 +1601,11 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
   justify-content: flex-end;
 }
 
-/* Tool line for a spawned subagent — its child appears nested in the sidebar. */
-.msg-spawn {
-  color: var(--dim);
-}
-
-.msg-spawn strong {
-  font-weight: 600;
-  color: var(--ink);
-}
-
-/* AskUserQuestion tool — replaces the prompt box (recessed card in the
-   composer slot), mirroring the app's pending-interaction banner. */
-.askq {
-  padding: 12px 14px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--surface-recessed);
-}
-
-.askq-q {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--ink);
-}
-
-.askq-opts {
-  margin-top: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.askq-opt {
-  display: flex;
-  align-items: flex-start;
-  gap: 9px;
-  width: 100%;
-  padding: 7px 8px;
-  border: 0;
-  border-radius: 7px;
-  background: none;
-  text-align: left;
-  cursor: pointer;
-  transition: background 0.14s ease;
-}
-
-.askq-opt:hover {
-  background: var(--state-hover);
-}
-
-.askq-opt.on {
-  background: color-mix(in oklab, var(--accent) 8%, var(--bg));
-}
-
-.askq-radio {
-  margin-top: 1px;
-  width: 16px;
-  height: 16px;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  border: 1.5px solid var(--border);
-  border-radius: 50%;
-  color: var(--bg);
-}
-
-.askq-opt.on .askq-radio {
-  border-color: var(--accent);
-  background: var(--accent);
-}
-
-.askq-check {
-  width: 11px;
-  height: 11px;
-}
-
-.askq-text {
-  min-width: 0;
-}
-
-.askq-label {
-  display: block;
-  font-size: 13px;
-  font-weight: 500;
-  color: var(--ink);
-}
-
-.askq-desc {
-  display: block;
-  margin-top: 1px;
-  font-size: 11.5px;
-  line-height: 1.4;
-  color: var(--subtle);
-}
-
-.askq-actions {
-  margin-top: 12px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-}
-
-.askq-cancel {
-  padding: 5px 10px;
-  border-radius: 7px;
-  font-size: 12.5px;
-  font-weight: 500;
-  color: var(--dim);
-}
-
-.askq-submit {
-  padding: 5px 12px;
-  border-radius: 7px;
-  background: var(--ink);
-  color: var(--bg);
-  font-size: 12.5px;
-  font-weight: 500;
-}
-
 /* composer */
 .composer {
   flex-shrink: 0;
   border-top: 1px solid var(--border-soft);
   padding: 12px 16px 14px;
-}
-
-.composer-new {
-  border-top: none;
-  padding: 0;
-}
-
-.pr-bar {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  flex-wrap: wrap;
-  background: var(--surface);
-  border: 1px solid var(--border-soft);
-  border-radius: 8px;
-  padding: 7px 11px;
-  margin-bottom: 10px;
-  font-size: 12.5px;
-  color: var(--dim);
-}
-
-.pr-ic {
-  width: 14px;
-  height: 14px;
-  flex-shrink: 0;
-  color: var(--dim);
-}
-
-.pr-strong {
-  font-weight: 600;
-  color: var(--ink);
-}
-
-.pr-dim {
-  color: var(--subtle);
-}
-
-.pr-add {
-  color: var(--add);
-  font-weight: 500;
-}
-
-.pr-del {
-  color: var(--del);
-  font-weight: 500;
-}
-
-.pr-chev {
-  margin-left: auto;
-  color: var(--subtle);
 }
 
 .composer-box {
@@ -2094,28 +1727,11 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
   color: var(--subtle);
 }
 
-.ctx-chev {
-  width: 12px;
-  height: 12px;
-  flex-shrink: 0;
-  color: var(--subtle);
-}
-
 .ctx-branch {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   max-width: 180px;
-}
-
-.ctx-perm {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 3px 6px;
-  color: var(--spark);
-  font-weight: 500;
 }
 
 .ctx-spin {
@@ -2149,130 +1765,6 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
 .bar-toggle .ri {
   width: 17px;
   height: 17px;
-}
-
-/* Diff / secondary panel. */
-.diff-panel {
-  display: flex;
-  flex-direction: column;
-  width: 320px;
-  flex-shrink: 0;
-  min-width: 0;
-  border-left: 1px solid var(--border-soft);
-  background: var(--surface);
-  overflow: hidden;
-}
-
-.diff-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 12px 14px;
-  border-bottom: 1px solid var(--border-soft);
-}
-
-.diff-ic {
-  width: 16px;
-  height: 16px;
-  color: var(--dim);
-}
-
-.diff-title {
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.diff-stat {
-  font-size: 12px;
-  font-weight: 500;
-}
-
-.diff-close {
-  margin-left: auto;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
-  height: 26px;
-  border: 0;
-  background: none;
-  border-radius: 6px;
-  color: var(--subtle);
-  cursor: pointer;
-}
-
-.diff-close:hover {
-  background: var(--state-hover);
-  color: var(--ink);
-}
-
-.diff-close .ri {
-  width: 16px;
-  height: 16px;
-}
-
-.diff-file {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  padding: 9px 14px;
-  font-size: 12px;
-  color: var(--dim);
-  background: var(--surface-recessed);
-  border-bottom: 1px solid var(--border-soft);
-}
-
-.diff-file-ic {
-  width: 13px;
-  height: 13px;
-  color: var(--subtle);
-}
-
-.diff-body {
-  flex: 1;
-  overflow: hidden;
-  padding: 8px 0;
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  line-height: 1.75;
-}
-
-.dl {
-  display: flex;
-  padding: 0 12px;
-  white-space: pre;
-}
-
-.dl-sign {
-  width: 11px;
-  flex-shrink: 0;
-  color: var(--subtle);
-}
-
-.dl-text {
-  min-width: 0;
-}
-
-.dl-ctx {
-  color: var(--dim);
-}
-
-.dl-add {
-  background: color-mix(in oklab, var(--add) 13%, transparent);
-}
-
-.dl-add .dl-sign,
-.dl-add .dl-text {
-  color: color-mix(in oklab, var(--add) 62%, var(--ink));
-}
-
-.dl-del {
-  background: color-mix(in oklab, var(--del) 13%, transparent);
-}
-
-.dl-del .dl-sign,
-.dl-del .dl-text {
-  color: color-mix(in oklab, var(--del) 62%, var(--ink));
 }
 
 /* ── Bands ──────────────────────────────────────────────────────── */
@@ -2336,344 +1828,6 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
   align-items: center;
   justify-content: center;
   min-width: 0;
-}
-
-/* ── Band visual: Telegram-style chat with the bb bot ───────────── */
-
-.tg {
-  width: 100%;
-  max-width: 340px;
-  border: 1px solid var(--border);
-  border-radius: 18px;
-  overflow: hidden;
-  background: var(--bg);
-  box-shadow: 0 18px 50px -26px
-    color-mix(in oklab, var(--shade) 32%, transparent);
-}
-
-/* contact bar */
-.tg-bar {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 9px 12px;
-  border-bottom: 1px solid var(--border-soft);
-  background: var(--surface);
-}
-
-.tg-back {
-  width: 20px;
-  height: 20px;
-  flex-shrink: 0;
-  color: var(--accent);
-}
-
-.tg-contact {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  line-height: 1.15;
-}
-
-.tg-name {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--ink);
-}
-
-.tg-sub {
-  font-size: 11px;
-  color: var(--subtle);
-}
-
-.tg-av {
-  width: 30px;
-  height: 30px;
-  border-radius: 50%;
-  overflow: hidden;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--surface-recessed);
-}
-
-.tg-av img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-}
-
-/* wallpaper + messages. --tg-card is Telegram's own surface colour, not a bb
-   token: the mock imitates a foreign app, so its values are deliberately
-   literal in both schemes, like the wallpaper and the outgoing green bubble. */
-.tg-feed {
-  --tg-card: #fff;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 14px 12px;
-  min-height: 236px;
-  background-color: oklch(0.95 0.025 150);
-  background-image:
-    radial-gradient(
-      color-mix(in oklab, oklch(0.45 0.06 150) 9%, transparent) 1px,
-      transparent 1.5px
-    ),
-    linear-gradient(165deg, oklch(0.96 0.02 155), oklch(0.92 0.035 140));
-  background-size:
-    17px 17px,
-    100% 100%;
-}
-
-/* The messages live in their own layer so they can fade out together at the end
-   of the loop while the wallpaper underneath stays put (no reset flash). */
-.tg-msgs {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
-
-.tg-msgs.leaving {
-  animation: tg-leave 0.6s ease forwards;
-}
-
-@keyframes tg-leave {
-  to {
-    opacity: 0;
-  }
-}
-
-.tg-msg {
-  display: flex;
-  max-width: 86%;
-  animation: tg-in 0.42s cubic-bezier(0.16, 1, 0.3, 1) backwards;
-}
-
-.tg-out {
-  align-self: flex-end;
-  justify-content: flex-end;
-}
-
-.tg-in {
-  align-self: flex-start;
-}
-
-.tg-bubble {
-  padding: 7px 10px 7px 11px;
-  border-radius: 15px;
-  font-size: 13px;
-  line-height: 1.4;
-  box-shadow: 0 1px 1px rgba(0, 0, 0, 0.05);
-}
-
-.tg-in .tg-bubble {
-  background: var(--tg-card);
-  color: var(--ink-strong);
-  border-bottom-left-radius: 5px;
-}
-
-.tg-out .tg-bubble {
-  background: linear-gradient(180deg, #4ec264, #38ab53);
-  color: #fff;
-  border-bottom-right-radius: 5px;
-}
-
-.tg-time {
-  margin-left: 8px;
-  font-size: 10px;
-  opacity: 0.55;
-  white-space: nowrap;
-}
-
-/* The bb spawn command the bot runs, shown inline in its message. */
-.tg-cmd {
-  display: block;
-  margin-top: 6px;
-  padding: 5px 8px;
-  border-radius: 7px;
-  background: var(--surface-recessed);
-  color: var(--dim);
-  font-size: 11.5px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-/* the bb thread card the bot spawns */
-.tg-thread {
-  width: 100%;
-  background: var(--tg-card);
-  border: 1px solid var(--border-soft);
-  border-radius: 12px;
-  border-bottom-left-radius: 5px;
-  padding: 10px 11px;
-  box-shadow: 0 1px 1px rgba(0, 0, 0, 0.05);
-}
-
-.tg-thread-top {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-}
-
-.tg-thread-mark {
-  width: 16px;
-  height: 16px;
-  border-radius: 4px;
-  flex-shrink: 0;
-}
-
-.tg-thread-eyebrow {
-  font-size: 11px;
-  font-weight: 500;
-  color: var(--subtle);
-}
-
-.tg-stat {
-  position: relative;
-  flex-shrink: 0;
-  width: 76px;
-  height: 18px;
-  margin-left: auto;
-}
-
-.tg-thread-title {
-  margin-top: 7px;
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--ink);
-}
-
-.tg-thread-branch {
-  margin-top: 2px;
-  font-size: 11px;
-  color: var(--subtle);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.tg-stat-spawn,
-.tg-stat-run {
-  position: absolute;
-  right: 0;
-  top: 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-size: 11px;
-  font-weight: 500;
-  white-space: nowrap;
-}
-
-.tg-stat-spawn {
-  color: var(--accent);
-  animation: tg-fade-out 0.35s ease forwards;
-}
-
-.tg-stat-run {
-  opacity: 0;
-  color: var(--ok);
-  animation: tg-fade-in 0.35s ease forwards;
-}
-
-.tg-spin {
-  width: 12px;
-  height: 12px;
-  animation: spin 0.8s linear infinite;
-}
-
-.tg-rdot {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-  background: var(--ok);
-}
-
-/* composer */
-.tg-input {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-  padding: 9px 11px;
-  border-top: 1px solid var(--border-soft);
-  background: var(--surface);
-}
-
-.tg-attach {
-  width: 18px;
-  height: 18px;
-  flex-shrink: 0;
-  color: var(--subtle);
-}
-
-.tg-field {
-  flex: 1;
-  min-width: 0;
-  padding: 7px 12px;
-  border-radius: 99px;
-  background: var(--bg);
-  border: 1px solid var(--border-soft);
-  font-size: 12.5px;
-  color: var(--subtle);
-}
-
-.tg-send {
-  width: 30px;
-  height: 30px;
-  border-radius: 50%;
-  flex-shrink: 0;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  background: var(--accent);
-}
-
-.tg-send-ic {
-  width: 15px;
-  height: 15px;
-  color: #fff;
-}
-
-@keyframes tg-in {
-  from {
-    opacity: 0;
-    transform: translateY(8px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-@keyframes tg-fade-out {
-  to {
-    opacity: 0;
-  }
-}
-
-@keyframes tg-fade-in {
-  to {
-    opacity: 1;
-  }
-}
-
-/* Telegram mock, dark: the wallpaper and incoming bubbles follow Telegram's
-   own dark appearance (dark green-tinted wallpaper, graphite bubbles) so the
-   foreign app stays recognizable instead of glaring white on the dark page.
-   The outgoing green bubble is Telegram's in both schemes and stays put. */
-.dark .tg-feed {
-  --tg-card: oklch(0.28 0 0);
-  background-color: oklch(0.24 0.02 150);
-  background-image:
-    radial-gradient(
-      color-mix(in oklab, oklch(0.75 0.06 150) 10%, transparent) 1px,
-      transparent 1.5px
-    ),
-    linear-gradient(165deg, oklch(0.26 0.025 155), oklch(0.2 0.03 140));
 }
 
 .band-link {
@@ -3366,8 +2520,8 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
   z-index: 3;
   top: var(--bw-phone-top);
   left: calc(
-    var(--bw-fit-slice) - round(calc(312px * var(--pf)), 1px) - var(--bw-drop) * 24px /
-      var(--mock-scale, 0.62)
+    var(--bw-fit-slice) - round(calc(312px * var(--pf)), 1px) - var(--bw-drop) *
+      24px / var(--mock-scale, 0.62)
   );
   width: round(calc(312px * var(--pf)), 1px);
   height: round(calc(656px * var(--pf)), 1px);
@@ -3487,7 +2641,8 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
   flex: 1;
   flex-direction: column;
   min-height: 0;
-  padding: round(calc(10px * var(--pu)), 1px) round(calc(16px * var(--pu)), 1px) 0;
+  padding: round(calc(10px * var(--pu)), 1px) round(calc(16px * var(--pu)), 1px)
+    0;
   overflow: hidden;
 }
 
@@ -3510,7 +2665,8 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
 }
 
 .bw-m-say {
-  padding: round(calc(4px * var(--pu)), 1px) round(calc(8px * var(--pu)), 1px) round(calc(4px * var(--pu)), 1px) 0;
+  padding: round(calc(4px * var(--pu)), 1px) round(calc(8px * var(--pu)), 1px)
+    round(calc(4px * var(--pu)), 1px) 0;
   font-size: var(--mock-text-lg);
   line-height: round(calc(24px * var(--pu)), 1px);
   color: var(--ink);
@@ -3620,8 +2776,10 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
   align-items: center;
   gap: round(calc(4px * var(--pu)), 1px);
   height: round(calc(48px * var(--pu)), 1px);
-  margin: round(calc(12px * var(--pu)), 1px) round(calc(16px * var(--pu)), 1px) round(calc(34px * var(--pu)), 1px);
-  padding: 0 round(calc(4px * var(--pu)), 1px) 0 round(calc(14px * var(--pu)), 1px);
+  margin: round(calc(12px * var(--pu)), 1px) round(calc(16px * var(--pu)), 1px)
+    round(calc(34px * var(--pu)), 1px);
+  padding: 0 round(calc(4px * var(--pu)), 1px) 0
+    round(calc(14px * var(--pu)), 1px);
   border: 1px solid var(--border);
   border-radius: var(--radius-lg);
   background: var(--bg);
@@ -4176,231 +3334,6 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
   background: var(--border);
 }
 
-/* ── Statement (Band 4) ─────────────────────────────────────────── */
-
-.statement {
-  border-top: 1px solid var(--border-soft);
-  padding: 84px 0;
-  text-align: center;
-}
-
-.statement .sec-title {
-  margin-bottom: 0;
-}
-
-.statement > p {
-  color: var(--dim);
-  max-width: 560px;
-  margin: 16px auto 0;
-}
-
-.testimonials {
-  border-top: 1px solid var(--border-soft);
-  padding: 52px 0 56px;
-  text-align: center;
-}
-
-.testimonials .sec-title {
-  margin-bottom: 20px;
-}
-
-.tm-grid {
-  display: flex;
-  gap: var(--gap-md);
-  text-align: left;
-}
-
-.tm-pair {
-  display: flex;
-  flex: 1 1 0;
-  flex-direction: column;
-  gap: var(--gap-md);
-  min-width: 0;
-}
-
-.tm-col {
-  display: flex;
-  flex-direction: column;
-  gap: var(--gap-md);
-  min-width: 0;
-  list-style: none;
-}
-
-.tm-pair > .tm-col:last-child,
-.tm-col > .tm-item:last-child {
-  flex-grow: 1;
-}
-
-@media (min-width: 960px) {
-  .tm-pair {
-    flex: 2 1 0;
-    flex-direction: row;
-  }
-
-  .tm-pair > .tm-col {
-    flex: 1 1 0;
-  }
-}
-
-.tm-item {
-  display: flex;
-  min-width: 0;
-}
-
-.tm-card {
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  width: 100%;
-  padding: 14px;
-  border: 1px solid var(--border-soft);
-  border-radius: var(--radius-lg);
-  background: var(--surface);
-  transition:
-    background 0.15s ease,
-    border-color 0.15s ease;
-}
-
-.tm-card:hover {
-  border-color: var(--border);
-  background: var(--state-hover);
-}
-
-.tm-card:has(.tm-card-link:focus-visible) {
-  outline: 2px solid var(--accent);
-  outline-offset: 2px;
-}
-
-.tm-card-link {
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-}
-
-.tm-card-link:focus-visible {
-  outline: none;
-}
-
-.tm-quote {
-  color: var(--ink);
-  font-size: 14px;
-  line-height: 1.45;
-  text-wrap: pretty;
-  white-space: pre-line;
-}
-
-.tm-quote code {
-  font-family: var(--font-mono);
-  font-size: 0.92em;
-}
-
-.tm-author {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-}
-
-.tm-avatar {
-  width: 32px;
-  height: 32px;
-  flex-shrink: 0;
-  border-radius: 50%;
-  object-fit: cover;
-}
-
-.tm-initials {
-  display: grid;
-  place-items: center;
-  background: var(--surface-recessed);
-  border: 1px solid var(--border-soft);
-  color: var(--dim);
-  font-size: var(--text-label-small);
-  font-weight: 600;
-}
-
-.tm-who {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-width: 0;
-  line-height: 1.3;
-}
-
-.tm-name {
-  color: var(--heading);
-  font-size: var(--text-body-sm);
-  font-weight: 600;
-}
-
-.tm-name,
-.tm-byline {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.tm-byline {
-  color: var(--subtle);
-  font-size: var(--text-label-small);
-}
-
-.tm-source {
-  width: 15px;
-  height: 15px;
-  flex-shrink: 0;
-  color: var(--subtle);
-}
-
-@media (max-width: 720px) {
-  .testimonials {
-    padding: 56px 0;
-    text-align: left;
-  }
-}
-
-@media (max-width: 767px) {
-  .tm-grid {
-    flex-direction: column;
-  }
-
-  .tm-pair > .tm-col:last-child,
-  .tm-col > .tm-item:last-child {
-    flex-grow: 0;
-  }
-}
-
-@media (max-width: 560px) {
-  .tm-phone-pages .tm-grid {
-    flex-direction: row;
-    margin: -4px calc(-1 * var(--wrap-gutter)) -4px -4px;
-    padding: 4px var(--wrap-gutter) 4px 4px;
-    overflow-x: auto;
-    overscroll-behavior-x: contain;
-    scroll-padding-inline-start: 4px;
-    scroll-snap-type: x mandatory;
-    scrollbar-width: none;
-  }
-
-  .tm-phone-pages .tm-grid::-webkit-scrollbar {
-    display: none;
-  }
-
-  .tm-phone-pages .tm-pair {
-    display: contents;
-  }
-
-  .tm-phone-pages .tm-col {
-    flex: 0 0 min(300px, 100vw - var(--wrap-gutter) - var(--gap-md) - 50px);
-    scroll-snap-align: start;
-  }
-
-  .tm-phone-pages .tm-col > .tm-item:last-child {
-    flex-grow: 1;
-  }
-}
-
 /* ── Section titles, closer, footer ─────────────────────────────── */
 
 .sec-title {
@@ -4611,38 +3544,6 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
      chip row under the copy is redundant on narrow screens. */
   .band-copy .providers {
     display: none;
-  }
-}
-
-@media (max-width: 980px) {
-  .nav-centered {
-    grid-template-columns: auto 1fr auto;
-  }
-
-  .nav-centered .nav-links {
-    justify-self: center;
-  }
-}
-
-@media (min-width: 768px) {
-  .nav-centered {
-    grid-template-columns: 1fr auto auto;
-    column-gap: var(--gap-sm);
-  }
-
-  .nav-centered .nav-links {
-    justify-self: end;
-  }
-}
-
-@media (max-width: 860px) {
-  .nav-links {
-    gap: 16px;
-  }
-
-  .nav-links a,
-  .nav-menu summary {
-    white-space: nowrap;
   }
 }
 
@@ -4863,23 +3764,6 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
     width: var(--mock-desktop-width);
     zoom: var(--mock-scale, 0.62);
   }
-
-  /* Left-align the centered statement on mobile so it reads like the bands
-     above it instead of centered multi-line text on a narrow screen. */
-  .statement {
-    text-align: left;
-  }
-
-  .statement .cta-row {
-    justify-content: flex-start;
-  }
-
-  /* The full download CTA is repeated immediately below in the hero. Hide the
-     nav copy on mobile so the three utility links retain comfortable spacing. */
-  .nav-links .btn,
-  .nav-actions .btn {
-    display: none;
-  }
 }
 
 @media (max-width: 600px) {
@@ -4897,66 +3781,32 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
   }
 }
 
-@media (max-width: 500px) {
-  .nav-links .nav-wide {
-    display: none;
+@media (max-width: 960px) {
+  .nav-actions {
+    gap: 8px;
   }
 }
 
-@media (max-width: 480px) {
-  .nav-star-count {
-    display: none;
-  }
-}
-
-@media (min-width: 360px) and (max-width: 480px) {
-  .nav-centered .nav-star-count {
-    display: inline;
-  }
-
-  .nav.nav-centered {
-    display: flex;
-    justify-content: space-between;
-    column-gap: 0;
-  }
-
-  .nav-centered .nav-links,
-  .nav-centered .nav-actions {
-    display: contents;
-  }
-
-  .nav-centered .nav-github-stars {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    width: auto;
-    padding: 0 2px;
-  }
-}
-
-/* Give the remaining utility links a little more room on narrow phones. */
-@media (max-width: 430px) {
-  .nav-centered {
-    column-gap: 0;
+@media (width < 860px) {
+  .nav {
+    grid-template-columns: 1fr auto auto;
+    gap: var(--gap-sm);
   }
 
   .nav-links {
-    gap: 12px;
-    font-size: 13px;
+    gap: 16px;
+    white-space: nowrap;
+  }
+}
+
+@media (width < 768px) {
+  .nav {
+    grid-template-columns: auto 1fr auto;
+    gap: var(--gap-md);
   }
 
-  .nav-menu {
-    position: static;
-  }
-
-  .nav-menu-panel {
-    right: 0;
-    left: auto;
-    max-width: 100%;
-  }
-
-  .nav-links .nav-menu-panel a {
-    white-space: normal;
+  .nav-desktop {
+    justify-self: center;
   }
 }
 
@@ -4995,18 +3845,80 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
   }
 }
 
-@media (max-width: 359px) {
-  .nav-links {
-    gap: 10px;
+@media (max-width: 720px) {
+  :root {
+    --site-header-height: 68px;
   }
 
-  .nav-centered {
+  .nav {
     display: flex;
-    justify-content: space-between;
+    gap: 16px;
+    padding-block: 14px;
   }
 
-  .nav-links .nav-icon-button,
+  .nav-desktop {
+    display: none;
+  }
+
+  .nav-mobile {
+    display: flex;
+  }
+
+  .nav-mobile .nav-menu {
+    position: static;
+  }
+
+  .nav-mobile summary {
+    min-height: 40px;
+  }
+
+  .nav-mobile .nav-menu-panel {
+    top: 94%;
+    left: auto;
+    right: var(--wrap-gutter);
+    max-width: calc(100% - var(--wrap-gutter) * 2);
+  }
+
+  .nav-mobile hr {
+    border: 0;
+    border-top: 1px solid var(--rule);
+    margin: 5px 10px;
+  }
+
   .nav-actions {
+    margin-left: auto;
+    gap: 16px;
+  }
+
+  .nav-download {
+    padding-inline: 10px;
+  }
+}
+
+@media (max-width: 480px) {
+  .nav-github-stars {
+    gap: 4px;
+    padding: 0 2px;
+  }
+}
+
+@media (max-width: 430px) {
+  .logo-mark {
+    width: 27px;
+  }
+
+  .nav-links .nav-menu-panel a {
+    white-space: normal;
+  }
+}
+
+@media (max-width: 370px) {
+  .home,
+  .nav {
+    --wrap-gutter: 20px;
+  }
+
+  .nav-github-stars {
     display: none;
   }
 }
@@ -5087,13 +3999,6 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
     opacity: 1;
   }
 
-  .tg-msg,
-  .tg-stat-spawn,
-  .tg-stat-run,
-  .tg-spin {
-    animation: none;
-  }
-
   .sb-thread,
   .sb-run,
   .sb-done,
@@ -5110,15 +4015,6 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
     opacity: 1;
   }
 
-  /* Static spawned thread when motion is reduced. */
-  .tg-stat-spawn {
-    opacity: 0;
-  }
-
-  .tg-stat-run {
-    opacity: 1;
-  }
-
   .btn,
   .plogo,
   .trow,
@@ -5127,356 +4023,42 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
     transition: none;
   }
 
-  /* The mock construction is JS-gated off here, but keep it inert as a
-     safety net so the finished app always shows. */
-  html.js .mock[data-construct]:not(.constructing):not(.constructed) {
-    opacity: 1;
-  }
-
-  .mock.constructing,
-  .mock.constructing .mock-bar,
-  .mock.constructing .mock-dots i,
-  .mock.constructing .side > *,
-  .mock.constructing .threads li,
-  .mock.constructing .feed > *,
-  .mock.constructing .composer,
   .kid-li {
     animation: none;
   }
 }
 
-@property --mx-canvas {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: white;
-}
-
-@property --mx-ink {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: black;
-}
-
-@property --mx-side {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: white;
-}
-
-@property --mx-accent {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: blue;
-}
-
-@property --mx-ok {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: green;
-}
-
-@property --mx-warn {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: orange;
-}
-
-@property --mx-purple {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: purple;
-}
-
-@property --mx-red {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: red;
-}
-
-@property --mx-cyan {
-  syntax: "<color>";
-  inherits: true;
-  initial-value: teal;
-}
-
-@property --mx-line {
-  syntax: "<percentage>";
-  inherits: true;
-  initial-value: 14%;
-}
-
-@property --mx-side-w {
-  syntax: "<length>";
-  inherits: true;
-  initial-value: 192px;
-}
-
-@property --mx-panel-w {
-  syntax: "<length>";
-  inherits: true;
-  initial-value: 0px;
-}
-
 .bw-morph {
   --mock-visible-width: 924px;
-}
-
-.bw-morph,
-.bw-morph {
-  --mx-canvas: var(--bg);
-  --mx-ink: var(--ink);
   --mx-side: var(--surface);
-  --mx-accent: var(--accent);
   --mx-ok: var(--ok);
+  --mx-accent: var(--accent);
   --mx-warn: var(--spark);
-  --mx-purple: oklch(0.55 0.17 300);
+  --mx-purple: oklch(0.6 0.15 300);
   --mx-red: var(--del);
   --mx-cyan: oklch(0.6 0.1 220);
-  --mx-line: var(--border-mix-light);
-  --mx-page-bg: var(--bg);
-  --mx-page-ink: var(--ink);
-  --mx-page-surface: var(--surface);
-  --mx-page-accent: var(--accent);
-  --mx-page-ok: var(--ok);
-  --mx-page-spark: var(--spark);
-  --mx-page-del: var(--del);
-  --mx-page-line: var(--border-mix-light);
-}
-
-.mx-pane {
-  --mx-side-w: 192px;
+  --mx-side-w: var(--rhb-side-w);
   --mx-panel-w: 0px;
 }
 
-.mx-pane.mx-stock {
-  --mx-canvas: var(--mx-page-bg);
-  --mx-ink: var(--mx-page-ink);
-  --mx-side: var(--mx-page-surface);
-  --mx-accent: var(--mx-page-accent);
-  --mx-ok: var(--mx-page-ok);
-  --mx-warn: var(--mx-page-spark);
-  --mx-purple: oklch(0.55 0.17 300);
-  --mx-red: var(--mx-page-del);
-  --mx-cyan: oklch(0.6 0.1 220);
-  --mx-line: var(--mx-page-line);
-}
-
-.bw-morph {
-  --mx-slide: var(--mock-slide-dur) var(--mock-slide-ease);
-  transition:
-    --mx-canvas var(--mx-slide),
-    --mx-ink var(--mx-slide),
-    --mx-side var(--mx-slide),
-    --mx-accent var(--mx-slide),
-    --mx-ok var(--mx-slide),
-    --mx-warn var(--mx-slide),
-    --mx-purple var(--mx-slide),
-    --mx-red var(--mx-slide),
-    --mx-cyan var(--mx-slide),
-    --mx-line var(--mx-slide),
-    --mx-side-w var(--mx-slide),
-    --mx-panel-w var(--mx-slide);
-}
-
-.dark .mx-stock {
-  --mx-line: var(--border-mix-dark);
-}
-
-.mx-files {
-  --mx-canvas: #1a1b26;
-  --mx-ink: #c0caf5;
-  --mx-side: color-mix(in oklch, #c0caf5 4.3%, #1a1b26);
-  --mx-accent: #7aa2f7;
-  --mx-ok: #9ece6a;
-  --mx-warn: #e0af68;
-  --mx-purple: #bb9af7;
-  --mx-red: #f7768e;
-  --mx-cyan: #7dcfff;
-  --mx-line: var(--border-mix-dark);
-}
-
 .mx-graph {
-  --mx-canvas: #151515;
-  --mx-ink: #e3e3dd;
-  --mx-side: #181818;
-  --mx-accent: #88c0d0;
-  --mx-ok: #3fa266;
-  --mx-warn: #f1b467;
-  --mx-purple: #b267e6;
-  --mx-red: #e34671;
-  --mx-cyan: #88c0d0;
-  --mx-line: 17%;
   --mx-panel-w: 440px;
 }
-
-.mx-taskboard {
-  --mx-canvas: #fcfcfc;
-  --mx-ink: #5c6166;
-  --mx-side: #f8f9fa;
-  --mx-accent: #f29718;
-  --mx-ok: #6cbf43;
-  --mx-warn: #f29718;
-  --mx-purple: #a37acc;
-  --mx-red: #e65050;
-  --mx-cyan: #22a4e6;
-  --mx-line: var(--border-mix-light);
-}
-
 .mx-shelves {
-  --mx-canvas: #242936;
-  --mx-ink: #cccac2;
-  --mx-side: #1f2430;
-  --mx-accent: #ffcc66;
-  --mx-ok: #87d96c;
-  --mx-warn: #ffcc66;
-  --mx-purple: #dfbfff;
-  --mx-red: #ff6666;
-  --mx-cyan: #73d0ff;
-  --mx-line: var(--border-mix-dark);
   --mx-side-w: 256px;
 }
-
 .mx-collapsed {
   --mx-side-w: 0px;
 }
-
-.mx-window,
-.mx-pane {
-  --bg: var(--mx-canvas);
-  --ink: var(--mx-ink);
-  --ink-strong: var(--mx-ink);
-  --dim: color-mix(in oklch, var(--mx-ink) 84%, var(--mx-canvas));
-  --subtle: color-mix(in oklch, var(--mx-ink) 64%, var(--mx-canvas));
-  --border: color-mix(in oklch, var(--mx-ink) var(--mx-line), var(--mx-canvas));
-  --border-soft: color-mix(
-    in oklab,
-    var(--mx-ink) calc(var(--mx-line) * 0.57),
-    var(--mx-canvas)
-  );
-  --surface: color-mix(
-    in oklab,
-    var(--mx-ink) calc(var(--mx-line) * 0.25),
-    var(--mx-canvas)
-  );
-  --surface-recessed: color-mix(
-    in oklab,
-    var(--mx-ink) calc(var(--mx-line) * 0.43),
-    var(--mx-canvas)
-  );
-  --state-hover: color-mix(
-    in oklab,
-    var(--mx-ink) calc(var(--mx-line) * 0.45),
-    var(--mx-canvas)
-  );
-  --label-muted: var(--subtle);
-  --accent: var(--mx-accent);
-  --ok: var(--mx-ok);
-  --attention: var(--mx-warn);
-  color: var(--ink);
-}
-
-.mx-window .bar-left {
-  width: calc(44px + max(var(--mx-side-w), 128px));
-}
-
-.mx-collapsed .mx-window .bar-left {
-  border-right-color: transparent;
-}
-
 .mx-body {
   position: relative;
-  overflow: hidden;
 }
-
 .mx-pane {
   position: absolute;
-  inset: 0;
+  inset: 0 0 0 var(--rhb-rail-w);
   display: flex;
-  background: var(--bg);
   color: var(--ink);
 }
-
-.mx-pane.is-entering {
-  animation: mx-slide-in var(--mx-slide) both;
-}
-
-.mx-pane.is-leaving {
-  animation: mx-slide-out var(--mx-slide) both;
-}
-
-@keyframes mx-slide-in {
-  from {
-    transform: translateX(100%);
-  }
-}
-
-@keyframes mx-slide-out {
-  to {
-    transform: translateX(-100%);
-  }
-}
-
-.mx-titles {
-  display: inline-grid;
-  min-width: 0;
-}
-
-.mx-window {
-  container-type: inline-size;
-}
-
-.mx-window .bar-main {
-  overflow: hidden;
-}
-
-.mx-title {
-  display: inline-flex;
-  grid-area: 1 / 1;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.mx-title.is-entering {
-  animation: mx-title-in var(--mx-slide) both;
-}
-
-.mx-title.is-leaving {
-  animation: mx-title-out var(--mx-slide) both;
-}
-
-@keyframes mx-title-in {
-  from {
-    transform: translateX(100cqw);
-  }
-}
-
-@keyframes mx-title-out {
-  to {
-    transform: translateX(-100cqw);
-  }
-}
-
-.mx-title-text {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-
-.mx-rail-plugin {
-  height: 0;
-  margin-top: -6px;
-  opacity: 0;
-  overflow: hidden;
-}
-
-.mx-rail-plugin.is-on {
-  height: 28px;
-  margin-top: 0;
-  opacity: 1;
-}
-
 .mx-side-slot,
 .mx-center,
 .mx-panel-slot {
@@ -5505,20 +4087,6 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
   position: absolute;
   inset: 0;
   z-index: 2;
-}
-
-.bw-morph .side.mx-fill {
-  right: auto;
-  border-right: 0;
-  background: var(--mx-side);
-}
-
-.bw-morph .mx-side-threads {
-  width: max(192px, 100%);
-}
-
-.bw-morph .mx-side-shelves {
-  width: max(256px, 100%);
 }
 
 .mx-center > .main {
@@ -5895,59 +4463,49 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
   font-size: var(--mock-text-xs);
 }
 
-.mx-fe-doc {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  padding: 22px 36px;
-  color: var(--ink);
+.mx-fe-code {
+  padding: 18px 0;
+  counter-reset: line;
 }
-
-.mx-fe-h1 {
-  padding-bottom: 8px;
-  border-bottom: 1px solid var(--border-soft);
-  font-size: 22px;
-  font-weight: 600;
-  color: var(--ink-strong);
+.mx-fe-code code {
+  display: block;
+  position: relative;
+  padding: 0 10px 0 56px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 13px/23px var(--font-mono);
+  min-height: 23px;
+  counter-increment: line;
 }
-
-.mx-fe-h2 {
-  margin-top: 6px;
-  font-size: var(--mock-text-lg);
-  font-weight: 600;
-  color: var(--ink-strong);
+.mx-fe-code code::before {
+  content: counter(line);
+  position: absolute;
+  left: 0;
+  width: 34px;
+  text-align: right;
+  color: var(--subtle);
 }
-
-.mx-fe-p {
-  font-size: var(--mock-text-base);
-  line-height: 1.55;
+.mx-fe-code code:nth-child(4) {
+  background: var(--state-hover);
 }
-
-.mx-fe-p code,
-.mx-fe-pre {
-  font-family: var(--font-mono);
-  font-size: var(--mock-text-sm);
+.mx-fe-code :is(b, em, strong, u, i) {
+  font: inherit;
+  text-decoration: none;
 }
-
-.mx-fe-p code {
-  padding: 1px 5px;
-  border-radius: var(--radius-xs);
-  background: var(--surface-recessed);
-}
-
-.mx-fe-pre {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-  padding: 10px 12px;
-  border: 1px solid var(--border-soft);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-}
-
-.mx-fe-pre em {
-  font-style: normal;
+.mx-fe-code b {
   color: var(--mx-red);
+}
+.mx-fe-code em {
+  color: var(--mx-string, var(--mx-ok));
+}
+.mx-fe-code strong {
+  color: var(--mx-function, var(--mx-accent));
+}
+.mx-fe-code u {
+  color: var(--mx-cyan);
+}
+.mx-fe-code i {
+  color: var(--mx-purple);
 }
 
 .mx-sh-scope,
@@ -6251,7 +4809,7 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
   color: var(--ink);
 }
 
-@media (max-width: 587px) {
+@media (max-width: 560px) {
   .bw.bw-morph {
     --mock-visible-width: 400px;
     zoom: var(--mock-scale, 0.88);
@@ -6312,8 +4870,17 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
     display: none;
   }
 
-  .mx-fe-doc {
-    padding: 18px 16px;
+  .mx-fe-code {
+    padding: 12px 0;
+  }
+  .mx-fe-code code {
+    font: 11px/17px var(--font-mono);
+    min-height: 17px;
+    padding-left: 30px;
+    padding-right: 6px;
+  }
+  .mx-fe-code code::before {
+    width: 20px;
   }
 }
 
@@ -6967,12 +5534,6 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
   }
 }
 
-@media (prefers-reduced-motion: reduce) {
-  .bw-morph {
-    transition: none;
-  }
-}
-
 .mock-ui .rhb-turn-fold {
   display: grid;
   grid-template-rows: 1fr;
@@ -7043,7 +5604,7 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
 
   .bw-lead .rail,
   .bw-lead .side,
-  .bw-morph .mx-pane > .rail {
+  .bw-morph .mx-body > .rail {
     display: none;
   }
 
@@ -7069,6 +5630,9 @@ html.js .mock[data-construct]:not(.constructing):not(.constructed) {
     border-right: 0;
   }
 
+  .bw-morph .mx-pane {
+    left: 0;
+  }
   .bw-morph .mx-center {
     flex: 1 1 auto;
     width: auto;

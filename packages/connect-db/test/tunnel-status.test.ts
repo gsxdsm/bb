@@ -1,13 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
-  NEXT_TUNNEL_STALE_MS,
   TUNNEL_STATUS_HEADER,
   TUNNEL_STATUS_URL,
   isLive,
-  nextTunnelConnected,
-  presenceWritesOnChange,
   readTunnelConnected,
-  tunnelConnectedLookup,
 } from "../src/index.js";
 
 function namespaceAnswering(answer: (url: string) => Promise<Response>) {
@@ -81,28 +77,6 @@ describe("readTunnelConnected", () => {
   });
 });
 
-describe("presence mode", () => {
-  it("is on-change only for that exact value, so a mistyped setting keeps the periodic write", () => {
-    expect(presenceWritesOnChange({})).toBe(false);
-    expect(presenceWritesOnChange({ PRESENCE_WRITES: "periodic" })).toBe(false);
-    expect(presenceWritesOnChange({ PRESENCE_WRITES: "on-change" })).toBe(true);
-    expect(presenceWritesOnChange({ PRESENCE_WRITES: "on" })).toBe(false);
-    expect(presenceWritesOnChange({ PRESENCE_WRITES: "onchange" })).toBe(false);
-  });
-
-  it("only asks tunnel objects in on-change mode", async () => {
-    const probe = namespaceAnswering(async () =>
-      statusResponse({ connected: true }),
-    );
-    expect(tunnelConnectedLookup({}, probe.namespace)).toBeNull();
-    const lookup = tunnelConnectedLookup(
-      { PRESENCE_WRITES: "on-change" },
-      probe.namespace,
-    );
-    await expect(lookup?.("sawyer")).resolves.toBe(true);
-  });
-});
-
 describe("isLive", () => {
   const base = { now: 1_000_000, offlineAfterMs: 90_000 };
 
@@ -125,42 +99,5 @@ describe("isLive", () => {
     expect(isLive({ ...base, lastSeenMs: null, tunnelConnected: null })).toBe(
       false,
     );
-  });
-});
-
-describe("nextTunnelConnected", () => {
-  const now = 1_000_000_000;
-
-  it("holds while a gate machine is on record and its last event is fresh", () => {
-    expect(
-      nextTunnelConnected(
-        {
-          nextTunnelGate: "fly-a",
-          nextTunnelAt: new Date(now - NEXT_TUNNEL_STALE_MS + 1),
-        },
-        now,
-      ),
-    ).toBe(true);
-  });
-
-  it("lapses when the gate went quiet or reported a disconnect", () => {
-    expect(
-      nextTunnelConnected(
-        {
-          nextTunnelGate: "fly-a",
-          nextTunnelAt: new Date(now - NEXT_TUNNEL_STALE_MS),
-        },
-        now,
-      ),
-    ).toBe(false);
-    expect(
-      nextTunnelConnected(
-        { nextTunnelGate: null, nextTunnelAt: new Date(now) },
-        now,
-      ),
-    ).toBe(false);
-    expect(
-      nextTunnelConnected({ nextTunnelGate: null, nextTunnelAt: null }, now),
-    ).toBe(false);
   });
 });

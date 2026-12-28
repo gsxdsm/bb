@@ -25,7 +25,10 @@ import {
   isCommandTimeoutError,
   runtimeErrorLogFields,
 } from "../lib/error-log-fields.js";
-import { isDispatchRequeuedRecently } from "./dispatch-hooks.js";
+import {
+  isDispatchRequeuedRecently,
+  isPluginDispatchRequeuedRecently,
+} from "./dispatch-hooks.js";
 import { recordQueuedMessageDrainFailure } from "./queue-drain-failure.js";
 import { clearQueuedMessageWait } from "./queue-waits.js";
 import { defineItemSweep, type ItemSweep } from "../system/item-sweep.js";
@@ -258,16 +261,9 @@ async function executePreparedQueuedMessageDispatch(
         deps.db,
         wake.hostId,
       )) {
-        for (const row of listQueuedThreadMessagesWaitingOnKind(deps.db, {
-          kind: "host-offline",
-          threadId,
-        })) {
-          await attemptAutomaticQueuedMessage(deps, row, {
-            now: Date.now(),
-            respectRequeuePacing: false,
-            retryingFailure: false,
-          });
-        }
+        await offerHostOfflineQueuedMessages(deps, threadId, {
+          respectRequeuePacing: false,
+        });
       }
       return;
     case "app-update-released":
@@ -288,6 +284,7 @@ async function executePreparedQueuedMessageDispatch(
       await runWorkspaceReadyDispatch(deps, wake.threadId);
       return;
     case "thread-ready":
+      releaseProvisioningWaitsOnIdleThread(deps, wake.threadId);
       await runThreadReadyDispatch(deps, wake.threadId);
       return;
     case "turn-started":
@@ -322,6 +319,42 @@ async function executePreparedQueuedMessageDispatch(
       await orphanedPluginWaitSweep(deps, wake.plugins).run(deps, Date.now());
       return;
   }
+}
+
+function releaseProvisioningWaitsOnIdleThread(
+  deps: QueueDispatchDeps,
+  threadId: string,
+): void {
+  if (getThread(deps.db, threadId)?.status !== "idle") return;
+  clearThreadQueueWaitsOfKind(deps, { threadId, kind: "provisioning" });
+}
+
+async function offerHostOfflineQueuedMessages(
+  deps: QueueDispatchDeps,
+  threadId: string,
+  args: { respectRequeuePacing: boolean },
+): Promise<void> {
+  for (const row of listQueuedThreadMessagesWaitingOnKind(deps.db, {
+    kind: "host-offline",
+    threadId,
+  })) {
+    await attemptAutomaticQueuedMessage(deps, row, {
+      now: Date.now(),
+      respectRequeuePacing: args.respectRequeuePacing,
+      retryingFailure: false,
+    });
+  }
+}
+
+function listThreadIdsParkedOnConnectedHosts(
+  deps: QueueDispatchDeps,
+): string[] {
+  return deps.hub
+    .listConnectedHostIds()
+    .filter((hostId) => !isMachineWaitingForExecution(deps, hostId))
+    .flatMap((hostId) =>
+      listThreadIdsWithHostOfflineQueueWaits(deps.db, hostId),
+    );
 }
 
 async function runThreadReadyDispatch(
@@ -458,7 +491,8 @@ async function attemptAutomaticQueuedMessage(
     return;
   if (getQueuedThreadMessage(deps.db, row.id) === null) return;
   const thread = getThread(deps.db, row.threadId);
-  if (!thread || thread.deletedAt !== null) return;
+  if (!thread || thread.archivedAt !== null || thread.deletedAt !== null)
+    return;
   try {
     await sendQueuedMessage(deps, {
       claimPolicy: {
@@ -508,9 +542,13 @@ async function runPluginRecheckDispatch(
 ): Promise<void> {
   const now = Date.now();
   for (const row of listQueuedThreadMessagePluginWaitRefs(deps.db)) {
+    const pluginId = row.waitHolder.slice(
+      QUEUED_MESSAGE_PLUGIN_WAIT_HOLDER_PREFIX.length,
+    );
+    if (isPluginDispatchRequeuedRecently(row.threadId, pluginId)) continue;
     await attemptAutomaticQueuedMessage(deps, row, {
       now,
-      respectRequeuePacing: true,
+      respectRequeuePacing: false,
       retryingFailure: false,
     });
   }
@@ -595,6 +633,7 @@ export function failedQueueRetrySweep(
 }
 
 type IdleQueueRecoveryItem =
+  | { kind: "host-returned-thread"; threadId: string }
   | { kind: "idle-thread"; threadId: string }
   | { kind: "busy-thread-notice"; row: QueuedMessageDispatchRef };
 
@@ -603,6 +642,12 @@ export function idleThreadQueueSweep(deps: QueueDispatchDeps): ItemSweep {
     name: "queued-message-auto-send",
     concurrency: 1,
     list: () => [
+      ...listThreadIdsParkedOnConnectedHosts(deps).map(
+        (threadId): IdleQueueRecoveryItem => ({
+          kind: "host-returned-thread",
+          threadId,
+        }),
+      ),
       ...listIdleThreadsWithQueuedMessages(deps.db).map(
         (candidate): IdleQueueRecoveryItem => ({
           kind: "idle-thread",
@@ -613,18 +658,32 @@ export function idleThreadQueueSweep(deps: QueueDispatchDeps): ItemSweep {
         (row): IdleQueueRecoveryItem => ({ kind: "busy-thread-notice", row }),
       ),
     ],
-    key: (item) =>
-      item.kind === "idle-thread"
-        ? `thread:${item.threadId}`
-        : `notice:${item.row.id}`,
-    process: (item) =>
-      item.kind === "idle-thread"
-        ? runThreadReadyDispatch(deps, item.threadId)
-        : attemptAutomaticQueuedMessage(deps, item.row, {
+    key: (item) => {
+      switch (item.kind) {
+        case "host-returned-thread":
+          return `host-offline:${item.threadId}`;
+        case "idle-thread":
+          return `thread:${item.threadId}`;
+        case "busy-thread-notice":
+          return `notice:${item.row.id}`;
+      }
+    },
+    process: (item) => {
+      switch (item.kind) {
+        case "host-returned-thread":
+          return offerHostOfflineQueuedMessages(deps, item.threadId, {
+            respectRequeuePacing: true,
+          });
+        case "idle-thread":
+          return runThreadReadyDispatch(deps, item.threadId);
+        case "busy-thread-notice":
+          return attemptAutomaticQueuedMessage(deps, item.row, {
             now: Date.now(),
             respectRequeuePacing: true,
             retryingFailure: false,
-          }),
+          });
+      }
+    },
   });
 }
 

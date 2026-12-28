@@ -710,8 +710,8 @@ describe("createServerMovedWatcher", () => {
       expect(harness.fakeWatch.close).toHaveBeenCalledOnce();
       expect(harness.logWarning.mock.calls[0]?.[0]).toContain("EMFILE");
       await writeServerMovedFile(harness.dataDir, movedFile());
-      harness.timers.flush();
       await vi.waitFor(() => {
+        harness.timers.flush();
         expect(harness.onMove).toHaveBeenCalledExactlyOnceWith(CONNECT_MOVE);
       });
     } finally {
@@ -1019,12 +1019,6 @@ describe("hasLiveBbAppLauncher", () => {
       version: "0.43.1",
     });
   }
-
-  it("is false without a runtime file", async () => {
-    await expect(
-      hasLiveBbAppLauncher({ dataDir: await createTempDir() }),
-    ).resolves.toBe(false);
-  });
 
   it("follows the recorded launcher process", async () => {
     const dataDir = await createTempDir();

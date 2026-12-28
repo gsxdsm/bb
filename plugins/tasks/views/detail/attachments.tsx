@@ -1,4 +1,4 @@
-import { experimental_saveFile } from "@get-bb/plugin-sdk/app";
+import { saveFile } from "@get-bb/plugin/experimental-ui";
 import { useEffect, useState } from "react";
 import { attachmentDownloadUrl } from "../../shared/attachments.js";
 import type { Attachment } from "../../shared/contract.js";
@@ -8,7 +8,9 @@ import {
   ConfirmDeleteDialog,
   ConfirmDeleteDialogContent,
 } from "@/components/ui/confirm-delete-dialog";
+import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Icon } from "@/components/ui/icon";
+import { isNonImeKey } from "@/lib/ime-keyboard";
 
 let tokenPromise: Promise<string> | null = null;
 
@@ -76,7 +78,7 @@ export function Lightbox({
 }) {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (!isNonImeKey(event, "Escape")) return;
       event.preventDefault();
       event.stopPropagation();
       onClose();
@@ -119,7 +121,12 @@ export function Lightbox({
 function RemovalSpinner() {
   return (
     <span role="status" aria-label="Removing" className="inline-flex">
-      <Icon name="Spinner" className="size-3.5 animate-spin" aria-hidden />
+      <ActivityMotion
+        motion="spin"
+        icon="Spinner"
+        iconClassName="size-3.5"
+        aria-hidden
+      />
     </span>
   );
 }
@@ -194,7 +201,7 @@ export function AttachmentsGrid({
         download={attachment.fileName}
         onClick={(event) => {
           event.preventDefault();
-          void experimental_saveFile({
+          void saveFile({
             url: attachmentDownloadUrl(attachment.id),
             fileName: attachment.fileName,
           });

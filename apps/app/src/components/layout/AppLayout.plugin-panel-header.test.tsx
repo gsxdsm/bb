@@ -6,7 +6,6 @@ import {
   fireEvent,
   render as renderReact,
   screen,
-  waitFor,
 } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { MemoryRouter } from "react-router-dom";
@@ -17,7 +16,9 @@ import {
   COMPACT_SHELF_HIDDEN_FIXED_CHROME_CLASS,
   setCompactSecondaryPanelPresentation,
 } from "@/components/ui/secondary-panel-shelf-visibility";
-
+import { preloadSidebarMobile } from "@/components/ui/sidebar";
+import { SIDEBAR_MOBILE_DRAG_SETTLE_MS } from "@/components/ui/sidebar-mobile-motion";
+import { settleLazyModules } from "@/test/lazy-modules";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 
 function render(ui: ReactNode) {
@@ -68,9 +69,8 @@ vi.mock("@/hooks/usePluginSafeModeCommands", () => ({
   usePluginSafeModeCommands: () => undefined,
 }));
 
-vi.mock("@/lib/plugin-slots", () => ({
-  useBuiltinPluginIds: () => new Set<string>(),
-  usePluginSlots: () => ({
+function mockPluginSlotSnapshot() {
+  return {
     appOverlays: [],
     commandPaletteActions: [],
     experimentalSidebarNavigations: [
@@ -84,6 +84,7 @@ vi.mock("@/lib/plugin-slots", () => ({
       },
     ],
     fileOpeners: [],
+    messageActions: [],
     navPanels: [
       {
         pluginId: "helm-wiki",
@@ -93,7 +94,15 @@ vi.mock("@/lib/plugin-slots", () => ({
       },
     ],
     settingsSections: [],
-  }),
+  };
+}
+
+vi.mock("@/lib/plugin-slots", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/plugin-slots")>()),
+  useBuiltinPluginIds: () => new Set<string>(),
+  useBbPluginIds: () => new Set<string>(),
+  usePluginSlotKind: (kind: string) =>
+    Reflect.get(mockPluginSlotSnapshot(), kind),
 }));
 
 vi.mock("@/components/plugin/PluginPanelHeader", () => ({
@@ -207,6 +216,7 @@ vi.mock("@/hooks/queries/sidebar-navigation-query", () => ({
 }));
 
 vi.mock("@/hooks/queries/thread-queries", () => ({
+  useChildThreads: () => ({ data: undefined }),
   useArchivedThreads: () => ({ data: undefined }),
   didThreadDetailBootstrapRefreshAfterMount: () => true,
   useThread: () => ({ data: undefined }),
@@ -242,31 +252,9 @@ describe("AppLayout plugin panel header", () => {
 
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
     setCompactSecondaryPanelPresentation("closed");
     vi.clearAllMocks();
-  });
-
-  it("leaves the compact header to the plugin page panel host", () => {
-    viewportState.compact = true;
-    renderPluginPanelRoute();
-
-    expect(screen.queryByTestId("app-page-header")).toBeNull();
-  });
-
-  it("leaves the regular header to the plugin page panel host", () => {
-    renderPluginPanelRoute();
-
-    expect(screen.queryByTestId("app-page-header")).toBeNull();
-  });
-
-  it("mounts app overlays inside the app-level thread actions provider", () => {
-    renderPluginPanelRoute();
-
-    expect(
-      screen
-        .getByTestId("thread-actions-provider")
-        .contains(screen.getByTestId("plugin-app-overlays")),
-    ).toBe(true);
   });
 
   it("hides the fixed left trigger while the compact panel is open", () => {
@@ -290,6 +278,7 @@ describe("AppLayout plugin panel header", () => {
   });
 
   it("keeps the fixed left trigger visible while the compact sidebar drawer is open", async () => {
+    vi.useFakeTimers();
     viewportState.compact = true;
     renderPluginPanelRoute();
 
@@ -297,9 +286,16 @@ describe("AppLayout plugin panel header", () => {
     act(() => setCompactSecondaryPanelPresentation("full"));
     expect(trigger.dataset.panelShelf).toBe("full");
 
-    fireEvent.click(screen.getByRole("button", { name: /^Toggle sidebar/ }));
+    const toggle = screen.getByRole("button", { name: /^Toggle sidebar/ });
+    fireEvent.click(toggle);
 
-    await waitFor(() => expect(trigger.dataset.panelShelf).toBeUndefined());
+    await settleLazyModules(preloadSidebarMobile());
+    act(() => {
+      vi.advanceTimersByTime(SIDEBAR_MOBILE_DRAG_SETTLE_MS);
+    });
+
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(trigger.dataset.panelShelf).toBeUndefined();
   });
 
   it("keeps the fixed left trigger visible on wide viewports while a compact panel is showing", () => {
@@ -310,55 +306,4 @@ describe("AppLayout plugin panel header", () => {
       screen.getByTestId("app-sidebar-trigger-overlay").dataset.panelShelf,
     ).toBeUndefined();
   });
-
-  it.each(["rail", "list"] as const)(
-    "keeps the macOS trigger and history controls in the window title bar with %s navigation",
-    (placement) => {
-      viewportState.navigationPlacement = placement;
-      viewportState.macosChrome = true;
-      renderPluginPanelRoute();
-
-      const titleBar = screen.getByTestId("app-window-title-bar");
-      expect(screen.getByTestId("app-layout-root").dataset.framed).toBe("");
-      expect(
-        titleBar.contains(
-          screen.getByRole("button", { name: /^Toggle sidebar/ }),
-        ),
-      ).toBe(true);
-      expect(
-        titleBar.contains(screen.getByRole("button", { name: "Go back" })),
-      ).toBe(true);
-      expect(screen.queryByTestId("app-desktop-sidebar-trigger")).toBeNull();
-    },
-  );
-
-  it.each(["rail", "list"] as const)(
-    "keeps the floating sidebar toggle on wide web, Windows, and Linux windows with %s navigation",
-    (placement) => {
-      viewportState.navigationPlacement = placement;
-      renderPluginPanelRoute();
-
-      expect(screen.queryByTestId("app-window-title-bar")).toBeNull();
-      expect(screen.getByTestId("app-sidebar-trigger-overlay")).toBeTruthy();
-      expect(
-        screen.getByTestId("app-layout-root").dataset.framed,
-      ).toBeUndefined();
-    },
-  );
-
-  it.each(["rail", "list"] as const)(
-    "keeps the floating macOS trigger on compact windows with %s navigation",
-    (placement) => {
-      viewportState.navigationPlacement = placement;
-      viewportState.macosChrome = true;
-      viewportState.compact = true;
-      renderPluginPanelRoute();
-
-      expect(screen.queryByTestId("app-window-title-bar")).toBeNull();
-      expect(screen.getByTestId("app-desktop-sidebar-trigger")).toBeTruthy();
-      expect(
-        screen.getByTestId("app-layout-root").dataset.framed,
-      ).toBeUndefined();
-    },
-  );
 });

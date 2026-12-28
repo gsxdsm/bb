@@ -1,10 +1,18 @@
-import { Component, type ErrorInfo, type ReactNode } from "react";
+import {
+  Component,
+  Suspense,
+  useLayoutEffect,
+  type ErrorInfo,
+  type ReactNode,
+} from "react";
 import { Pill } from "@bb/shared-ui/pill";
 import { useRouteAnchorDelegate } from "@/components/ui/app-route-anchor";
 import { usePluginCss } from "@/lib/plugin-css";
+import { pluginRootProps } from "@/lib/portal-scope";
 import {
   PluginContext,
   PluginSlotOwnershipContext,
+  PluginSlotRevealingContext,
   type PluginSlotOwnershipRegistry,
 } from "./plugin-context";
 
@@ -82,6 +90,11 @@ function CrashedPluginChip({ pluginId }: { pluginId: string }) {
   );
 }
 
+function MarkSlotRevealed({ onReveal }: { onReveal: () => void }) {
+  useLayoutEffect(onReveal, [onReveal]);
+  return null;
+}
+
 interface PluginSlotBoundaryProps {
   pluginId: string;
   instanceKey: string;
@@ -101,6 +114,14 @@ class PluginSlotBoundary extends Component<
   PluginSlotBoundaryState
 > {
   private readonly ownedStateReleases = new Map<symbol, () => void>();
+
+  private revealed = false;
+
+  private readonly isRevealing = () => !this.revealed;
+
+  private readonly markRevealed = () => {
+    this.revealed = true;
+  };
 
   private readonly ownershipRegistry: PluginSlotOwnershipRegistry = {
     register: (owner, release) => {
@@ -184,7 +205,12 @@ class PluginSlotBoundary extends Component<
     }
     return (
       <PluginSlotOwnershipContext.Provider value={this.ownershipRegistry}>
-        {this.props.children}
+        <PluginSlotRevealingContext.Provider value={this.isRevealing}>
+          <Suspense fallback={null}>
+            <MarkSlotRevealed onReveal={this.markRevealed} />
+            {this.props.children}
+          </Suspense>
+        </PluginSlotRevealingContext.Provider>
       </PluginSlotOwnershipContext.Provider>
     );
   }
@@ -231,8 +257,7 @@ export function PluginSlotMount({
       >
         {wrapRoot ? (
           <div
-            data-bb-plugin-root=""
-            data-bb-plugin={pluginId}
+            {...pluginRootProps(pluginId)}
             className="contents"
             onClick={onRouteAnchorClick}
           >

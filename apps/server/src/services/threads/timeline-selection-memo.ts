@@ -1,6 +1,9 @@
-import { THREAD_TIMELINE_EXCLUDED_EVENT_TYPES } from "@bb/thread-view";
+import {
+  THREAD_TIMELINE_EXCLUDED_EVENT_TYPES,
+  type EventProjectionFold,
+} from "@bb/thread-view";
 import type { ThreadEventItemType, ThreadEventType } from "@bb/domain";
-import type { TimelineRow } from "@bb/server-contract";
+import type { ThreadHeadStateResponse, TimelineRow } from "@bb/server-contract";
 import {
   advanceTimelineWindowBudgetFloorSequence,
   findTimelineWindowBudgetFloorSequence,
@@ -10,6 +13,8 @@ import {
   getThreadEventRewriteGeneration,
   listLatestBackgroundTaskStateRowsByItemIds,
   listStoredDelegatingItemRowsByItemIds,
+  listStoredThreadInteractionLifecycleRows,
+  listStoredThreadNoticeAndInteractionRows,
   listStoredEventRowsByParentToolCallIds,
   listAppendedEventRows,
   listStoredTimelineTurnEventRows,
@@ -23,18 +28,20 @@ import {
 } from "@bb/db";
 import {
   getTimelineGroupingContext,
+  rootTurnJoinedByThreadRow,
   type TimelineGroupingContext,
 } from "./timeline-context-order.js";
 import { measuredTimelineRowJsonBytes } from "./timeline-content-pagination.js";
 import type { ThreadTimelinePageRequest } from "./timeline-pagination.js";
 import type { DecodedTimelineRows } from "./timeline-selection-decode.js";
 import { reuseUnchangedTimelineRows } from "./timeline-window-reuse.js";
+import { decodeStoredEventRowCached } from "./stored-event-decode-cache.js";
 
 export type ThreadTimelineEventSelectionStrategy = "full" | "standard-window";
 
 export interface TimelineEventRowSelection {
   contextOnlyInterruptionSequences: ReadonlySet<number>;
-  orderingBoundarySequence: number | null;
+  groupingContext: TimelineGroupingContext;
   ownedSequenceStart: number;
   ownedSequenceEnd: number;
   hasOlderSegments: boolean;
@@ -78,6 +85,12 @@ export interface TimelineSelectionRowSource {
   listParentRows(
     args: Parameters<typeof listStoredDelegatingItemRowsByItemIds>[1],
   ): StoredEventRow[];
+  listThreadNoticeAndInteractionRows(
+    args: Parameters<typeof listStoredThreadNoticeAndInteractionRows>[1],
+  ): StoredEventRow[];
+  listThreadInteractionRows(
+    args: Parameters<typeof listStoredThreadInteractionLifecycleRows>[1],
+  ): StoredEventRow[];
   listRootWindowTurnIds(
     args: Parameters<typeof listStoredTimelineWindowEventRows>[1],
   ): string[];
@@ -91,7 +104,16 @@ export interface TimelineSelectionRowSource {
 
 export class TimelineSelectionTrimFallback extends Error {}
 
+export interface TimelineProjectionFoldSlot {
+  current: {
+    key: string;
+    fold: EventProjectionFold;
+    rows: readonly StoredEventRow[];
+  } | null;
+}
+
 export interface LatestTimelineSelectionLookup {
+  foldSlot: TimelineProjectionFoldSlot;
   budgetFloor: TimelineBudgetFloor | null;
   dataVersion: number;
   decodedPrefix: DecodedTimelineRows | null;
@@ -106,6 +128,7 @@ interface KeptPageableRows {
 }
 
 interface TimelineSelectionMemoEntry {
+  foldSlot: TimelineProjectionFoldSlot;
   active: boolean;
   budgetFloorSequence: number | undefined;
   hints: readonly TimelineWindowHint[];
@@ -118,6 +141,7 @@ interface TimelineSelectionMemoEntry {
   epochSequenceStart: number;
   familyKey: string;
   generation: number;
+  headState: { key: string; value: ThreadHeadStateResponse } | null;
   keptPageableRowBytes: number;
   keptPageableRows: Map<string, KeptPageableRows>;
   maxSeq: number;
@@ -167,6 +191,19 @@ const selectionMemos = new WeakMap<DbConnection, TimelineSelectionMemo>();
 
 export function clearTimelineSelectionMemo(db: DbConnection): void {
   selectionMemos.delete(db);
+}
+
+export function resetTimelineSelectionFolds(
+  db: DbConnection,
+  threadId?: string,
+): void {
+  const memo = selectionMemos.get(db);
+  if (memo === undefined) return;
+  for (const entry of memo.entries.values()) {
+    if (threadId === undefined || entry.threadId === threadId) {
+      entry.foldSlot.current = null;
+    }
+  }
 }
 
 export function countTimelineSelectionMemoEntries(db: DbConnection): number {
@@ -364,6 +401,14 @@ function findCurrentSibling(
   return undefined;
 }
 
+function takeFoldForAppend(
+  slot: TimelineProjectionFoldSlot,
+): TimelineProjectionFoldSlot {
+  const current = slot.current;
+  slot.current = null;
+  return { current };
+}
+
 function adoptSiblingSelection(
   memo: TimelineSelectionMemo,
   args: LatestTimelineSelectionMemoArgs,
@@ -379,13 +424,14 @@ function adoptSiblingSelection(
   storeMemoEntry(memo, selectionMemoKey(args), {
     ...sibling,
     active: args.active,
+    headState: null,
     budgetFloorSequence: budgetFloor.sequence,
     hints,
     keptPageableRowBytes: 0,
     keptPageableRows: new Map(),
     selection,
   });
-  return { ...lookup, budgetFloor, selection };
+  return { ...lookup, foldSlot: sibling.foldSlot, budgetFloor, selection };
 }
 
 function lookupFromWiderSibling(
@@ -722,11 +768,41 @@ function acceptsBackgroundTask(
   );
 }
 
+function acceptsThreadRowJoiningTurn(
+  scope: SelectionExtensionScope,
+  row: StoredEventRow,
+): boolean {
+  const joined = rootTurnJoinedByThreadRow(
+    scope.db,
+    row,
+    groupingContextOf(scope).turnBlocks,
+  );
+  if (
+    joined !== null &&
+    !scope.extension.appendableTurnIds.has(joined.turnId)
+  ) {
+    return false;
+  }
+  if (row.turnId !== null || row.type !== "system/interaction/lifecycle") {
+    return true;
+  }
+  const event = decodeStoredEventRowCached(scope.db, row);
+  if (event.type !== "system/interaction/lifecycle") return false;
+  return listStoredThreadInteractionLifecycleRows(scope.db, {
+    threadId: scope.args.threadId,
+    interactionIds: [event.interaction.id],
+    sequenceStart: scope.args.epochSequenceStart,
+    beforeSequence: row.sequence,
+    maxInlineOutputChars: scope.args.maxInlineOutputChars,
+  }).every((earlier) => selectionHasRow(scope.entry.selection.rows, earlier));
+}
+
 function acceptsAppendedRow(
   scope: SelectionExtensionScope,
   row: StoredEventRow,
 ): boolean {
   return (
+    acceptsThreadRowJoiningTurn(scope, row) &&
     acceptsParent(scope, row) &&
     acceptsDelegatingItem(scope, row) &&
     acceptsTurn(scope, row) &&
@@ -736,8 +812,18 @@ function acceptsAppendedRow(
   );
 }
 
+const HEAD_NEUTRAL_DELTAS: ReadonlySet<ThreadEventType> = new Set([
+  "item/agentMessage/delta",
+  "item/reasoning/summaryTextDelta",
+  "item/reasoning/textDelta",
+  "item/commandExecution/outputDelta",
+  "item/fileChange/outputDelta",
+  "item/plan/delta",
+]);
+
 interface AppendedSelectionRows {
   extension: SelectionExtension;
+  onlyHeadNeutralDeltas: boolean;
   groupingContextChanged: boolean;
   rows: StoredEventRow[];
 }
@@ -792,6 +878,9 @@ function listAppendableRows(
   }
   return {
     extension: scope.extension,
+    onlyHeadNeutralDeltas:
+      appendedRows.length > 0 &&
+      appendedRows.every((row) => HEAD_NEUTRAL_DELTAS.has(row.type)),
     groupingContextChanged: appendedRows.some(
       (row) =>
         parentToolCallIdOf(row) !== null ||
@@ -888,6 +977,12 @@ function createTrimmedSelectionRowSource(
       }
       return [...turnIds];
     },
+    listThreadNoticeAndInteractionRows(query) {
+      return listStoredThreadNoticeAndInteractionRows(db, query);
+    },
+    listThreadInteractionRows(query) {
+      return listStoredThreadInteractionLifecycleRows(db, query);
+    },
     listThreadWindowRows(query) {
       const sequenceStart = expectLatestBounds(query);
       return rows.filter(
@@ -928,6 +1023,7 @@ export function lookupLatestTimelineSelection(
   const generation = getThreadEventRewriteGeneration(args.threadId);
   const dataVersion = getDatabaseDataVersion(db);
   const miss: LatestTimelineSelectionLookup = {
+    foldSlot: { current: null },
     budgetFloor: null,
     dataVersion,
     decodedPrefix: null,
@@ -1026,16 +1122,14 @@ export function lookupLatestTimelineSelection(
   }
   const selection: TimelineEventRowSelection = {
     ...entry.selection,
-    orderingBoundarySequence: appended.groupingContextChanged
-      ? (
-          appended.extension.groupingContext ??
-          getTimelineGroupingContext(db, {
-            maxSeq: args.maxSeq,
-            sequenceStart: args.epochSequenceStart,
-            threadId: args.threadId,
-          })
-        ).orderingBoundarySequence
-      : entry.selection.orderingBoundarySequence,
+    groupingContext: appended.groupingContextChanged
+      ? (appended.extension.groupingContext ??
+        getTimelineGroupingContext(db, {
+          maxSeq: args.maxSeq,
+          sequenceStart: args.epochSequenceStart,
+          threadId: args.threadId,
+        }))
+      : entry.selection.groupingContext,
     ownedSequenceEnd: args.maxSeq + 1,
     paginationPage: args.page,
     rows:
@@ -1043,20 +1137,46 @@ export function lookupLatestTimelineSelection(
         ? entry.selection.rows
         : entry.selection.rows.concat(appended.rows),
   };
+  const foldSlot =
+    selection.rows === entry.selection.rows
+      ? entry.foldSlot
+      : takeFoldForAppend(entry.foldSlot);
   storeMemoEntry(memo, key, {
     ...entry,
+    foldSlot,
     active: args.active,
     appendableTurnIds: appended.extension.appendableTurnIds,
     budgetFloorSequence: budgetFloor.sequence,
     delegatingItemIds: appended.extension.delegatingItemIds,
     missingParentToolCallIds: appended.extension.missingParentToolCallIds,
     dataChars: entry.dataChars + dataCharsOfRows(appended.rows),
+    headState:
+      appended.onlyHeadNeutralDeltas && args.active ? entry.headState : null,
     decoded: null,
     hints,
     maxSeq: args.maxSeq,
     selection,
   });
-  return { ...miss, budgetFloor, decodedPrefix: entry.decoded, selection };
+  return {
+    ...miss,
+    foldSlot,
+    budgetFloor,
+    decodedPrefix: entry.decoded,
+    selection,
+  };
+}
+
+export function keepLatestTimelineHeadState(
+  db: DbConnection,
+  args: LatestTimelineSelectionMemoArgs | null,
+  key: string,
+  read: () => ThreadHeadStateResponse,
+): ThreadHeadStateResponse {
+  if (!args?.active) return read();
+  const entry = selectionMemos.get(db)?.entries.get(selectionMemoKey(args));
+  if (entry === undefined || entry.maxSeq !== args.maxSeq) return read();
+  if (entry.headState?.key !== key) entry.headState = { key, value: read() };
+  return entry.headState.value;
 }
 
 export function rememberDecodedLatestTimelineSelection(
@@ -1137,6 +1257,7 @@ export function rememberLatestTimelineSelection(
       : null;
   storeMemoEntry(memo, key, {
     active: args.active,
+    foldSlot: lookup.foldSlot,
     budgetFloorSequence: result.budgetFloorSequence,
     hints: result.hints,
     appendableTurnIds: result.fetchedTurnIds,
@@ -1148,6 +1269,7 @@ export function rememberLatestTimelineSelection(
     epochSequenceStart: args.epochSequenceStart,
     familyKey: selectionMemoFamilyKey(args),
     generation: lookup.generation,
+    headState: null,
     keptPageableRowBytes: kept?.keptPageableRowBytes ?? 0,
     keptPageableRows: kept?.keptPageableRows ?? new Map(),
     maxSeq: args.maxSeq,

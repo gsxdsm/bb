@@ -9,6 +9,21 @@ interface PackageExport {
 }
 
 describe("packed plugin SDK exports", () => {
+  it.each(["next", "next-app", "next-react", "next-system"])(
+    "reuses root app contracts instead of flattening another copy into %s",
+    async (name) => {
+      const types = await readFile(
+        new URL(
+          `../../bundled-types/bb-plugin-sdk-${name}.d.ts`,
+          import.meta.url,
+        ),
+        "utf8",
+      );
+      expect(types).not.toMatch(/interface PluginAppBuilder\b/);
+      expect(types).toMatch(/from ['"]@get-bb\/plugin-sdk['"]/);
+    },
+  );
+
   it("maps every packed subpath to runtime JavaScript and portable declarations", async () => {
     const packageRoot = new URL("../../", import.meta.url);
     const packageJson = JSON.parse(
@@ -33,18 +48,30 @@ describe("packed plugin SDK exports", () => {
       "./provider-bridge/acp-next",
       "./environment-provider",
       "./machine-provider",
+      "./next/system",
+      "./next/app",
+      "./next/react",
+      "./next",
       "./app",
       "./host",
       "./internal/composer-customization-validation",
+      "./internal/composer-draft-transforms",
       "./internal/composer-handle",
       "./internal/composer-view",
       "./internal/thread-status",
+      "./internal/mcp-elicitation",
+      "./internal/thread-event-gate",
       "./internal/file-navigation-validation",
       "./internal/host-policy",
       "./internal/plugin-app-collector",
       "./testing",
       "./testing/app",
       "./testing/host",
+      "./testing/vitest-global-setup",
+      "./internal/graph-contract",
+      "./internal/graph-runtime",
+      "./internal/graph-server",
+      "./internal/graph-types",
       "./internal/rpc-tags",
       "./internal/rpc-query-host",
       "./process",

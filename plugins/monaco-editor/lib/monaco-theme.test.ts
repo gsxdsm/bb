@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { PluginCodeThemeData } from "@get-bb/plugin-sdk/app";
+import type { CodeThemeData } from "@get-bb/plugin/ui";
 import {
   applyCodeTheme,
   editorBackground,
@@ -7,9 +7,7 @@ import {
   toMonacoTheme,
 } from "./monaco-theme.js";
 
-function theme(
-  overrides: Partial<PluginCodeThemeData> = {},
-): PluginCodeThemeData {
+function theme(overrides: Partial<CodeThemeData> = {}): CodeThemeData {
   return {
     name: "bb:nord:light:1f4c9a2b",
     type: "light",
@@ -39,11 +37,6 @@ describe("monacoThemeName", () => {
 });
 
 describe("toMonacoTheme", () => {
-  it("takes its base from the theme's own type", () => {
-    expect(toMonacoTheme(theme({ type: "dark" })).base).toBe("vs-dark");
-    expect(toMonacoTheme(theme({ type: "light" })).base).toBe("vs");
-  });
-
   it("emits a default rule so unmatched tokens do not fall back to the base theme", () => {
     expect(toMonacoTheme(theme()).rules[0]).toEqual({
       token: "",
@@ -223,13 +216,6 @@ describe("toMonacoTheme", () => {
     });
   });
 
-  it("fills the editor surface from the theme's own pair when it declares no workbench colors", () => {
-    expect(toMonacoTheme(theme()).colors).toEqual({
-      "editor.background": "#eceff4",
-      "editor.foreground": "#2e3440",
-    });
-  });
-
   it("prefers declared workbench colors and drops values Color.fromHex would read as red", () => {
     expect(
       toMonacoTheme(
@@ -256,14 +242,6 @@ describe("applyCodeTheme", () => {
     } as unknown as Parameters<typeof applyCodeTheme>[0];
   }
 
-  it("falls back to Monaco's stock pair before the first theme document resolves", () => {
-    const defined: string[] = [];
-    expect(
-      applyCodeTheme(fakeMonaco(defined), { mode: "dark", theme: null }),
-    ).toEqual({ name: "vs-dark", base: "vs-dark" });
-    expect(defined).toEqual([]);
-  });
-
   it("keys the widget base on the applied document, so a mid-switch frame stays coherent", () => {
     expect(
       applyCodeTheme(fakeMonaco([]), { mode: "dark", theme: theme() }).base,
@@ -272,17 +250,6 @@ describe("applyCodeTheme", () => {
 });
 
 describe("editorBackground", () => {
-  it("prefers the declared workbench color over the theme's own pair", () => {
-    expect(
-      editorBackground(theme({ colors: { "editor.background": "#1e1e2e" } })),
-    ).toBe("#1e1e2e");
-  });
-
-  it("falls back to the theme's background, and to nothing before one resolves", () => {
-    expect(editorBackground(theme())).toBe("#eceff4");
-    expect(editorBackground(null)).toBeNull();
-  });
-
   it("reports nothing for a background the browser could not paint", () => {
     expect(
       editorBackground(

@@ -1,5 +1,6 @@
 import {
   createQueuedThreadMessageInTransaction,
+  getThread,
   deleteCoalescedQueuedThreadMessageInTransaction,
   getPendingCoalescedQueuedThreadMessage,
   updateCoalescedQueuedThreadMessageInTransaction,
@@ -45,6 +46,13 @@ export function postCoalescedSystemNotice<State>(
   const sendAt = Date.now() + args.windowMs;
   const write = deps.db.transaction(
     (tx): CoalescedNoticeWrite => {
+      const thread = getThread(tx, args.threadId);
+      if (
+        thread === null ||
+        thread.archivedAt !== null ||
+        thread.deletedAt !== null
+      )
+        return { kind: "none" };
       const pending = getPendingCoalescedQueuedThreadMessage(tx, {
         coalesceKey: args.coalesceKey,
         threadId: args.threadId,
@@ -81,6 +89,7 @@ export function postCoalescedSystemNotice<State>(
           threadId: args.threadId,
           content: next.input,
           senderThreadId: null,
+          senderUserId: null,
           model: args.execution.model,
           reasoningLevel: args.execution.reasoningLevel,
           permissionMode: args.execution.permissionMode,
@@ -89,7 +98,7 @@ export function postCoalescedSystemNotice<State>(
           sendAt,
           payload: { kind: "inline" },
           systemNotice: next.notice,
-          deliveryMode: "steer",
+          deliveryMode: "steer-if-supported",
           coalesce: {
             key: args.coalesceKey,
             state: JSON.stringify(next.state),

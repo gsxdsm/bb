@@ -9,19 +9,19 @@ import {
   type ProviderUsage,
   type ProviderUsageResult,
   type ProviderUsageWindow,
-  experimental_clampPercent as clampPercent,
-  experimental_commandOutput as commandOutput,
-  experimental_compareVersions as compareVersions,
-  experimental_downloadedInstallerCommand as downloadedInstallerCommand,
-  experimental_formatCommand as formatCommand,
-  experimental_installationVerification as installationVerification,
-  experimental_npmCommand as npmCommand,
-  experimental_npmGlobalInstallSource as npmGlobalInstallSource,
-  experimental_probeNpmGlobalPackage as probeNpmGlobalPackage,
-  experimental_readCliVersion as readCliVersion,
-  experimental_resolveExecutablePath as resolveExecutablePath,
-  experimental_versionFrom as versionFrom,
-} from "@get-bb/plugin-sdk/provider-bridge";
+  clampPercent,
+  commandOutput,
+  compareVersions,
+  downloadedInstallerCommand,
+  formatCommand,
+  installationVerification,
+  npmCommand,
+  npmGlobalInstallSource,
+  probeNpmGlobalPackage,
+  readCliVersion,
+  resolveExecutablePath,
+  versionFrom,
+} from "@get-bb/plugin/provider-bridge";
 import { z } from "zod";
 import {
   probeClaudeInitialization,
@@ -31,17 +31,24 @@ import {
 const CLAUDE_NPM_PACKAGE = "@anthropic-ai/claude-code";
 const CLAUDE_INSTALL_SCRIPT_URL = "https://claude.ai/install.sh";
 const CLAUDE_POWERSHELL_INSTALL_SCRIPT_URL = "https://claude.ai/install.ps1";
+const CLAUDE_NATIVE_RELEASES_URL =
+  "https://downloads.claude.ai/claude-code-releases";
+const CLAUDE_NATIVE_RELEASES_TIMEOUT_MS = 5_000;
 
 const claudeAccountFileSchema = z.object({
   oauthAccount: z
-    .object({ accountUuid: z.string().uuid().nullish() })
+    .object({
+      accountUuid: z.string().uuid().nullish(),
+      organizationType: z.string().nullish(),
+      emailAddress: z.string().nullish(),
+    })
     .nullish(),
 });
 
-async function claudeExecutable(): Promise<string> {
-  const explicit = process.env.BB_CLAUDE_CODE_EXECUTABLE?.trim();
+async function claudeExecutable(env: NodeJS.ProcessEnv): Promise<string> {
+  const explicit = env.BB_CLAUDE_CODE_EXECUTABLE?.trim();
   if (explicit) return explicit;
-  return (await resolveExecutablePath("claude")) ?? "claude";
+  return (await resolveExecutablePath("claude", env)) ?? "claude";
 }
 
 function claudeInstallerCommand() {
@@ -81,30 +88,6 @@ function claudeDistTags(value: string | null): {
   }
 }
 
-function claudeDoctor(value: string | null): {
-  installMethod: "native" | "npm-global" | "package-manager" | "unknown" | null;
-  updateChannel: "latest" | "stable" | null;
-} {
-  const running =
-    value === null ? null : /^Running:\s+([^\s(]+)/mu.exec(value)?.[1];
-  const channel =
-    value === null
-      ? null
-      : /^Auto-update channel:\s+(latest|stable)\s*$/mu.exec(value)?.[1];
-  return {
-    installMethod:
-      running === "native" || running === "npm-global"
-        ? running
-        : running !== null && running !== undefined
-          ? ["homebrew", "winget", "apt", "dnf", "apk"].includes(running)
-            ? "package-manager"
-            : "unknown"
-          : null,
-    updateChannel:
-      channel === "latest" || channel === "stable" ? channel : null,
-  };
-}
-
 function isDefaultNativeClaudePath(executablePath: string | null): boolean {
   if (executablePath === null) return false;
   const normalized = executablePath.replace(/\\/gu, "/");
@@ -115,65 +98,131 @@ function isDefaultNativeClaudePath(executablePath: string | null): boolean {
   );
 }
 
+type ClaudeUpdateChannel = "latest" | "stable";
+
+const claudeUpdateChannelSettingsSchema = z.object({
+  autoUpdatesChannel: z.enum(["latest", "stable"]).optional().catch(undefined),
+});
+
+function managedClaudeSettingsDirectory(): string {
+  switch (process.platform) {
+    case "darwin":
+      return "/Library/Application Support/ClaudeCode";
+    case "win32":
+      return path.join(
+        process.env.ProgramFiles || "C:\\Program Files",
+        "ClaudeCode",
+      );
+    default:
+      return "/etc/claude-code";
+  }
+}
+
+async function claudeUpdateChannelSettingsPaths(
+  env: NodeJS.ProcessEnv,
+): Promise<string[]> {
+  const managedDirectory = managedClaudeSettingsDirectory();
+  const dropInDirectory = path.join(managedDirectory, "managed-settings.d");
+  const dropIns = await fs.readdir(dropInDirectory).catch(() => []);
+  return [
+    path.join(
+      env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), ".claude"),
+      "settings.json",
+    ),
+    path.join(managedDirectory, "managed-settings.json"),
+    ...dropIns
+      .filter((name) => name.endsWith(".json") && !name.startsWith("."))
+      .sort()
+      .map((name) => path.join(dropInDirectory, name)),
+  ];
+}
+
+async function readClaudeUpdateChannel(
+  settingsPaths: readonly string[],
+): Promise<ClaudeUpdateChannel> {
+  const channels = await Promise.all(
+    settingsPaths.map(async (settingsPath) => {
+      try {
+        const parsed = claudeUpdateChannelSettingsSchema.safeParse(
+          JSON.parse(await fs.readFile(settingsPath, "utf8")),
+        );
+        return parsed.success ? parsed.data.autoUpdatesChannel : undefined;
+      } catch {
+        return undefined;
+      }
+    }),
+  );
+  return channels.filter((channel) => channel !== undefined).at(-1) ?? "latest";
+}
+
+async function nativeClaudeReleaseVersion(
+  channel: ClaudeUpdateChannel,
+): Promise<string | null> {
+  try {
+    const response = await fetch(`${CLAUDE_NATIVE_RELEASES_URL}/${channel}`, {
+      signal: AbortSignal.timeout(CLAUDE_NATIVE_RELEASES_TIMEOUT_MS),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      return null;
+    }
+    return versionFrom((await response.text()).trim());
+  } catch {
+    return null;
+  }
+}
+
+async function npmClaudeChannelVersion(
+  channel: ClaudeUpdateChannel,
+  env: NodeJS.ProcessEnv,
+): Promise<string | null> {
+  const tags = claudeDistTags(
+    await commandOutput(
+      npmCommand(),
+      ["view", CLAUDE_NPM_PACKAGE, "dist-tags", "--json"],
+      env,
+    ),
+  );
+  return tags === null ? null : tags[channel];
+}
+
 export async function getClaudeProviderInstallationStatus(
-  checkUpdates = true,
+  env: NodeJS.ProcessEnv,
+  checkUpdates: boolean,
 ): Promise<ProviderInstallationStatus> {
-  const command = await claudeExecutable();
-  const [
-    resolvedExecutable,
-    versionOutput,
-    tagsOutput,
-    npmGlobal,
-    doctorOutput,
-  ] = await Promise.all([
-    resolveExecutablePath(command),
-    commandOutput(command, ["--version"]),
-    checkUpdates
-      ? commandOutput(npmCommand(), [
-          "view",
-          CLAUDE_NPM_PACKAGE,
-          "dist-tags",
-          "--json",
-        ])
-      : null,
-    checkUpdates
-      ? probeNpmGlobalPackage(CLAUDE_NPM_PACKAGE)
-      : { npmBin: null, npmGlobalPackageVersion: null },
-    checkUpdates ? commandOutput(command, ["doctor"]) : null,
-  ]);
+  const command = await claudeExecutable(env);
+  const [resolvedExecutable, versionOutput, npmGlobal, channel] =
+    await Promise.all([
+      resolveExecutablePath(command, env),
+      commandOutput(command, ["--version"], env),
+      checkUpdates
+        ? probeNpmGlobalPackage(CLAUDE_NPM_PACKAGE, env)
+        : { npmBin: null, npmGlobalPackageVersion: null },
+      checkUpdates
+        ? claudeUpdateChannelSettingsPaths(env).then(readClaudeUpdateChannel)
+        : null,
+    ]);
   const installed = resolvedExecutable !== null || versionOutput !== null;
   const currentVersion = versionFrom(versionOutput);
-  const doctor = claudeDoctor(doctorOutput);
-  const tags = claudeDistTags(tagsOutput);
-  const latestVersion =
-    doctor.updateChannel === null || tags === null
-      ? null
-      : tags[doctor.updateChannel];
-  const definitelyNeedsUnknownChannelUpdate =
-    installed &&
-    currentVersion !== null &&
-    tags?.stable !== null &&
-    tags?.stable !== undefined &&
-    compareVersions(tags.latest, currentVersion) > 0 &&
-    compareVersions(tags.stable, currentVersion) > 0;
-  const needsUpdate =
-    installed && currentVersion !== null && latestVersion !== null
-      ? compareVersions(latestVersion, currentVersion) > 0
-      : definitelyNeedsUnknownChannelUpdate;
   const installSource = npmGlobalInstallSource({
     installed,
     executablePath: resolvedExecutable,
     npmBin: npmGlobal.npmBin,
   });
-  const nativeFallback =
-    doctor.installMethod === null &&
+  const nativeInstall =
     installSource === "external" &&
     isDefaultNativeClaudePath(resolvedExecutable);
-  const canRunUpdate =
-    doctor.installMethod === "native" ||
-    nativeFallback ||
-    (installSource === "npmGlobal" &&
-      (doctor.installMethod === null || doctor.installMethod === "npm-global"));
+  const latestVersion =
+    channel === null || !installed
+      ? null
+      : nativeInstall
+        ? await nativeClaudeReleaseVersion(channel)
+        : await npmClaudeChannelVersion(channel, env);
+  const needsUpdate =
+    currentVersion !== null &&
+    latestVersion !== null &&
+    compareVersions(latestVersion, currentVersion) > 0;
+  const canRunUpdate = installSource === "npmGlobal" || nativeInstall;
   const actionKind = !installed
     ? "install"
     : needsUpdate && canRunUpdate
@@ -207,9 +256,10 @@ export async function getClaudeProviderInstallationStatus(
 }
 
 export async function getClaudeProviderInstallationRun(
+  env: NodeJS.ProcessEnv,
   action: "install" | "update",
 ): Promise<ProviderInstallationRunResult> {
-  const status = await getClaudeProviderInstallationStatus();
+  const status = await getClaudeProviderInstallationStatus(env, true);
   return buildClaudeProviderInstallationRun(status, action);
 }
 
@@ -239,11 +289,11 @@ function buildClaudeProviderInstallationRun(
   };
 }
 
-function probeArgs() {
-  return { env: process.env, cwd: process.cwd() };
+function probeArgs(env: NodeJS.ProcessEnv) {
+  return { env, cwd: process.cwd() };
 }
 
-async function readAccountUuid(env: NodeJS.ProcessEnv): Promise<string | null> {
+async function readAccountProfile(env: NodeJS.ProcessEnv) {
   try {
     const parsed = claudeAccountFileSchema.safeParse(
       JSON.parse(
@@ -253,11 +303,30 @@ async function readAccountUuid(env: NodeJS.ProcessEnv): Promise<string | null> {
         ),
       ),
     );
-    return parsed.success
-      ? (parsed.data.oauthAccount?.accountUuid ?? null)
-      : null;
+    return parsed.success ? (parsed.data.oauthAccount ?? null) : null;
   } catch {
     return null;
+  }
+}
+
+function profileAccount(
+  account: AccountInfo,
+  profile: Awaited<ReturnType<typeof readAccountProfile>>,
+): AccountInfo {
+  if (
+    (account.apiProvider ?? "firstParty") !== "firstParty" ||
+    !/^(?:claude\s+)?(?:pro|max)$/iu.test(account.subscriptionType ?? "") ||
+    (profile?.emailAddress &&
+      profile.emailAddress.toLowerCase() !== account.email?.toLowerCase())
+  )
+    return account;
+  switch (profile?.organizationType) {
+    case "claude_pro":
+      return { ...account, subscriptionType: "Pro" };
+    case "claude_max":
+      return { ...account, subscriptionType: "Max" };
+    default:
+      return account;
   }
 }
 
@@ -313,17 +382,21 @@ function healthResult(
   };
 }
 
-export async function getClaudeProviderHealth(): Promise<ProviderHealthResult> {
-  const command = await claudeExecutable();
-  if ((await resolveExecutablePath(command)) === null) {
+export async function getClaudeProviderHealth(
+  env: NodeJS.ProcessEnv,
+): Promise<ProviderHealthResult> {
+  const command = await claudeExecutable(env);
+  if ((await resolveExecutablePath(command, env)) === null) {
     return healthResult("not_installed");
   }
-  const version = await readCliVersion(command);
+  const version = await readCliVersion(command, env);
   try {
-    const { account } = await probeClaudeInitialization(probeArgs());
+    const { account } = await probeClaudeInitialization(probeArgs(env));
     return isSignedIn(account)
       ? healthResult("ready", {
-          ...accountFields(account),
+          ...accountFields(
+            profileAccount(account, await readAccountProfile(process.env)),
+          ),
           installedVersion: version,
         })
       : healthResult("unauthenticated", { installedVersion: version });
@@ -362,6 +435,15 @@ const claudeUsageResponseSchema = z
     seven_day: claudeUsageWindowSchema.nullish(),
     limits: z
       .array(claudeScopedUsageLimitSchema.nullable().catch(null))
+      .nullish()
+      .catch([]),
+    model_scoped: z
+      .array(
+        claudeUsageWindowSchema
+          .extend({ display_name: z.string().trim().min(1) })
+          .nullable()
+          .catch(null),
+      )
       .nullish()
       .catch([]),
   })
@@ -427,10 +509,27 @@ function normalizeUsage(raw: unknown, account: AccountInfo): ProviderUsage {
       ...accountFields(account),
     };
   }
+  const modelWindows = scopedWindows(parsed.data.limits);
+  if (modelWindows.length === 0) {
+    modelWindows.push(
+      ...scopedWindows(
+        parsed.data.model_scoped?.map((window) =>
+          window === null
+            ? null
+            : {
+                kind: "weekly_scoped",
+                scope: { model: { display_name: window.display_name } },
+                percent: window.utilization,
+                resets_at: window.resets_at,
+              },
+        ),
+      ),
+    );
+  }
   const windows = [
     usageWindow(parsed.data.five_hour, "Current session", "five-hour"),
     usageWindow(parsed.data.seven_day, "Weekly limit", "weekly"),
-    ...scopedWindows(parsed.data.limits),
+    ...modelWindows,
   ].filter((window): window is ProviderUsageWindow => window !== null);
   const plan = claudePlan(account);
   return {
@@ -442,12 +541,14 @@ function normalizeUsage(raw: unknown, account: AccountInfo): ProviderUsage {
   };
 }
 
-export async function getClaudeProviderUsage(): Promise<ProviderUsageResult> {
-  const command = await claudeExecutable();
-  if ((await resolveExecutablePath(command)) === null) {
+export async function getClaudeProviderUsage(
+  env: NodeJS.ProcessEnv,
+): Promise<ProviderUsageResult> {
+  const command = await claudeExecutable(env);
+  if ((await resolveExecutablePath(command, env)) === null) {
     return { supported: true, usage: { status: "not_installed" } };
   }
-  const args = probeArgs();
+  const args = probeArgs(env);
   let probe: Awaited<ReturnType<typeof probeClaudeUsage>>;
   try {
     probe = await probeClaudeUsage(args);
@@ -462,10 +563,23 @@ export async function getClaudeProviderUsage(): Promise<ProviderUsageResult> {
       },
     };
   }
-  const { account, usage } = probe;
-  if (!isSignedIn(account) || !usage.rate_limits_available) {
+  const { usage } = probe;
+  if (!isSignedIn(probe.account)) {
     return { supported: true, usage: { status: "unauthenticated" } };
   }
+  if (!usage.rate_limits_available) {
+    return {
+      supported: true,
+      usage: {
+        status: "error",
+        message:
+          "Claude Code is signed in with an API key, a cloud provider or a `claude setup-token` token, which cannot read plan usage.",
+        ...accountFields(probe.account),
+      },
+    };
+  }
+  const profile = await readAccountProfile(args.env);
+  const account = profileAccount(probe.account, profile);
   if (usage.rate_limits === null) {
     return {
       supported: true,
@@ -476,7 +590,7 @@ export async function getClaudeProviderUsage(): Promise<ProviderUsageResult> {
       },
     };
   }
-  const accountUuid = await readAccountUuid(args.env);
+  const accountUuid = profile?.accountUuid;
   return {
     supported: true,
     usage: {
@@ -487,6 +601,7 @@ export async function getClaudeProviderUsage(): Promise<ProviderUsageResult> {
 }
 
 export const __testing = {
+  readClaudeUpdateChannel,
   buildProviderInstallationRun: buildClaudeProviderInstallationRun,
   normalizeUsage,
 };

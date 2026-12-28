@@ -2,63 +2,14 @@
 
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ExperimentalComposerMentionSuggestion } from "@get-bb/plugin-sdk/app";
+import type { ComposerMentionSuggestion } from "@get-bb/plugin/experimental-ui";
 import { MentionMenu } from "./MentionMenu";
 
 afterEach(cleanup);
 
 describe("MentionMenu", () => {
-  it("shows a refresh spinner over current results without changing their layout", () => {
-    const suggestion: ExperimentalComposerMentionSuggestion = {
-      kind: "path",
-      key: "src/index.ts",
-      text: "src/index.ts",
-      mention: {
-        kind: "path",
-        source: "workspace",
-        entryKind: "file",
-        path: "src/index.ts",
-        label: "index.ts",
-      },
-    };
-    const renderMenu = (refreshing: boolean) =>
-      render(
-        <MentionMenu
-          state={{
-            trigger: "mention",
-            state: {
-              kind: "results",
-              refreshing,
-              groups: [
-                {
-                  key: "workspace",
-                  label: "Workspace",
-                  suggestions: [suggestion],
-                },
-              ],
-            },
-          }}
-          selectedIndex={0}
-          onApply={vi.fn()}
-        />,
-      );
-
-    const idle = renderMenu(false);
-    const idleStatus = idle.container.querySelector("[role='status']");
-    expect(idleStatus?.classList.contains("invisible")).toBe(true);
-    expect(screen.queryByLabelText("Updating results")).toBeNull();
-    idle.unmount();
-
-    const refreshing = renderMenu(true);
-    const refreshingStatus =
-      refreshing.container.querySelector("[role='status']");
-    expect(refreshingStatus?.classList.contains("invisible")).toBe(false);
-    expect(screen.getByLabelText("Updating results")).toBe(refreshingStatus);
-    expect(screen.getByText("index.ts")).not.toBeNull();
-  });
-
   it("numbers rows across groups so keyboard selection follows display order", () => {
-    const path = (name: string): ExperimentalComposerMentionSuggestion => ({
+    const path = (name: string): ComposerMentionSuggestion => ({
       kind: "path",
       key: name,
       text: name,

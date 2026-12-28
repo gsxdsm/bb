@@ -1,14 +1,13 @@
 import type { ChildProcess } from "node:child_process";
 import { PassThrough, Writable } from "node:stream";
 import {
-  experimental_isProviderBridgeRecording,
-  experimental_killPortableProcess,
-  experimental_readBoundedLines,
-  experimental_recordProviderChildIo,
-  experimental_spawnPortableProcess,
-  sanitizeInheritedChildProcessEnv,
-  withoutBridgeRuntimeEnv,
-} from "@get-bb/plugin-sdk/provider-bridge";
+  BRIDGE_JSON_RPC_ERRORS,
+  isProviderBridgeRecording,
+  killPortableProcess,
+  readBoundedLines,
+  recordProviderChildIo,
+  spawnPortableProcess,
+} from "@get-bb/plugin/provider-bridge";
 
 import { PiBridgeChannel } from "./bridge-channel.js";
 
@@ -60,6 +59,15 @@ export class PiRpcChildExitedError extends Error {
   }
 }
 
+export class PiRpcTimeoutError extends Error {
+  readonly code = BRIDGE_JSON_RPC_ERRORS.PROVIDER_TIMEOUT;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "PiRpcTimeoutError";
+  }
+}
+
 interface PendingRequest {
   resolve: (response: PiRpcResponse) => void;
   reject: (error: Error) => void;
@@ -86,19 +94,6 @@ export function resolvePiLaunch(env: NodeJS.ProcessEnv): {
     throw new Error(`${PI_BRIDGE_ARGS_ENV} must be a JSON array of strings`);
   }
   return { command, args: parsed };
-}
-
-export function buildPiChildEnv(
-  overrides: Record<string, string>,
-): NodeJS.ProcessEnv {
-  const inheritedEnv = withoutBridgeRuntimeEnv(
-    sanitizeInheritedChildProcessEnv({ env: process.env }),
-  );
-  delete inheritedEnv.PI_BB_TOOLS_FILE;
-  return {
-    ...inheritedEnv,
-    ...overrides,
-  };
 }
 
 export class PiRpcChild {
@@ -132,9 +127,9 @@ export class PiRpcChild {
         this.kill();
       },
     });
-    const launch = resolvePiLaunch(process.env);
+    const launch = resolvePiLaunch(args.env);
     try {
-      this.child = experimental_spawnPortableProcess({
+      this.child = spawnPortableProcess({
         command: launch.command,
         args: [...launch.args, ...args.args],
         cwd: args.cwd,
@@ -145,7 +140,7 @@ export class PiRpcChild {
       this.channel.close();
       throw error;
     }
-    experimental_recordProviderChildIo(this.child, {
+    recordProviderChildIo(this.child, {
       threadId: args.recordThreadId,
     });
     this.channelRecorder = createChannelRecorder(args.recordThreadId);
@@ -153,7 +148,7 @@ export class PiRpcChild {
     const stderr = this.child.stderr;
     this.child.stdin?.on("error", () => undefined);
     if (stdout) {
-      experimental_readBoundedLines({
+      readBoundedLines({
         input: stdout,
         onLine: (line) => this.queueStdoutLine(line),
         onOverflow: (bytes) => {
@@ -224,7 +219,9 @@ export class PiRpcChild {
           : setTimeout(() => {
               this.pending.delete(id);
               reject(
-                new Error(`pi did not answer ${String(command.type)} in time`),
+                new PiRpcTimeoutError(
+                  `pi did not answer ${String(command.type)} in time`,
+                ),
               );
             }, timeoutMs);
       timer?.unref?.();
@@ -275,12 +272,12 @@ export class PiRpcChild {
       this.killEscalation = setTimeout(() => {
         this.killEscalation = null;
         if (this.exitInfo === null) {
-          experimental_killPortableProcess(this.child, "SIGKILL");
+          killPortableProcess(this.child, "SIGKILL");
         }
       }, SIGKILL_ESCALATION_MS);
       this.killEscalation.unref?.();
     }
-    experimental_killPortableProcess(this.child, "SIGTERM");
+    killPortableProcess(this.child, "SIGTERM");
   }
 
   respondToExtensionUi(
@@ -395,7 +392,7 @@ interface ChannelRecorder {
 function createChannelRecorder(
   threadId: string | null,
 ): ChannelRecorder | null {
-  if (!experimental_isProviderBridgeRecording()) {
+  if (!isProviderBridgeRecording()) {
     return null;
   }
   const fromChild = new PassThrough();
@@ -404,10 +401,7 @@ function createChannelRecorder(
       callback();
     },
   });
-  experimental_recordProviderChildIo(
-    { stdin: toChild, stdout: fromChild },
-    { threadId },
-  );
+  recordProviderChildIo({ stdin: toChild, stdout: fromChild }, { threadId });
   const wrap = (message: unknown): string =>
     `${JSON.stringify({ [PI_CHANNEL_RECORDING_KEY]: message })}\n`;
   return {

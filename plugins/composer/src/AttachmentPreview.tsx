@@ -1,21 +1,22 @@
 import { VideoThumbnail } from "@/components/ui/video-thumbnail";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactElement } from "react";
 import {
-  experimental_ImageLightbox as ImageLightbox,
-  experimental_useComposerRenderer as useComposerRenderer,
-  type ComposerAttachment,
-  type ExperimentalComposerPendingUpload as PendingAttachmentUpload,
-  type ExperimentalComposerRendererApi,
-} from "@get-bb/plugin-sdk/app";
+  ImageLightbox,
+  useComposerRenderer,
+  type ComposerPendingUpload as PendingAttachmentUpload,
+  type ComposerRendererApi,
+} from "@get-bb/plugin/experimental-ui";
+import type { ComposerAttachment } from "@get-bb/plugin/ui";
 import {
   isImageAttachment,
   isVideoAttachment,
   wrappedIndex,
 } from "./attachments";
+import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Icon } from "@/components/ui/icon";
 
 function resolveAttachmentPreviewSrc(
-  renderer: ExperimentalComposerRendererApi,
+  renderer: ComposerRendererApi,
   path: string,
   attachmentProjectId: string | undefined,
 ): string {
@@ -30,8 +31,8 @@ interface AttachmentPreviewProps {
   pendingUploads?: readonly PendingAttachmentUpload[];
   compact?: boolean;
   attachmentProjectId?: string;
-  expandedImageIndex: number | null;
-  onExpandedImageIndexChange: (index: number | null) => void;
+  expandedImagePath: string | null;
+  onExpandedImagePathChange: (path: string | null) => void;
   onRemoveAttachment?: (path: string) => void;
 }
 
@@ -70,10 +71,7 @@ function ImageUploadPreview({ file }: { file: File }) {
         ) : null}
       </span>
       <span className="absolute inset-x-0 bottom-0 flex items-center justify-center gap-1 bg-background/90 py-1 text-xs text-foreground">
-        <Icon
-          name="Loading"
-          className="size-3 animate-spin motion-reduce:animate-none"
-        />
+        <ActivityMotion motion="spin" icon="Loading" iconClassName="size-3" />
         Uploading
       </span>
     </div>
@@ -107,13 +105,33 @@ function FileUploadPreview({ file }: { file: File }) {
     >
       <span className="truncate">{file.name}</span>
       <span className="inline-flex size-4 shrink-0 items-center justify-center">
-        <Icon
-          name="Loading"
-          className="size-3 animate-spin motion-reduce:animate-none"
-        />
+        <ActivityMotion motion="spin" icon="Loading" iconClassName="size-3" />
       </span>
     </span>
   );
+}
+
+function previewRow(
+  attachments: readonly ComposerAttachment[],
+  uploads: readonly PendingAttachmentUpload[],
+  Upload: (props: { file: File }) => ReactElement,
+) {
+  return (
+    render: (attachment: ComposerAttachment, index: number) => ReactElement,
+  ) => {
+    const items = attachments.map(render);
+    for (const upload of [...uploads].reverse()) {
+      const index = attachments.findIndex((item) =>
+        upload.followingPaths?.includes(item.path),
+      );
+      items.splice(
+        index < 0 ? attachments.length : index,
+        0,
+        <Upload key={upload.id} file={upload.file} />,
+      );
+    }
+    return items;
+  };
 }
 
 export function AttachmentPreview({
@@ -121,8 +139,8 @@ export function AttachmentPreview({
   pendingUploads = [],
   compact = false,
   attachmentProjectId,
-  expandedImageIndex,
-  onExpandedImageIndexChange,
+  expandedImagePath,
+  onExpandedImagePathChange,
   onRemoveAttachment,
 }: AttachmentPreviewProps) {
   const renderer = useComposerRenderer();
@@ -136,6 +154,16 @@ export function AttachmentPreview({
   );
   const imageUploads = pendingUploads.filter(isImageUpload);
   const fileUploads = pendingUploads.filter((upload) => !isImageUpload(upload));
+  const renderImages = previewRow(
+    imageAttachments,
+    imageUploads,
+    ImageUploadPreview,
+  );
+  const renderFiles = previewRow(
+    nonImageAttachments,
+    fileUploads,
+    FileUploadPreview,
+  );
   const attachmentImageItems = imageAttachments.map((attachment) => ({
     mediaType: isVideoAttachment(attachment)
       ? ("video" as const)
@@ -148,16 +176,25 @@ export function AttachmentPreview({
     ),
   }));
   const hasMultipleAttachmentImages = imageAttachments.length > 1;
-  const currentAttachmentImage =
-    expandedImageIndex !== null
-      ? (attachmentImageItems[expandedImageIndex] ?? null)
-      : null;
+  const expandedImageIndex = imageAttachments.findIndex(
+    (item) => item.path === expandedImagePath,
+  );
+  const currentAttachmentImage = attachmentImageItems[expandedImageIndex];
 
   useEffect(() => {
-    if (expandedImageIndex === null) return;
-    if (expandedImageIndex < imageAttachments.length) return;
-    onExpandedImageIndexChange(null);
-  }, [expandedImageIndex, imageAttachments.length, onExpandedImageIndexChange]);
+    if (expandedImagePath !== null && expandedImageIndex < 0)
+      onExpandedImagePathChange(null);
+  }, [expandedImagePath, expandedImageIndex, onExpandedImagePathChange]);
+
+  function stepImage(direction: "previous" | "next") {
+    if (expandedImageIndex < 0 || !hasMultipleAttachmentImages) return;
+    const index = wrappedIndex({
+      currentIndex: expandedImageIndex,
+      direction,
+      itemCount: imageAttachments.length,
+    });
+    onExpandedImagePathChange(imageAttachments[index]!.path);
+  }
 
   const attachmentCount = attachments.length;
   const uploadingCount = pendingUploads.length;
@@ -184,9 +221,10 @@ export function AttachmentPreview({
           <Icon name="Paperclip" className="size-3.5" />
           <span aria-hidden="true">{attachmentCount + uploadingCount}</span>
           {uploadingCount > 0 ? (
-            <Icon
-              name="Loading"
-              className="size-3.5 animate-spin motion-reduce:animate-none"
+            <ActivityMotion
+              motion="spin"
+              icon="Loading"
+              iconClassName="size-3.5"
             />
           ) : null}
         </span>
@@ -194,12 +232,12 @@ export function AttachmentPreview({
         <div className="mx-3 mb-1 mt-1">
           {imageAttachments.length > 0 || imageUploads.length > 0 ? (
             <div className="mb-1.5 flex flex-wrap gap-2">
-              {imageAttachments.map((attachment, index) => (
-                <div key={`${attachment.path}-${index}`} className="relative">
+              {renderImages((attachment, index) => (
+                <div key={attachment.path} className="relative">
                   <button
                     type="button"
                     className="block cursor-zoom-in overflow-hidden rounded-md border border-border bg-surface-recessed"
-                    onClick={() => onExpandedImageIndexChange(index)}
+                    onClick={() => onExpandedImagePathChange(attachment.path)}
                     aria-label={attachment.name}
                   >
                     {isVideoAttachment(attachment) ? (
@@ -232,15 +270,12 @@ export function AttachmentPreview({
                   ) : null}
                 </div>
               ))}
-              {imageUploads.map((upload) => (
-                <ImageUploadPreview key={upload.id} file={upload.file} />
-              ))}
             </div>
           ) : null}
 
           {nonImageAttachments.length > 0 || fileUploads.length > 0 ? (
             <div className="flex flex-wrap gap-1.5">
-              {nonImageAttachments.map((attachment) => (
+              {renderFiles((attachment) => (
                 <span
                   key={attachment.path}
                   className={FILE_ATTACHMENT_PILL_CLASS}
@@ -269,9 +304,6 @@ export function AttachmentPreview({
                   ) : null}
                 </span>
               ))}
-              {fileUploads.map((upload) => (
-                <FileUploadPreview key={upload.id} file={upload.file} />
-              ))}
             </div>
           ) : null}
         </div>
@@ -283,29 +315,9 @@ export function AttachmentPreview({
         title="Attached media preview"
         mediaType={currentAttachmentImage?.mediaType}
         hasMultipleImages={hasMultipleAttachmentImages}
-        onPrevious={() => {
-          onExpandedImageIndexChange(
-            expandedImageIndex === null || attachmentImageItems.length <= 1
-              ? expandedImageIndex
-              : wrappedIndex({
-                  currentIndex: expandedImageIndex,
-                  direction: "previous",
-                  itemCount: attachmentImageItems.length,
-                }),
-          );
-        }}
-        onNext={() => {
-          onExpandedImageIndexChange(
-            expandedImageIndex === null || attachmentImageItems.length <= 1
-              ? expandedImageIndex
-              : wrappedIndex({
-                  currentIndex: expandedImageIndex,
-                  direction: "next",
-                  itemCount: attachmentImageItems.length,
-                }),
-          );
-        }}
-        onClose={() => onExpandedImageIndexChange(null)}
+        onPrevious={() => stepImage("previous")}
+        onNext={() => stepImage("next")}
+        onClose={() => onExpandedImagePathChange(null)}
       />
     </>
   );

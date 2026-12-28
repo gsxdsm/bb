@@ -6,6 +6,7 @@ import {
   THREAD_REPLY_ACTION,
   THREAD_REPLY_CATEGORY,
 } from "@/data/notifications/notification-reply";
+import { getDeviceAuthRegistry } from "@/lib/native/device-auth";
 import { nativeCookieStore } from "@/lib/native/cookie-store";
 import { getPreferencesStorage } from "@/lib/native/preferences-storage";
 import { getProfileStore } from "@/lib/native/profile-store";
@@ -26,11 +27,21 @@ export function handleNotificationReply(response: unknown): Promise<boolean> {
     },
     async send(profile, threadId, text) {
       const signal = AbortSignal.timeout(20_000);
+      const deviceAuth =
+        profile.mode === "direct" && profile.access !== null
+          ? await getDeviceAuthRegistry().forProfile(profile)
+          : null;
+      if (
+        profile.mode === "direct" &&
+        profile.access !== null &&
+        deviceAuth === null
+      ) {
+        throw new Error("This phone’s server sign-in is no longer available.");
+      }
       const mobileFetch = createMobileFetch((input, init) =>
-        fetch(input, {
-          ...init,
-          signal,
-        }),
+        deviceAuth === null
+          ? fetch(input, { ...init, signal })
+          : deviceAuth.fetch(input, { ...init, signal }),
       );
       if (profile.mode === "connect") {
         const session = await fetchDesktopSession(profile, mobileFetch);

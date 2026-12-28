@@ -1,9 +1,9 @@
 import type { ReactNode } from "react";
 import type {
-  ExperimentalComposerCommandSuggestion,
-  ExperimentalComposerMentionSuggestion,
-  ExperimentalComposerThreadRelation,
-} from "@get-bb/plugin-sdk/app";
+  ComposerCommandSuggestion,
+  ComposerMentionSuggestion,
+  ComposerThreadRelation,
+} from "@get-bb/plugin/experimental-ui";
 import { MentionMenu } from "./MentionMenu";
 import type {
   CommandMenuState,
@@ -46,7 +46,7 @@ function pathSuggestion(
   path: string,
   source: "workspace" | "thread-storage",
   entryKind: "file" | "directory",
-): ExperimentalComposerMentionSuggestion {
+): ComposerMentionSuggestion {
   const qualified =
     source === "thread-storage" ? `thread-storage:${path}` : path;
   return {
@@ -74,8 +74,8 @@ function threadSuggestion({
   title: string | null;
   projectId?: string;
   projectName?: string | null;
-  relation?: ExperimentalComposerThreadRelation | null;
-}): ExperimentalComposerMentionSuggestion {
+  relation?: ComposerThreadRelation | null;
+}): ComposerMentionSuggestion {
   return {
     kind: "thread",
     key: JSON.stringify(["thread", threadId]),
@@ -94,7 +94,7 @@ function pluginSuggestion(
   id: string,
   title: string,
   subtitle: string | null,
-): ExperimentalComposerMentionSuggestion {
+): ComposerMentionSuggestion {
   return {
     kind: "plugin",
     key: JSON.stringify(["plugin", pluginId, provider, id]),
@@ -244,12 +244,20 @@ const pluginMentionSuggestions = [
 
 function command(
   name: string,
-  source: ExperimentalComposerCommandSuggestion["source"],
-  origin: ExperimentalComposerCommandSuggestion["origin"],
+  source: ComposerCommandSuggestion["source"],
+  origin: ComposerCommandSuggestion["origin"],
   description: string | null,
   argumentHint: string | null,
-): ExperimentalComposerCommandSuggestion {
-  return { kind: "command", name, source, origin, description, argumentHint };
+): ComposerCommandSuggestion {
+  return {
+    kind: "command",
+    name,
+    source,
+    origin,
+    description,
+    argumentHint,
+    submitOnSelect: false,
+  };
 }
 
 const commandState: CommandMenuState = {
@@ -335,12 +343,23 @@ const longCommandState: CommandMenuState = {
         ),
       ],
     },
+    {
+      key: "user-command",
+      label: "User commands",
+      suggestions: [
+        command(
+          "code-review",
+          "command",
+          "user",
+          "Review the current diff, or a PR number, branch, or path, for correctness bugs at the given effort level",
+          "[low|medium|high|xhigh|max] [--fix] [--comment] [<pr#>|<branch>|<path>] [--max-findings <n>|all]",
+        ),
+      ],
+    },
   ],
 };
 
-function groupLabel(
-  item: ExperimentalComposerMentionSuggestion,
-): [string, string] {
+function groupLabel(item: ComposerMentionSuggestion): [string, string] {
   if (item.kind === "thread") return ["threads", "Threads"];
   if (item.kind === "project") return ["projects", "Projects"];
   if (item.kind === "section") return ["sections", "Sections"];
@@ -352,15 +371,15 @@ function groupLabel(
   }
   return item.mention.source === "thread-storage"
     ? ["path:thread-storage", "Thread storage"]
-    : ["path:workspace", "Workspace"];
+    : ["path:workspace", "Folder"];
 }
 
 function resultsState(
-  suggestions: readonly ExperimentalComposerMentionSuggestion[],
+  suggestions: readonly ComposerMentionSuggestion[],
 ): MentionMenuState {
   const groups = new Map<
     string,
-    MenuMentionGroup & { suggestions: ExperimentalComposerMentionSuggestion[] }
+    MenuMentionGroup & { suggestions: ComposerMentionSuggestion[] }
   >();
   for (const suggestion of suggestions) {
     const [key, label] = groupLabel(suggestion);
@@ -499,7 +518,7 @@ export function Overview() {
       </StoryRow>
       <StoryRow
         label="long command truncation"
-        hint="long skill names, descriptions, and hints stay inside the menu"
+        hint="description truncates first, then the argument hint; the name truncates only when it alone overflows"
       >
         <CommandRow state={longCommandState} />
       </StoryRow>
@@ -511,18 +530,18 @@ const MENTION_MENU_WIDTHS = [360, 480, 760] as const;
 
 function WidthSample({
   label,
-  suggestions,
+  state,
   width,
 }: {
   label: string;
-  suggestions: readonly ExperimentalComposerMentionSuggestion[];
+  state: TypeaheadMenuState;
   width: number;
 }) {
   return (
     <div className="flex flex-col gap-1">
       <span className="text-xs text-muted-foreground">{label}</span>
       <div style={{ width }}>
-        <MentionRow state={resultsState(suggestions)} />
+        <Row state={state} />
       </div>
     </div>
   );
@@ -535,20 +554,44 @@ export function ThreadRelationWidths() {
         <WidthSample
           key={width}
           label={`${width}px`}
-          suggestions={relatedThreadSuggestions}
+          state={{
+            trigger: "mention",
+            state: resultsState(relatedThreadSuggestions),
+          }}
           width={width}
         />
       ))}
       <WidthSample
         label="360px · long titles"
-        suggestions={longRelatedThreadSuggestions}
+        state={{
+          trigger: "mention",
+          state: resultsState(longRelatedThreadSuggestions),
+        }}
         width={360}
       />
       <WidthSample
         label="760px · long titles"
-        suggestions={longRelatedThreadSuggestions}
+        state={{
+          trigger: "mention",
+          state: resultsState(longRelatedThreadSuggestions),
+        }}
         width={760}
       />
+    </div>
+  );
+}
+
+export function CommandWidths() {
+  return (
+    <div className="flex flex-col gap-4 p-6">
+      {MENTION_MENU_WIDTHS.map((width) => (
+        <WidthSample
+          key={width}
+          label={`${width}px · long names, descriptions, and argument hints`}
+          state={{ trigger: "command", char: "/", state: longCommandState }}
+          width={width}
+        />
+      ))}
     </div>
   );
 }

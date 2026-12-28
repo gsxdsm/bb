@@ -12,6 +12,7 @@ import { ServerResponseError } from "./server-client.js";
 const STREAM_TICK_MS = TEXT_DELTA_FLUSH_MS;
 const INITIAL_RETRY_DELAY_MS = 1_000;
 const MAX_RETRY_DELAY_MS = 30_000;
+export const MAX_EVENTS_PER_POST = 500;
 
 const QUEUE_DEPTH_WARN_THRESHOLD = 512;
 const QUEUE_DEPTH_WARN_MIN_AGE_MS = 5_000;
@@ -99,7 +100,7 @@ function isPermanentPostRejection(error: Error): boolean {
   return (
     error instanceof ServerResponseError &&
     !error.retryable &&
-    error.code === "invalid_request"
+    (error.code === "invalid_request" || error.status === 413)
   );
 }
 
@@ -125,21 +126,26 @@ export function createEventSink(options: CreateEventSinkOptions): EventSink {
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let failedPosts = 0;
   let disposed = false;
-  let backedUpSinceMs: number | null = null;
+  const undeliveredByArrival = new Set<QueuedEvent>();
   let backpressureLogged = false;
   let retryDelayMs = INITIAL_RETRY_DELAY_MS;
 
   function maybeLogQueuePressure(): void {
-    if (backpressureLogged || backedUpSinceMs === null) {
+    const oldest = undeliveredByArrival.values().next().value;
+    if (!oldest) {
       return;
     }
     const queueDepth = queue.length;
-    const queueAgeMs = now() - backedUpSinceMs;
+    const queueAgeMs = now() - oldest.queuedAt;
     if (
       queueAgeMs < QUEUE_AGE_WARN_THRESHOLD_MS &&
       (queueDepth < QUEUE_DEPTH_WARN_THRESHOLD ||
         queueAgeMs < QUEUE_DEPTH_WARN_MIN_AGE_MS)
     ) {
+      backpressureLogged = false;
+      return;
+    }
+    if (backpressureLogged) {
       return;
     }
     backpressureLogged = true;
@@ -267,6 +273,7 @@ export function createEventSink(options: CreateEventSinkOptions): EventSink {
           },
           "Dropped a daemon event the server will never accept",
         );
+        undeliveredByArrival.delete(offending);
         return 1;
       }
 
@@ -280,6 +287,9 @@ export function createEventSink(options: CreateEventSinkOptions): EventSink {
       return midpoint + (await deliverBatch(batch.slice(midpoint)));
     }
 
+    for (const queued of batch) {
+      undeliveredByArrival.delete(queued);
+    }
     logPostedBatch(batch, postedAt);
     if (response.rejectedEvents.length > 0) {
       options.logger.warn(
@@ -294,13 +304,19 @@ export function createEventSink(options: CreateEventSinkOptions): EventSink {
 
   function takeEligibleBatch(): QueuedEvent[] {
     const batch: QueuedEvent[] = [];
-    const waiting: QueuedEvent[] = [];
+    let kept = 0;
     for (const queued of queue) {
-      (inFlightByThreadId.has(queued.envelope.threadId) ? waiting : batch).push(
-        queued,
-      );
+      if (
+        batch.length < MAX_EVENTS_PER_POST &&
+        !inFlightByThreadId.has(queued.envelope.threadId)
+      ) {
+        batch.push(queued);
+      } else {
+        queue[kept] = queued;
+        kept += 1;
+      }
     }
-    queue.splice(0, queue.length, ...waiting);
+    queue.length = kept;
     return batch;
   }
 
@@ -322,7 +338,6 @@ export function createEventSink(options: CreateEventSinkOptions): EventSink {
       return;
     }
     if (queue.length === 0 && inFlightByThreadId.size === 0) {
-      backedUpSinceMs = null;
       backpressureLogged = false;
       retryDelayMs = INITIAL_RETRY_DELAY_MS;
     }
@@ -390,15 +405,14 @@ export function createEventSink(options: CreateEventSinkOptions): EventSink {
       if (disposed) {
         throw new EventSinkDisposedError();
       }
-      if (backedUpSinceMs === null) {
-        backedUpSinceMs = now();
-      }
       const immediate = shouldFlushThreadEventImmediately(input.event);
-      queue.push({
+      const queued: QueuedEvent = {
         envelope: { threadId: input.threadId, event: input.event },
         immediate,
         queuedAt: now(),
-      });
+      };
+      queue.push(queued);
+      undeliveredByArrival.add(queued);
       maybeLogQueuePressure();
       scheduleTick(immediate);
     },
@@ -417,6 +431,7 @@ export function createEventSink(options: CreateEventSinkOptions): EventSink {
       clearRetry();
       await Promise.all(inFlightPosts);
       queue.length = 0;
+      undeliveredByArrival.clear();
     },
   };
 }

@@ -4,6 +4,22 @@ import {
   formatUsageCost,
 } from "./thread-context-window-usage";
 
+it("keeps precision and currency separate across successive usage updates", () => {
+  for (const currency of ["USD", "JPY", "EUR", "USD"]) {
+    for (const amount of [1, 0.0123, 19.995, 0.025]) {
+      expect(formatUsageCost({ amount, currency })).toBe(
+        new Intl.NumberFormat(undefined, {
+          style: "currency",
+          currency,
+          minimumFractionDigits: 2,
+          maximumFractionDigits: amount < 1 ? 4 : 2,
+        }).format(amount),
+      );
+    }
+  }
+  expect(formatUsageCost({ amount: 4, currency: "invalid" })).toBe("4 invalid");
+});
+
 describe("calculateContextWindowUsagePercent", () => {
   it.each([
     { usedTokens: 1000, modelContextWindow: 10000, expected: 10 },
@@ -22,10 +38,4 @@ describe("calculateContextWindowUsagePercent", () => {
       ).toBe(expected);
     },
   );
-});
-
-describe("formatUsageCost", () => {
-  it("formats a reported session cost with two decimals", () => {
-    expect(formatUsageCost({ amount: 1.5, currency: "USD" })).toMatch(/1\.50/);
-  });
 });

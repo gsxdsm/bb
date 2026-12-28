@@ -35,10 +35,9 @@ export type {
  * its components before or after installing a runtime. Calling a hook or
  * rendering a component with no runtime installed throws.
  *
- * Shared hooks and host components, including experimental_Icon. The generic
- * host-provided UI kit was removed 2026-07-03,
- * plugin design §5.5: other components are vendored shadcn-style source from the
- * BB registry (`npx shadcn add @bb/<name>`); `toast` comes from
+ * Shared hooks and host components, including experimental_Icon. There is no
+ * generic host-provided UI kit: other components are vendored shadcn-style
+ * source from the BB registry (`npx shadcn add @bb/<name>`); `toast` comes from
  * `import { toast } from "sonner"` (runtime-shimmed to the host toaster).
  */
 
@@ -125,6 +124,9 @@ export const UrlLink = runtimeComponent("UrlLink");
 export const experimental_NewThreadComposer = runtimeComponent(
   "experimental_NewThreadComposer",
 );
+export const experimental_FollowUpComposer = runtimeComponent(
+  "experimental_FollowUpComposer",
+);
 export const experimental_VoiceInputTextarea = runtimeComponent(
   "experimental_VoiceInputTextarea",
 );
@@ -155,6 +157,12 @@ export const experimental_FilePreview = runtimeComponent(
 // docs/api_to_audit.md).
 export const experimental_InfoSection = runtimeComponent(
   "experimental_InfoSection",
+);
+export const experimental_ThreadInfo = runtimeComponent(
+  "experimental_ThreadInfo",
+);
+export const experimental_ThreadInfoEnvironmentRows = runtimeComponent(
+  "experimental_ThreadInfoEnvironmentRows",
 );
 export const experimental_CollapsibleStackCard = runtimeComponent(
   "experimental_CollapsibleStackCard",
@@ -205,9 +213,12 @@ export const experimental_useCanOpenFileExternally = runtimeFunction(
 export const experimental_useTabVisible = runtimeFunction(
   "experimental_useTabVisible",
 );
-// The viewing client's servers (experimental — see docs/api_to_audit.md).
 export const experimental_useServers = runtimeFunction(
   "experimental_useServers",
+);
+export const experimental_lazy = runtimeFunction("experimental_lazy");
+export const experimental_hasServers = runtimeFunction(
+  "experimental_hasServers",
 );
 export const experimental_useAppPanel = runtimeFunction(
   "experimental_useAppPanel",
@@ -217,6 +228,9 @@ export const experimental_useFixedTabTarget = runtimeFunction(
 );
 export const useComposer = runtimeFunction("useComposer");
 export const useComposers = runtimeFunction("useComposers");
+export const experimental_useActiveComposer = runtimeFunction(
+  "experimental_useActiveComposer",
+);
 export const experimental_useComposerRenderer = runtimeFunction(
   "experimental_useComposerRenderer",
 );
@@ -253,6 +267,18 @@ export const experimental_ImageLightbox = runtimeComponent(
 export const experimental_PromptMentionIcon = runtimeComponent(
   "experimental_PromptMentionIcon",
 );
+export const experimental_useCommandShortcut = runtimeFunction(
+  "experimental_useCommandShortcut",
+);
+export const experimental_matchesShortcutKey = runtimeFunction(
+  "experimental_matchesShortcutKey",
+);
+export const experimental_sliceUtf16Head = runtimeFunction(
+  "experimental_sliceUtf16Head",
+);
+export const experimental_searchPickerOptions = runtimeFunction(
+  "experimental_searchPickerOptions",
+);
 export const experimental_describePromptMention = runtimeFunction(
   "experimental_describePromptMention",
 );
@@ -265,6 +291,9 @@ export const experimental_readPromptMentionClipboard = runtimeFunction(
 export const experimental_PluginIcon = runtimeComponent(
   "experimental_PluginIcon",
 );
+export const experimental_WideBlock = runtimeComponent(
+  "experimental_WideBlock",
+);
 export const experimental_ThreadTitleText = runtimeComponent(
   "experimental_ThreadTitleText",
 );
@@ -275,12 +304,28 @@ export const useComposerView = runtimeFunction("useComposerView");
 export const experimental_useSidebarThreads = runtimeFunction(
   "experimental_useSidebarThreads",
 );
-/** @internal Superseded by the thread action registry, `useSdk().threads`, and `useBbNavigate()`; kept for plugins built against older SDKs. */
+export const experimental_useThreadStorageFiles = runtimeFunction(
+  "experimental_useThreadStorageFiles",
+);
+export const experimental_useEnvironment = runtimeFunction(
+  "experimental_useEnvironment",
+);
+export const experimental_useThread = runtimeFunction("experimental_useThread");
+export const experimental_useConversationOutline = runtimeFunction(
+  "experimental_useConversationOutline",
+);
+export const experimental_useTimelineViewport = runtimeFunction(
+  "experimental_useTimelineViewport",
+);
+/** @internal Superseded by the thread action registry, `experimental_useThreadRequests()`, `useSdk().threads`, and `useBbNavigate()`; kept for plugins built against older SDKs. */
 export const experimental_useSidebarThreadActions = runtimeFunction(
   "experimental_useSidebarThreadActions",
 );
 export const experimental_useThreadActions = runtimeFunction(
   "experimental_useThreadActions",
+);
+export const experimental_useThreadRequests = runtimeFunction(
+  "experimental_useThreadRequests",
 );
 export const experimental_useArchiveEnvironmentThreads = runtimeFunction(
   "experimental_useArchiveEnvironmentThreads",
@@ -295,16 +340,17 @@ export const experimental_ThreadActionsContextMenu = runtimeComponent(
   "experimental_ThreadActionsContextMenu",
 );
 export { experimental_THREAD_ACTION_GROUPS } from "./thread-action-groups.js";
+export { experimental_MESSAGE_ACTION_GROUPS } from "./message-action-groups.js";
 export {
   experimental_THREAD_CONTEXT_SEGMENT_GROUPS,
   experimental_THREAD_INFO_ROW_GROUPS,
   experimental_THREAD_INFO_SECTION_GROUPS,
 } from "./thread-info-groups.js";
+export { experimental_threadDisplayTitle } from "./thread-display-title.js";
+export { experimental_machineIconName } from "./machine-icon-name.js";
+export { experimental_matchFileName } from "./file-name-match.js";
 export const experimental_useExperiment = runtimeFunction(
   "experimental_useExperiment",
-);
-export const experimental_useThreadContextKind = runtimeFunction(
-  "experimental_useThreadContextKind",
 );
 export const experimental_usePanelTabs = runtimeFunction(
   "experimental_usePanelTabs",
@@ -343,6 +389,12 @@ export const experimental_ThreadStatusGlyph = runtimeComponent(
   "experimental_ThreadStatusGlyph",
 );
 export { experimental_resolveThreadStatus } from "./internal/thread-status.js";
+export const experimental_parseMcpElicitation = runtimeFunction(
+  "experimental_parseMcpElicitation",
+);
+export const experimental_validateMcpFormContent = runtimeFunction(
+  "experimental_validateMcpFormContent",
+);
 export const experimental_ThreadRowMetadata = runtimeComponent(
   "experimental_ThreadRowMetadata",
 );
@@ -364,6 +416,14 @@ export const experimental_useCodeTheme = runtimeFunction(
 // see docs/api_to_audit.md).
 export const experimental_copyToClipboard = runtimeFunction(
   "experimental_copyToClipboard",
+);
+// bb's Add to chat quoting, for `composer.replace` (experimental — see
+// docs/api_to_audit.md).
+export const experimental_appendQuoteToDraft = runtimeFunction(
+  "experimental_appendQuoteToDraft",
+);
+export const experimental_showErrorToast = runtimeFunction(
+  "experimental_showErrorToast",
 );
 export const experimental_saveFile = runtimeFunction("experimental_saveFile");
 

@@ -131,10 +131,15 @@ bb.providers.experimental_contributeEnv("claude-code", async (context) => [
 ```
 
 The server calls the resolver for every matching start, resume, fork, and turn
-command, and when it lists the provider's models on a host. Its
-`ExperimentalPluginProviderEnvContext` has `threadId`, `projectId`, and
-`hostId`; `threadId` and `projectId` are `null` for model listing, which serves
-no thread. Return at most 32 `ExperimentalPluginProviderEnvEntry` values.
+command, and when it lists the provider's models or commands, checks its
+health or installation, or runs an install or update on a host. Its `ExperimentalPluginProviderEnvContext` has
+`threadId`, `projectId`, and `hostId`; `threadId` and `projectId` are `null`
+for these host-scoped requests, which serve no thread.
+First-party bridges start their CLI with these values, so a contributed
+executable path or home directory (`BB_CLAUDE_CODE_EXECUTABLE`,
+`BB_CODEX_BRIDGE_APP_SERVER_COMMAND`, `CODEX_HOME`, `BB_PI_BRIDGE_COMMAND`)
+selects the CLI that threads, the model picker, and the installation status
+all use. Return at most 32 `ExperimentalPluginProviderEnvEntry` values.
 Names must match `[A-Z_][A-Z0-9_]*`; `reason` is required. A
 literal `value` is forwarded as-is. `{ serverPath: "/..." }` is expanded by
 the selected host against its authenticated `BB_SERVER_URL`, which is the
@@ -144,8 +149,12 @@ Contributions override the host shell environment. If multiple plugins return
 the same name, the earlier registration wins and BB logs the conflict. A
 resolver that throws, times out after five seconds, or returns invalid entries
 contributes nothing for that command without blocking other plugins. BB passes
-values to the provider and reports them as-is in `provider.env-resolved`
-timeline events, provider output, and diagnostics.
+values to the provider. `provider.env-resolved` timeline events record each
+entry's name, source and reason, and leave the value out. Set
+`recordValue: true` on an entry to record its value too, after any
+`serverPath` expansion; use it only for values that are not secret, such as
+URLs, paths and flags. Shell and core entries never record a value. The
+provider can still print a value in its own output.
 
 When the contributed environment supplies credentials that replace a local
 login, pair the resolver with
@@ -159,7 +168,7 @@ failures are preserved.
 
 ### Native skill and command roots
 
-Declare fixed host-home or workspace-relative roots with
+Declare fixed host-home or folder-relative roots with
 `experimental_nativeSkillRoots` and `experimental_nativeCommandRoots`. When
 only the host can find them (a moved config directory, installed vendor
 plugins), set `experimental_resolvesNativeRoots` and implement
@@ -224,7 +233,13 @@ Implement, following `docs/provider-bridge-protocol.md`:
 
 The bridge package also exports helpers for JSON-RPC transport, child process
 and environment setup, installation and version checks, tool presentation,
-bounded output, and recording. Launch the provider CLI by name with
+bounded output, and recording. Build every provider CLI's environment with
+`experimental_buildProviderCliEnv(envVars)`: the bridge's own environment
+without bridge-only runtime variables, plus the request's `envVars` (thread
+identity, `BB_*`, and plugin contributions). Pass the same env to the launch
+lookup and to the maintenance probes (`experimental_resolveExecutablePath`,
+`experimental_readCliVersion`, `experimental_commandOutput`, which take it as
+an optional last argument and otherwise use the bridge's own environment). Launch the provider CLI by name with
 `experimental_spawnPortableProcess` (it resolves `PATH`/`PATHEXT` and npm
 `.cmd` shims on Windows) and end it with `experimental_killPortableProcess`
 (it terminates the whole process tree on Windows). Read
@@ -235,13 +250,18 @@ For an ACP agent, use `@get-bb/plugin-sdk/provider-bridge/acp`. Re-export
 `experimental_acpProviderBridge` as `experimental_providerBridge`. Supply a
 validated `acpLaunchSpec` and an ACP dialect in the static bridge options. The
 public ACP entrypoint includes the bridge, launch schema, agent probe, model
-catalog, tool, and dialect contracts. It ships the `acp` (generic), `cursor`,
-`grok`, `omp`, and `opencode` dialects. To read another agent's own side
+catalog, tool, and dialect contracts. It ships the `acp` (generic), `grok`,
+`omp`, `opencode`, and `fx` dialects. To read another agent's own side
 channels, call `experimental_registerAcpDialect({ id, ...hooks })` at module
 load in the host artifact and name that id as `acpDialect`; a built-in id
 cannot be replaced. `@get-bb/plugin-sdk/provider-bridge/acp-next` is a
 deprecated alias of the same entrypoint; import every member from one subpath,
 since a dialect registered through one is not seen by the other's bridge.
+
+Set `modelCatalogUpdateTimeoutMs` for a dialect whose agent can publish a
+replacement model list after session setup. Discovery waits for a
+`config_option_update` that changes the model IDs, up to the timeout. This
+hook replaces `modelCatalogSettle`.
 
 ### Testing a bridge
 

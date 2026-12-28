@@ -1,3 +1,4 @@
+import { defineService, method, state } from "@get-bb/plugin";
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { gitBranchNameSchema, isValidGitBranchName } from "@bb/domain";
@@ -7,11 +8,13 @@ import {
   GIT_PATCHES_MAX_KEYS,
   GIT_STATUS_MAX_KEYS,
   GIT_VIEWED_MAX_PATHS,
+  gitDiffRepoSchema,
   gitDiffResultSchema,
   gitFileSideQuerySchema,
   gitFileSideResultSchema,
   gitFilesResultSchema,
   gitFilesTag,
+  gitOtherRepoChangesRowSchema,
   gitPatchResultSchema,
   gitRefsTag,
   gitStatusResultSchema,
@@ -41,7 +44,7 @@ const environmentInputSchema = z
 export const gitRpcContract = defineRpcContract({
   status: {
     experimental_description:
-      "Git status of each environment's workspace, keyed by environment id. Branch comparison uses the environment's merge base.",
+      "Git status of each environment's folder, keyed by environment id. Branch comparison uses the environment's merge base.",
     input: z
       .object({
         keys: z.array(z.string().min(1)).min(1).max(GIT_STATUS_MAX_KEYS),
@@ -50,9 +53,20 @@ export const gitRpcContract = defineRpcContract({
     output: z.record(z.string(), gitStatusRowSchema),
     keyTags: (key) => [gitStatusTag(key)],
   },
+  otherRepoChanges: {
+    experimental_description:
+      "Uncommitted change counts of each environment's repositories other than its main one, keyed by environment id. repos is null when the environment has none.",
+    input: z
+      .object({
+        keys: z.array(z.string().min(1)).min(1).max(GIT_STATUS_MAX_KEYS),
+      })
+      .strict(),
+    output: z.record(z.string(), gitOtherRepoChangesRowSchema),
+    keyTags: (key) => [gitFilesTag(key)],
+  },
   workspaceStatus: {
     experimental_description:
-      "Git status of one environment's workspace, compared with mergeBaseBranch when given.",
+      "Git status of one environment's folder, compared with mergeBaseBranch when given.",
     input: environmentInputSchema
       .extend({ mergeBaseBranch: gitBranchNameSchema.optional() })
       .strict(),
@@ -104,6 +118,15 @@ export const gitRpcContract = defineRpcContract({
       .strict(),
     output: z.record(z.string(), gitPatchResultSchema),
     keyTags: () => [],
+  },
+  repos: {
+    experimental_description:
+      "Git repositories of an environment: its main folder, extra folders, and repos found inside them. Empty when there are none.",
+    input: environmentInputSchema,
+    output: z
+      .object({ repos: z.array(gitDiffRepoSchema.omit({ error: true })) })
+      .strict(),
+    tags: ({ environmentId }) => [gitFilesTag(environmentId)],
   },
   fileSide: {
     experimental_description:
@@ -199,3 +222,82 @@ export const gitRpcContract = defineRpcContract({
     output: z.object({ ok: z.literal(true) }).strict(),
   },
 });
+
+function fromV1<Input, Output>(
+  name: string,
+  {
+    input,
+    output,
+    experimental_description,
+  }: { input: Input; output: Output; experimental_description?: string },
+) {
+  return {
+    input,
+    output,
+    description: experimental_description ?? "",
+    alias: { method: name, discoverable: true },
+  };
+}
+
+export const Git = defineService(
+  "bb--git",
+  {
+    status: state({
+      ...fromV1("status", gitRpcContract.status),
+      keyTags: (key) => [gitStatusTag(key)],
+    }),
+    otherRepoChanges: state({
+      ...fromV1("otherRepoChanges", gitRpcContract.otherRepoChanges),
+      keyTags: (key) => [gitFilesTag(key)],
+    }),
+    workspaceStatus: state({
+      ...fromV1("workspaceStatus", gitRpcContract.workspaceStatus),
+      tags: ({ input }) => [gitStatusTag(input.environmentId)],
+    }),
+    diff: state({
+      ...fromV1("diff", gitRpcContract.diff),
+      tags: ({ input }) => [gitFilesTag(input.environmentId)],
+    }),
+    files: state({
+      ...fromV1("files", gitRpcContract.files),
+      tags: ({ input }) => [gitFilesTag(input.environmentId)],
+    }),
+    patches: state({
+      ...fromV1("patches", gitRpcContract.patches),
+      keyTags: () => [],
+    }),
+    repos: state({
+      ...fromV1("repos", gitRpcContract.repos),
+      tags: ({ input }) => [gitFilesTag(input.environmentId)],
+    }),
+    fileSide: method(fromV1("fileSide", gitRpcContract.fileSide)),
+    branches: state({
+      ...fromV1("branches", gitRpcContract.branches),
+      tags: ({ input }) => [gitRefsTag(input.environmentId)],
+    }),
+    fetchRemoteBranches: method(
+      fromV1("fetchRemoteBranches", gitRpcContract.fetchRemoteBranches),
+    ),
+    viewed: state({
+      ...fromV1("viewed", gitRpcContract.viewed),
+      tags: ({ input }) => [gitViewedTag(input.environmentId)],
+    }),
+    markViewed: method(fromV1("markViewed", gitRpcContract.markViewed)),
+    clearViewed: method(fromV1("clearViewed", gitRpcContract.clearViewed)),
+    setMergeBase: method(fromV1("setMergeBase", gitRpcContract.setMergeBase)),
+    refresh: method(fromV1("refresh", gitRpcContract.refresh)),
+  },
+  {
+    description:
+      "Git status, changed files, diffs and Viewed marks for bb environments.",
+    formerly: {
+      "bb--git:workingTree": {
+        status: "status",
+        files: "files",
+        diff: "diff",
+        repos: "repos",
+        otherRepoChanges: "otherRepoChanges",
+      },
+    },
+  },
+);

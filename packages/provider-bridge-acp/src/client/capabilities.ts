@@ -31,8 +31,10 @@ export interface AcpAgentCapabilities {
     delete: boolean;
     fork: boolean;
     additionalDirectories: boolean;
+    systemPrompt: boolean;
   };
   logout: boolean;
+  steering: boolean;
   authMethods: AcpAuthMethod[];
   meta: AcpJsonObject;
 }
@@ -158,8 +160,13 @@ export function readAcpAgentCapabilities(
       delete: isPresent(session, "delete"),
       fork: isPresent(session, "fork"),
       additionalDirectories: isPresent(session, "additionalDirectories"),
+      systemPrompt: isPresent(session, "systemPrompt"),
     },
     logout: isPresent(auth, "logout"),
+    steering: isTrue(
+      objectAt(objectAt(initializeResult, "_meta"), "steering"),
+      "supported",
+    ),
     authMethods: decodeAuthMethods(initializeResult["authMethods"]),
     meta: readMeta(agent) ?? {},
   };

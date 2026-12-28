@@ -1,4 +1,5 @@
-import type { BbPluginApi, PluginCliContext } from "@get-bb/plugin-sdk";
+import type { Client, Hosts, System, Threads } from "@get-bb/plugin";
+import { HttpError, type CliContext } from "@get-bb/plugin/server";
 import { z } from "zod";
 
 const hostSchema = z.object({ id: z.string().min(1), name: z.string().min(1) });
@@ -26,26 +27,21 @@ export class ShareHostNotFoundError extends Error {
   }
 }
 
-function isNotFoundError(error: unknown): boolean {
-  return (
-    typeof error === "object" &&
-    error !== null &&
-    "status" in error &&
-    error.status === 404
-  );
-}
-
 export class ShareHostResolver {
-  constructor(private readonly getSdk: () => BbPluginApi["sdk"]) {}
+  constructor(
+    private readonly bb: {
+      readonly hosts: Pick<Client<typeof Hosts>, "get" | "list">;
+      readonly system: Pick<Client<typeof System>, "config">;
+      readonly threads: Pick<Client<typeof Threads>, "get">;
+    },
+  ) {}
 
   async serverHost(): Promise<ShareHost> {
     return this.byId(await this.serverHostId(), true);
   }
 
   async primaryHostId(): Promise<string | null> {
-    const config = serverHostConfigSchema.parse(
-      await this.getSdk().system.config(),
-    );
+    const config = serverHostConfigSchema.parse(await this.bb.system.config());
     return config.primaryHostId;
   }
 
@@ -62,11 +58,10 @@ export class ShareHostResolver {
     if (normalized.length === 0) throw new Error("host id must be non-empty");
     let host;
     try {
-      host = hostSchema.parse(
-        await this.getSdk().hosts.get({ hostId: normalized }),
-      );
+      host = hostSchema.parse(await this.bb.hosts.get(normalized));
     } catch (error) {
-      if (isNotFoundError(error)) throw new ShareHostNotFoundError(normalized);
+      if (error instanceof HttpError && error.status === 404)
+        throw new ShareHostNotFoundError(normalized);
       throw error;
     }
     const server = knownServerHost ? null : await this.serverHost();
@@ -78,7 +73,7 @@ export class ShareHostResolver {
   }
 
   async resolve(
-    ctx: Pick<PluginCliContext, "threadId">,
+    ctx: Pick<CliContext, "threadId">,
     override?: string,
   ): Promise<ShareHost> {
     if (override !== undefined) return this.byNameOrId(override);
@@ -86,17 +81,14 @@ export class ShareHostResolver {
     return this.byId(await this.threadHostId(ctx.threadId));
   }
 
-  async resolveId(ctx: Pick<PluginCliContext, "threadId">): Promise<string> {
+  async resolveId(ctx: Pick<CliContext, "threadId">): Promise<string> {
     if (ctx.threadId === undefined) return this.serverHostId();
     return this.threadHostId(ctx.threadId);
   }
 
   private async threadHostId(threadId: string): Promise<string> {
     const thread = threadEnvironmentSchema.parse(
-      await this.getSdk().threads.get({
-        threadId,
-        include: "environment",
-      }),
+      await this.bb.threads.get(threadId, { include: "environment" }),
     );
     if (!thread.environment) {
       throw new Error(
@@ -110,9 +102,7 @@ export class ShareHostResolver {
     const query = nameOrId.trim();
     if (query.length === 0) throw new Error("--host requires a name or id");
     const [hosts, server] = await Promise.all([
-      this.getSdk()
-        .hosts.list()
-        .then((value) => hostsSchema.parse(value)),
+      this.bb.hosts.list().then((value) => hostsSchema.parse(value)),
       this.serverHost(),
     ]);
     const idMatch = hosts.find((host) => host.id === query);

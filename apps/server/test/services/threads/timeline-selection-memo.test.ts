@@ -15,12 +15,10 @@ import {
   getLatestThreadSequence,
   noopNotifier,
   threads,
+  getOwnerUserId,
 } from "@bb/db";
 import { pruneThreadEventHistory } from "../../../src/services/system/event-pruning.js";
-import {
-  clearTimelineOrderingContextCache,
-  getTimelineGroupingContext,
-} from "../../../src/services/threads/timeline-context-order.js";
+import { clearTimelineOrderingContextCache } from "../../../src/services/threads/timeline-context-order.js";
 import type { ThreadTimelinePageRequest } from "../../../src/services/threads/timeline-pagination.js";
 import {
   countTimelineSelectionMemoEntries,
@@ -899,6 +897,56 @@ describe("latest timeline selection memo", () => {
     });
   });
 
+  it("reuses the active head only for pure deltas with unchanged head options", () => {
+    withTestThread((testThread) => {
+      const args = {
+        ...latestArgs("default"),
+        extensionStateKinds: [CODEX_GOAL_KIND],
+      };
+      append(testThread, [
+        ...startTurn(initialState()),
+        goalRow(testThread.thread.id, "first goal"),
+        contextUsage("turn-1", 123),
+        messageStarted("turn-1", "message-1"),
+      ]);
+      const initial = expectWarmEqualsCold(
+        testThread,
+        args,
+        "initial",
+      ).response;
+      expect(initial.contextWindowUsage?.usedTokens).toBe(123);
+      expect(initial.extensionStates[CODEX_GOAL_KIND]).toBeDefined();
+
+      append(testThread, [messageDelta("turn-1", "message-1", "Hello")]);
+      const streamed = expectWarmEqualsCold(
+        testThread,
+        args,
+        "streamed",
+      ).response;
+      expect(streamed.extensionStates).toBe(initial.extensionStates);
+      expect(streamed.contextWindowUsage).toBe(initial.contextWindowUsage);
+
+      append(testThread, [
+        messageDelta("turn-1", "message-1", " world"),
+        contextUsage("turn-1", 456),
+      ]);
+      const mixed = expectWarmEqualsCold(
+        testThread,
+        args,
+        "delta with filtered usage update",
+      ).response;
+      expect(mixed.contextWindowUsage?.usedTokens).toBe(456);
+
+      append(testThread, [messageDelta("turn-1", "message-1", "!")]);
+      const changed = expectWarmEqualsCold(
+        testThread,
+        { ...args, extensionStateKinds: [] },
+        "changed kinds",
+      );
+      expect(changed.response.extensionStates).toEqual({});
+    });
+  });
+
   it("folds only the appended events while the selection is reused", () => {
     withTestThread((testThread) => {
       const args = latestArgs("default");
@@ -1084,16 +1132,10 @@ describe("latest timeline selection memo", () => {
     });
   });
 
-  it("reorders rows when a parented excluded row extends a delegating span past a user request", () => {
+  it("keeps rows in source order when a parented excluded row extends a delegating span past a user request", () => {
     withTestThread((testThread) => {
       const state = initialState();
       const args = latestArgs("default");
-      const boundary = (maxSeq: number) =>
-        getTimelineGroupingContext(testThread.coldDb, {
-          maxSeq,
-          sequenceStart: 0,
-          threadId: testThread.thread.id,
-        }).orderingBoundarySequence;
       const rowStarts = (page: BuiltTimelinePage) =>
         page.response.rows.map((row) => row.sourceSeqStart);
       const message = (id: string) =>
@@ -1102,30 +1144,23 @@ describe("latest timeline selection memo", () => {
           text: id,
           type: "agentMessage",
         });
-      const steerSeq = append(testThread, [
+      append(testThread, [
         ...startTurn(state),
         agentToolCall("item/started", "turn-1", "agent-1"),
         userRequest(2, { kind: "new-turn" }, "Steer"),
       ]);
-      const requestSeq = append(testThread, [
+      append(testThread, [
         acceptedInput(2, "turn-1"),
         message("message-1"),
         agentToolCall("item/started", "turn-1", "agent-2"),
         userRequest(3, { kind: "new-turn" }, "Queued"),
       ]);
-      const beforeSeq = append(testThread, [
-        message("message-2"),
-        completeTurn(state, "turn-1"),
-      ]);
+      append(testThread, [message("message-2"), completeTurn(state, "turn-1")]);
       const before = expectWarmEqualsCold(testThread, args, "before");
-      expect(boundary(beforeSeq)).toBe(requestSeq);
-      expect(rowStarts(before)).toEqual([1, 4, 5, 8, 7, 9, 10]);
+      expect(rowStarts(before)).toEqual([1, 4, 5, 7, 8, 9, 10]);
 
-      const maxSeq = append(testThread, [
-        contextUsage("turn-1", 42, "agent-1"),
-      ]);
+      append(testThread, [contextUsage("turn-1", 42, "agent-1")]);
       const after = expectWarmEqualsCold(testThread, args, "after");
-      expect(boundary(maxSeq)).toBe(steerSeq);
       expect(rowStarts(after)).toEqual([1, 4, 5, 7, 8, 9, 10]);
       expect(selectionWasReused(after.profile)).toBe(true);
     });
@@ -1253,6 +1288,7 @@ describe("latest timeline selection memo", () => {
         { length: TIMELINE_SELECTION_MEMO_MAX_IDLE_ENTRIES + 2 },
         () =>
           createThread(testThread.db, noopNotifier, {
+            createdByUserId: getOwnerUserId(testThread.db),
             projectId: testThread.projectId,
             providerId: "codex",
             status: "idle",
@@ -1268,6 +1304,7 @@ describe("latest timeline selection memo", () => {
         });
       }
       const active = createThread(testThread.db, noopNotifier, {
+        createdByUserId: getOwnerUserId(testThread.db),
         projectId: testThread.projectId,
         providerId: "codex",
         status: "active",
@@ -1313,6 +1350,7 @@ describe("latest timeline selection memo", () => {
         index += 1
       ) {
         const thread = createThread(testThread.db, noopNotifier, {
+          createdByUserId: getOwnerUserId(testThread.db),
           projectId: testThread.projectId,
           providerId: "codex",
           status: "active",

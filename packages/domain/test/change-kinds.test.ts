@@ -7,7 +7,6 @@ import {
   PROJECT_CHANGE_KINDS,
   SYSTEM_CHANGE_KINDS,
   THREAD_CHANGE_KINDS,
-  threadChangeMetadataSchema,
   type ChangedMessage,
   type ThreadChangeMetadata,
 } from "../src/change-kinds.js";
@@ -41,7 +40,7 @@ const maximalThreadMetadata: ThreadChangeMetadata = {
   projectId: "proj_1",
   statusChange: {
     status: "active",
-    runtime: { displayStatus: "active" },
+    runtime: { displayStatus: "active", failure: null },
     activity: {
       activeBackgroundAgentCount: 1,
       activeBackgroundCommandCount: 1,
@@ -49,6 +48,7 @@ const maximalThreadMetadata: ThreadChangeMetadata = {
       activeWorkflowCount: 1,
     },
     latestAttentionAt: 1_000,
+    statusChangedAt: 2_000,
     updatedAt: 2_000,
   },
 };
@@ -138,6 +138,7 @@ describe("lenient changed-message schema parity", () => {
             activeWorkflowCount: 0,
           },
           latestAttentionAt: 1_000,
+          statusChangedAt: 2_000,
           updatedAt: 2_000,
         },
       },
@@ -150,25 +151,6 @@ describe("lenient changed-message schema parity", () => {
       metadata: { projectId: "proj_1" },
       changes: ["status-changed"],
     });
-  });
-
-  it("keeps the maximal fixtures covering every declared strict field", () => {
-    const strictOptions = strictOptionsByEntity();
-    expect(maximalChangedMessages.map((message) => message.entity)).toEqual([
-      ...strictOptions.keys(),
-    ]);
-    for (const message of maximalChangedMessages) {
-      const strictOption = strictOptions.get(message.entity);
-      if (!strictOption) {
-        throw new Error(`Missing strict schema for entity ${message.entity}`);
-      }
-      expect(Object.keys(message).sort(), message.entity).toEqual(
-        Object.keys(strictOption.shape).sort(),
-      );
-    }
-    expect(Object.keys(maximalThreadMetadata).sort()).toEqual(
-      Object.keys(threadChangeMetadataSchema.shape).sort(),
-    );
   });
 });
 

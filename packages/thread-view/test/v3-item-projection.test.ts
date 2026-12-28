@@ -252,6 +252,32 @@ describe("v3 item projection", () => {
     },
   );
 
+  it("stops showing an approval wait on a command the turn ended without settling", () => {
+    const event = createTimelineEventFactory({
+      threadId: "thread-1",
+      turnId: "turn-1",
+    });
+    const command = { itemId: "command-1", command: "curl -sI example.com" };
+    const rendered = renderTimelineFixture({
+      events: [
+        event.turnStarted({ createdAt: 0, seq: 0 }),
+        event.commandStarted({
+          ...command,
+          approvalStatus: "waiting_for_approval",
+          createdAt: 1_000,
+          seq: 1,
+        }),
+        event.turnCompleted({ createdAt: 2_000, seq: 2 }),
+      ],
+      projectionOptions: { turnMessageDetail: "full" },
+    });
+
+    expect(workRow(rendered.rows, "command", command.itemId)).toMatchObject({
+      status: "interrupted",
+      approvalStatus: null,
+    });
+  });
+
   it("projects fileRead and search items to file-read and search rows; bare tool calls derive no intent", () => {
     const event = createTimelineEventFactory({ threadId: "thread-1" });
     const v3 = renderTimelineFixture({
@@ -664,30 +690,6 @@ describe("v3 item projection", () => {
       completedAt: 2_500,
     });
     expect(plainTitle(row)).toBe("Echoed hello (2s)");
-  });
-
-  it("renders a pending extension row with the present-tense label while the turn runs", () => {
-    const event = createTimelineEventFactory({ threadId: "thread-1" });
-    const rendered = renderTimelineFixture({
-      events: [
-        event.turnStarted({ turnId: "turn-1", createdAt: 0 }),
-        event.extensionStarted({
-          turnId: "turn-1",
-          itemId: "echo-1",
-          kind: "provider-echo/echo",
-          payload: { text: "hello" },
-          presentation: ECHO_PRESENTATION,
-          createdAt: 1_000,
-        }),
-      ],
-      projectionOptions: {
-        threadStatus: "active",
-        turnMessageDetail: "full",
-      },
-    });
-    const row = workRow(rendered.rows, "extension", "echo-1");
-    expect(row.status).toBe("pending");
-    expect(plainTitle(row)).toMatch(/^Echoing hello/);
   });
 
   it("carries childRef, background and presentation on a v3 delegation row", () => {

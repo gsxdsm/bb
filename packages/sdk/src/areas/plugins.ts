@@ -3,7 +3,7 @@ import {
   pluginUpdateJobListResponseSchema,
   type PluginUpdateJob,
 } from "@bb/server-contract";
-export type { PluginUpdateJob } from "@bb/server-contract";
+export type { PluginServiceInfo, PluginUpdateJob } from "@bb/server-contract";
 import { jsonValueSchema, type JsonValue } from "@bb/domain";
 import {
   installedPluginSchema,
@@ -22,6 +22,7 @@ import {
   pluginMarketplaceRefreshRequestSchema,
   pluginMarketplaceRefreshResponseSchema,
   pluginMarketplaceRemoveResponseSchema,
+  pluginMarketplaceSetEnabledRequestSchema,
   pluginApplyUpdateRequestSchema,
   pluginApplyUpdateResultSchema,
   pluginInstallJobListResponseSchema,
@@ -36,6 +37,10 @@ import {
   pluginSafeModeUpdateResponseSchema,
   pluginSettingsResponseSchema,
   pluginSettingsUpdateRequestSchema,
+  pluginServiceCallRequestSchema,
+  pluginServicesResponseSchema,
+  pluginServiceUseRequestSchema,
+  type PluginServiceInfo,
   pluginSourceDetailSchema,
   pluginTokenRequestSchema,
   pluginTokenResponseSchema,
@@ -166,6 +171,11 @@ export interface PluginMarketplaceRemoveArgs {
   name: string;
 }
 
+export interface PluginMarketplaceSetEnabledArgs {
+  name: string;
+  enabled: boolean;
+}
+
 export interface PluginReloadArgs {
   pluginId?: string;
 }
@@ -187,7 +197,7 @@ export interface PluginRpcArgs<TOutput> extends PluginIdArgs {
   signal?: AbortSignal;
   input?: JsonValue;
   method: string;
-  outputSchema: z.ZodType<TOutput>;
+  outputSchema: { parse(value: unknown): TOutput };
 }
 
 export interface PluginCatalogSearchArgs {
@@ -227,6 +237,25 @@ export interface PluginSetSafeModeArgs {
   enabled: boolean;
 }
 
+export interface PluginListServicesArgs {
+  signal?: AbortSignal;
+}
+
+export interface PluginChooseServiceArgs {
+  service: string;
+  pluginId: string | null;
+}
+
+export interface PluginCallServiceArgs<TOutput> {
+  service: string;
+  member: string;
+  id?: JsonValue;
+  input?: JsonValue;
+  hostId?: string;
+  outputSchema: z.ZodType<TOutput>;
+  signal?: AbortSignal;
+}
+
 export interface PluginPruneCacheArgs {
   dryRun?: boolean;
   signal?: AbortSignal;
@@ -256,6 +285,7 @@ export type PluginCatalogInstallPlanResult = PluginCatalogInstallPlanContract;
 export type PluginMarketplaceListResult = PluginMarketplaceContract[];
 export type PluginMarketplaceAddResult = PluginMarketplaceContract;
 export type PluginMarketplaceRefreshResult = PluginMarketplaceRefreshContract[];
+export type PluginMarketplaceSetEnabledResult = PluginMarketplaceContract;
 
 export interface PluginMarketplaceRemoveResult {
   convertedPluginIds: string[];
@@ -280,6 +310,9 @@ export interface PluginMarketplacesArea {
   remove(
     args: PluginMarketplaceRemoveArgs,
   ): Promise<PluginMarketplaceRemoveResult>;
+  setEnabled(
+    args: PluginMarketplaceSetEnabledArgs,
+  ): Promise<PluginMarketplaceSetEnabledResult>;
 }
 
 export interface PluginInstallJobsArea {
@@ -312,6 +345,9 @@ export interface PluginsArea {
   ): Promise<PluginUpdateJob>;
   experimental_updateJobs: PluginUpdateJobsArea;
   callRpc<TOutput>(args: PluginRpcArgs<TOutput>): Promise<TOutput>;
+  callService<TOutput>(args: PluginCallServiceArgs<TOutput>): Promise<TOutput>;
+  listServices(args?: PluginListServicesArgs): Promise<PluginServiceInfo[]>;
+  chooseService(args: PluginChooseServiceArgs): Promise<PluginServiceInfo[]>;
   checkUpdates(
     args?: PluginCheckUpdatesArgs,
   ): Promise<PluginCheckUpdatesResult>;
@@ -367,7 +403,10 @@ export function createPluginsArea(args: CreateSdkAreaArgs): PluginsArea {
     return schema.parse(json);
   }
 
-  function jsonInit(method: "POST" | "PUT", body: unknown): RequestInit {
+  function jsonInit(
+    method: "PATCH" | "POST" | "PUT",
+    body: unknown,
+  ): RequestInit {
     return {
       method,
       headers: { "content-type": "application/json" },
@@ -584,6 +623,18 @@ export function createPluginsArea(args: CreateSdkAreaArgs): PluginsArea {
       );
       return { convertedPluginIds: response.convertedPluginIds };
     },
+    async setEnabled(input) {
+      const name = pluginMarketplaceNameSchema.parse(input.name);
+      const body = pluginMarketplaceSetEnabledRequestSchema.parse({
+        enabled: input.enabled,
+      });
+      const response = await requestParsed(
+        `/api/v1/marketplaces/${encodeURIComponent(name)}`,
+        pluginMarketplaceMutationResponseSchema,
+        jsonInit("PATCH", body),
+      );
+      return response.marketplace;
+    },
   };
 
   return {
@@ -629,6 +680,33 @@ export function createPluginsArea(args: CreateSdkAreaArgs): PluginsArea {
         { ...jsonInit("POST", input.input ?? null), signal: input.signal },
       );
       return input.outputSchema.parse(envelope.result);
+    },
+    async callService({ outputSchema, signal, ...call }) {
+      const envelope = await requestParsed(
+        "/api/v1/plugins/services/call",
+        z.object({ ok: z.literal(true), result: jsonValueSchema }),
+        {
+          ...jsonInit("POST", pluginServiceCallRequestSchema.parse(call)),
+          signal,
+        },
+      );
+      return outputSchema.parse(envelope.result);
+    },
+    async listServices(input = {}) {
+      const { services } = await requestParsed(
+        "/api/v1/plugins/services",
+        pluginServicesResponseSchema,
+        { signal: input.signal },
+      );
+      return services;
+    },
+    async chooseService(input) {
+      const { services } = await requestParsed(
+        "/api/v1/plugins/services",
+        pluginServicesResponseSchema,
+        jsonInit("PUT", pluginServiceUseRequestSchema.parse(input)),
+      );
+      return services;
     },
     async checkUpdates(input = {}) {
       const body = pluginUpdateCheckRequestSchema.parse(

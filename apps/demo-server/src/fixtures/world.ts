@@ -62,9 +62,10 @@ export function threadListEntry(
     deletedAt: null,
     lastReadAt: now,
     latestAttentionAt: updatedAt,
+    statusChangedAt: updatedAt,
     createdAt: seedStartedAt(seed, now),
     updatedAt,
-    runtime: { displayStatus: busy ? "active" : "idle" },
+    runtime: { displayStatus: busy ? "active" : "idle", failure: null },
     activity: {
       activeWorkflowCount: 0,
       activeBackgroundAgentCount: 0,
@@ -77,10 +78,13 @@ export function threadListEntry(
     environmentName: null,
     environmentBranchName: "main",
     environmentPath: null,
+    environmentStatus: null,
+    environmentHostLifecycle: null,
     environmentProviderId: null,
     environmentIsWorktree: null,
     environmentWorkspaceDisplayKind: "other",
     queuedWork: "none",
+    workEnvironmentIds: [],
   };
 }
 
@@ -96,6 +100,8 @@ export function threadResponse(
     environmentName: _environmentName,
     environmentBranchName: _environmentBranchName,
     environmentPath: _environmentPath,
+    environmentStatus: _environmentStatus,
+    environmentHostLifecycle: _environmentHostLifecycle,
     environmentProviderId: _environmentProviderId,
     environmentIsWorktree: _environmentIsWorktree,
     environmentWorkspaceDisplayKind: _environmentWorkspaceDisplayKind,
@@ -108,6 +114,7 @@ export function threadResponse(
     canRestoreEnvironment: false,
     canEditMessages: true,
     canSpawnChild: true,
+    failedTurn: null,
     queuedMessageCount: 0,
   };
 }
@@ -167,6 +174,20 @@ export function hosts(now: number): Host[] {
       type: "persistent",
       status: "connected",
       machineProviderId: null,
+      ownerThreadId: null,
+      kind: "desktop",
+      os: {
+        family: "macos",
+        id: null,
+        idLike: [],
+        name: "macOS",
+        version: "26.6",
+      },
+      model: "Mac Studio",
+      detectedKind: "desktop",
+      kindOverride: null,
+      notifyWhenOffline: null,
+      warnWhenOffline: true,
       lifecycle: {
         phase: "active",
         suspendedAt: null,
@@ -176,6 +197,7 @@ export function hosts(now: number): Host[] {
       },
       maxPermissionMode: "full",
       lastSeenAt: now,
+      route: null,
       lastRejectedProtocolVersion: null,
       createdAt: now - 7 * DAY_MS,
       updatedAt: now,

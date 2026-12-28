@@ -89,6 +89,7 @@ async function sendFollowUp(
 ): Promise<void> {
   await expect(
     acceptThreadSendRequest(harness.deps, {
+      senderUserId: null,
       payload: {
         input: textInput("traced follow-up"),
         mode: "start",
@@ -99,7 +100,11 @@ async function sendFollowUp(
       },
       thread,
     }),
-  ).resolves.toEqual({ ok: true, delivery: "sent" });
+  ).resolves.toEqual({
+    ok: true,
+    delivery: "sent",
+    messageSequence: expect.any(Number),
+  });
 }
 
 describe("turn trace", () => {

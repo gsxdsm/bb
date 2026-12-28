@@ -33,11 +33,11 @@ signatures (see "Looking up the exact API" in distribution.md).
   `reorder` `setGroupBoundary` `experimental_holdForEdit`
   `experimental_releaseEditHold`; `update` takes any of `input`, `sendAt`,
   `model`, `reasoningLevel`, `permissionMode`, `serviceTier`),
-  `tabs` (`get` `update`)
+  `tabs` (`get` `update`), `experimental_backgroundTasks` (`list` `stop`)
 - `threadSections`: `list` `create` `update` `delete`
 - `projects`: `list` `get` `create` `update` `delete` `reorder` `paths`
   `files` `fileContent` `branches` `commands` `defaultExecutionOptions`
-  `promptHistory` `sidebarBootstrap` `machineEnvironment`
+  `newThreadExecution` `promptHistory` `sidebarBootstrap` `machineEnvironment`
   `replaceMachineEnvironment` `setMachineEnvironmentVariable`
   `deleteMachineEnvironmentVariable`; sub-areas `attachments` (`upload` `read`
   `copy`), `sources` (`add` `update` `delete`)
@@ -113,6 +113,11 @@ const thread = await bb.sdk.threads.spawn({
 
 ### Calling another plugin's RPC
 
+For new code see backend-context.md for typed remote calls. If using
+`callRpc` directly, `outputSchema` needs a synchronous `parse(value)` method.
+Pass a Zod schema as before or, with SDK 0.6.270+, use
+`{ parse: v.parser(schema) }` with a synchronous Valibot schema.
+
 `bb.sdk.plugins.callRpc({ pluginId, method, input, outputSchema })` calls
 another plugin's `bb.rpc` handler. Each handler receives a context whose
 `experimental_caller` is `{ kind: "plugin", pluginId }` for a call through a
@@ -122,13 +127,22 @@ CLI, agents, and bb. Tests set it with
 `harness.callRpc(method, input, { experimental_caller })`.
 
 ```ts
-handOver(input, { experimental_caller: caller }) {
-  if (caller.kind !== "plugin" || caller.pluginId !== "connect") {
-    throw new Error("only the connect plugin can call handOver");
-  }
-  return handOver(input);
-},
+const handlers = {
+  handOver(input, { experimental_caller: caller }) {
+    if (caller.kind !== "plugin" || caller.pluginId !== "connect") {
+      throw new Error("only the connect plugin can call handOver");
+    }
+    return handOver(input);
+  },
+};
 ```
+
+The context's `experimental_user` is `{ id }`, the bb user the call acts for:
+the person behind a signed-in device, the person who started the calling
+agent's thread, and otherwise this bb's owner. Calls from plugins and from bb
+itself act for the owner. A personal bb has one user. Tests set it with
+`harness.callRpc(method, input, { experimental_user })`; the default is
+`{ id: "usr_fake_owner" }`.
 
 The context's `experimental_signal` aborts when the caller stops waiting
 (its HTTP request disconnects) or when this plugin generation is reloaded,
@@ -237,9 +251,16 @@ prompts, provider or host payloads, or model input.
 
 `threads.spawn` takes `prompt` (a string) or `input` (structured prompt
 inputs) — never both. `threads.spawn` and `threads.fork` auto-fill attribution:
-`origin: "plugin"` and `originPluginId: <your id>` unless you set them. Seeding
+`origin: "plugin"` unless you set another origin, and for that origin
+`originPluginId` is always your id; the server rejects naming another plugin
+by using yours instead. Seeding
 `pluginMetadata` always attributes the new thread to your plugin, overriding an
-explicit `origin` or `originPluginId`. `bb.sdk.threads.send({
+explicit `origin` or `originPluginId`. Your `bb.events` handlers get no event
+for a thread your `spawn` or `fork` may have created until that call returns;
+held events then arrive in order. Store the returned id before your next
+`await` and a turn that ends before the response still reaches your
+`thread.idle` or `thread.failed` handler, with no re-read needed.
+`bb.sdk.threads.send({
 threadId, mode: "auto", input: [...] })` starts a turn on an idle thread or
 queues/steers a running one.
 
@@ -256,9 +277,17 @@ await bb.sdk.threads.update({ threadId, title: "Fix the flaky test" });
 `threads.list` filters on `projectId`, `environmentId`, `hostId`,
 `parentThreadId`, `sourceThreadId`, `sectionId`, `originKind`,
 `originPluginId`, `archived`, `unsectioned`, `hasParent`, and `includeHidden`,
-and it pages with `limit` and `offset`. `threadIds` (at most 200) narrows it to
+and it returns one page of a required `limit`, so a caller that needs every
+match pages with `offset` until a page comes back shorter than its `limit`
+(`environments.list` pages the same way). `threadIds` (at most 200) narrows it to
 those threads and leaves out unknown or deleted IDs, so it also answers which
 of a set of threads still exist.
+`threads.count` counts the matching threads in the database without listing
+them, filtered by `status`, `hostId`, `providerId`, `projectId` and
+`parentThreadId` (`"none"` for threads with no parent) and grouped with
+`groupBy`. It leaves out archived threads unless `includeArchived` is true
+and hidden threads unless `includeHidden` is true; deleted threads are never
+counted.
 `threads.update` writes `title`, `sectionId`, `parentThreadId`, `model`,
 `reasoningLevel`, and `visibility`. Use `threads.timeline` (or
 `threads.output` for the last assistant text) to read a thread's messages.
@@ -267,10 +296,28 @@ states, plan prompt mode, model fallback, or context usage, use
 `threads.experimental_headState({ threadId })`: it reads their latest stored
 state without building a timeline window, so it stays cheap on threads with
 long turns.
+`threads.experimental_backgroundTasks.list({ threadId })` returns the
+thread's running background commands and agents, each with its timeline
+`itemId` and `stoppable`; `stop({ threadId, itemId })` stops one stoppable
+task and leaves the thread and its other tasks running.
 For raw history, `threads.events.list` defaults to ascending order and supports
 exclusive `afterSeq` / `beforeSeq` cursors, `order: "asc" | "desc"`, and a
 non-empty typed `types` array. Combine `order: "desc"` with `beforeSeq` to page
 backward from the newest matching events without reading unrelated payloads.
+A page holds at most 100 events: `limit` is a number or a decimal string from
+1 to 100 (the default), and a larger value is refused rather than cut down.
+The cursors take the `seq` of an event as it is; like every size, sequence
+number and wait in the SDK, they may be a number or a decimal string.
+`threads.timeline` pages backward with `beforeAnchorSeq` and `beforeAnchorId`
+together, both taken unchanged from the previous page's
+`timelinePage.olderCursor`; for the messages around one event sequence use
+`threads.message`.
+Its flags `includeNestedRows` and `deferContent` take `true` or `false`, as
+does every flag in the SDK; the ones that travel in a URL query (these two,
+`deferContent` of `threads.timelineTurnSummaryDetails`, `includeArchived`
+and `includeHidden` of `threads.count`, and `includeFiles` and
+`includeDirectories` of `threads.storagePaths`, `projects.paths` and
+`environments.paths`) may also be the string `"true"` or `"false"`.
 
 Use `visibility: "hidden"` for background workers. Hidden threads stay
 out of sidebar organization and do not contribute unread/pending favicon
@@ -288,19 +335,21 @@ first when the worker no longer belongs in active lists. Use a `finally`
 block so a plugin failure cannot retain the agent process:
 
 ```ts
-const worker = await bb.sdk.threads.spawn({
-  projectId,
-  environment: { type: "project-default" },
-  prompt: "Review this change.",
-  visibility: "hidden",
-});
+async function review(projectId: string) {
+  const worker = await bb.sdk.threads.spawn({
+    projectId,
+    environment: { type: "project-default" },
+    prompt: "Review this change.",
+    visibility: "hidden",
+  });
 
-try {
-  await bb.sdk.threads.wait({ threadId: worker.id, status: "idle" });
-  return await bb.sdk.threads.output({ threadId: worker.id });
-} finally {
-  await bb.sdk.threads.archive({ threadId: worker.id });
-  await bb.sdk.threads.stop({ threadId: worker.id });
+  try {
+    await bb.sdk.threads.wait({ threadId: worker.id, status: "idle" });
+    return await bb.sdk.threads.output({ threadId: worker.id });
+  } finally {
+    await bb.sdk.threads.archive({ threadId: worker.id });
+    await bb.sdk.threads.stop({ threadId: worker.id });
+  }
 }
 ```
 
@@ -378,10 +427,10 @@ depth or an exact root-relative path with `/` separators. `.git` and symlinks ar
 `move` refuses to replace an existing destination, and `remove` requires
 `recursive: true` for non-empty directories.
 
-Project and environment workspace file searches honor Git ignore rules, retaining
+Project and environment file searches honor Git ignore rules, retaining
 tracked and non-ignored untracked files, including hidden files. Generic
 `files.list` and `files.listPaths` retain filesystem listing behavior so tools
-can inspect ignored files. Non-Git workspaces use filesystem listings.
+can inspect ignored files. Non-Git folders use filesystem listings.
 
 `bb.sdk.files.createPreview({ hostId?, rootPath, ttlMs? })` returns a temporary
 path-shaped `baseUrl`. Append individually encoded relative path segments to
@@ -392,5 +441,42 @@ preview URLs expire and never reveal the host id or absolute root.
 Caller-gated RPC handlers can throw `new experimental_PluginRpcRefusal({
 code: "forbidden", message: "Only the connect plugin can call this method" })`
 from `@get-bb/plugin-sdk`. `bb.sdk.plugins.callRpc` rejects with a `BbHttpError`
-whose `code` is `forbidden` and `status` is 403. See `backend-events.md` for
-the refusal codes, optional validation issues and mutation rollback behavior.
+whose `code` is `forbidden` and `status` is 403.
+
+Every `bb.sdk` call rejects a non-2xx response with that error. Import it as
+`experimental_BbHttpError` from `@get-bb/plugin-sdk` and narrow with
+`error instanceof experimental_BbHttpError`, which also matches errors thrown
+by the host's copy of the SDK; then read `status`, `code` (the server's error
+code, such as `thread_not_found`, or null) and `body`. A `callRpc` to a plugin
+that isn't installed or isn't running has `code` `plugin_not_found` or
+`plugin_not_running`. See `backend-events.md` for the refusal codes, optional
+validation issues and mutation rollback behavior.
+
+### Thread files and the delete_finalize hook
+
+`threads.experimental_export({ threadId })` returns the thread as a
+self-contained `.jsonl.zst` file: its rows, every event and its attachments.
+`threads.experimental_import({ file })` recreates a deleted thread in its
+project, and refuses a thread that still exists.
+
+A deleted thread stays in bb's database, hidden and unchanging, until core
+finishes the delete by removing its rows.
+`bb.experimental_hooks.on("thread.delete_finalize", handler)` runs before that
+starts, so a plugin can keep a copy first:
+
+```ts
+bb.experimental_hooks.on("thread.delete_finalize", ({ threadId }) => {
+  if (!wantsCopy(threadId) || hasCopy(threadId)) return { action: "proceed" };
+  void bb.sdk.threads
+    .experimental_export({ threadId })
+    .then((file) => storeCopy(threadId, file));
+  return { action: "wait" };
+});
+```
+
+`wait` keeps the rows; core asks again about every 10 seconds and after every
+restart, until every plugin answers `proceed`. Decide in milliseconds and
+export in the background, as above. A throw, a timeout or any other answer
+counts as `wait`. A disabled or uninstalled plugin is not asked, so its threads
+are removed without a copy. Core removes nothing while plugins are still
+loading and never asks again once the removal has started.

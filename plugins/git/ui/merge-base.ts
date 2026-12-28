@@ -6,11 +6,9 @@ import {
   useSyncExternalStore,
 } from "react";
 import { toast } from "sonner";
-import {
-  useFetchRemoteBranches,
-  useGitBranches,
-  useSetMergeBase,
-} from "./queries.js";
+import { useService } from "@get-bb/plugin/app";
+import { Git } from "../rpc-contract.js";
+import { useGitBranches } from "./queries.js";
 import type { GitBranchRefClassification } from "@bb/domain";
 import type { WorkspaceStatus } from "../contract.js";
 
@@ -63,17 +61,17 @@ function showNotReadyToast(
       return;
     case "ready":
       toast.warning(MERGE_BASE_FAILURE_TITLE, {
-        description: "Workspace is unavailable.",
+        description: "Environment is unavailable.",
       });
       return;
     case "error":
       toast.error(MERGE_BASE_FAILURE_TITLE, {
-        description: "Workspace setup failed.",
+        description: "Environment setup failed.",
       });
       return;
     case "destroyed":
       toast.warning(MERGE_BASE_FAILURE_TITLE, {
-        description: "Workspace no longer exists.",
+        description: "Environment no longer exists.",
       });
       return;
   }
@@ -101,7 +99,11 @@ export function useMergeBase(
   const override = useOverride(environmentId);
   const statusBranch = status?.mergeBase?.mergeBaseBranch;
   useEffect(() => {
-    if (environmentId !== null && override !== undefined && override === statusBranch) {
+    if (
+      environmentId !== null &&
+      override !== undefined &&
+      override === statusBranch
+    ) {
       setOverride(environmentId, null);
     }
   }, [environmentId, override, statusBranch]);
@@ -125,7 +127,11 @@ export function useMergeBase(
   const selectedBranchRef = branches.data?.selectedBranch ?? null;
   const localOptions = useMemo(
     () =>
-      prependSelectedBranch(branches.data?.branches, selectedBranchRef, "local"),
+      prependSelectedBranch(
+        branches.data?.branches,
+        selectedBranchRef,
+        "local",
+      ),
     [branches.data?.branches, selectedBranchRef],
   );
   const remoteOptions = useMemo(
@@ -137,15 +143,14 @@ export function useMergeBase(
       ),
     [branches.data?.remoteBranches, selectedBranchRef],
   );
-  const setMergeBase = useSetMergeBase();
-  const { mutate } = setMergeBase;
+  const { setMergeBase, fetchRemoteBranches } = useService(Git);
   const onChange = useCallback(
     (branch: string) => {
       if (environmentId === null) return;
       const normalized = branch.trim();
       if (normalized.length === 0) return;
       setOverride(environmentId, normalized);
-      void mutate({ environmentId, mergeBaseBranch: normalized }).then(
+      void setMergeBase({ environmentId, mergeBaseBranch: normalized }).then(
         (result) => {
           if (result.ok) return;
           setOverride(environmentId, null);
@@ -159,9 +164,8 @@ export function useMergeBase(
         },
       );
     },
-    [environmentId, mutate],
+    [environmentId, setMergeBase],
   );
-  const { mutate: fetchRemoteBranches } = useFetchRemoteBranches();
   const onPickerOpenChange = useCallback(
     (open: boolean) => {
       if (!open) return;

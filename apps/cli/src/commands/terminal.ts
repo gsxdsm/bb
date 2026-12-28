@@ -8,16 +8,21 @@ import {
   type TerminalListScope,
 } from "@bb/sdk";
 import { createNodeWebsocketFactory } from "@bb/sdk/node-websocket";
+import { websocketHeaders } from "../server-auth.js";
 import {
   terminalServerMessageSchema,
   type TerminalSession,
 } from "@bb/server-contract";
 import { action, CliExitError, CliUsageError } from "../action.js";
 import { createCliBbSdk } from "../client.js";
+import {
+  outputJson,
+  printJsonResult,
+  reportCommandResult,
+} from "../command-result.js";
 import { terminalScopeHint } from "../context-hints.js";
 import { durationHelp, parseDurationMs } from "../duration.js";
 import { columnWidths, printBorderlessTable } from "../table.js";
-import { outputJson } from "./helpers.js";
 import { resolveMachineHostId, resolveMachineTargetOption } from "./machine.js";
 import {
   DEFAULT_TERMINAL_WAIT_MAX_OUTPUT_BYTES,
@@ -265,8 +270,7 @@ export function registerTerminalCommands(
         const session = await createCliBbSdk(getUrl()).terminals.get({
           terminalId,
         });
-        if (outputJson(opts, session)) return;
-        console.log(JSON.stringify(session, null, 2));
+        printJsonResult(session);
       }),
     );
 
@@ -477,8 +481,24 @@ export function registerTerminalCommands(
           terminalId,
           mode: opts.ifClean ? "if-clean" : "force",
         });
-        if (outputJson(opts, session)) return;
-        console.log(`Closed terminal ${terminalId}`);
+        reportCommandResult(
+          opts,
+          session,
+          session.status === "exited"
+            ? { text: [`Closed terminal ${terminalId}`], failure: null }
+            : {
+                text: [],
+                failure: {
+                  message: opts.ifClean
+                    ? `Terminal ${terminalId} was left open because it received user input`
+                    : `Terminal ${terminalId} is still ${session.status}`,
+                  code: "terminal_not_closed",
+                  hint: opts.ifClean
+                    ? `Close it anyway with bb terminal close ${terminalId}.`
+                    : null,
+                },
+              },
+        );
       }),
     );
 
@@ -543,6 +563,24 @@ async function resolveTerminalCreateScope(
   opts: TerminalScopeOptions,
   serverUrl: string,
 ): Promise<TerminalCreateScope> {
+  if (opts.thread !== undefined && opts.environment !== undefined) {
+    if (resolveTerminalMachineSelector(opts) !== undefined) {
+      throw new CliUsageError({
+        code: "invalid_value",
+        hint: null,
+        message:
+          "--thread with --environment opens the terminal in one of the thread's environments; it cannot also name a machine.",
+      });
+    }
+    if (opts.cwd !== undefined) {
+      throw new Error("--cwd can only be used with --machine or --host.");
+    }
+    return {
+      kind: "thread",
+      threadId: opts.thread,
+      environmentId: opts.environment,
+    };
+  }
   const scope = await resolveTerminalListScope(opts, serverUrl);
   if (scope.kind !== "host_path") return scope;
   return { ...scope, cwd: scope.cwd ?? null };
@@ -728,7 +766,7 @@ async function attachTerminal(args: {
     throw new Error("Attach requires an interactive terminal");
   }
 
-  const socket = createNodeWebsocketFactory()(
+  const socket = createNodeWebsocketFactory({ headers: websocketHeaders })(
     terminalWebsocketUrl({
       baseUrl: args.baseUrl,
       terminalId: args.terminalId,

@@ -3,7 +3,7 @@ import {
   PageTitleHookHost,
   PageTitleProvider,
 } from "@/components/layout/page-title";
-import { usePluginSlots } from "@/lib/plugin-slots";
+import { usePluginSlotKind } from "@/lib/plugin-slots";
 import { useOptionalPaneContext } from "@/views/thread-detail/PaneContext";
 import { PluginSlotMount } from "./PluginSlotMount";
 
@@ -11,16 +11,18 @@ export function PluginPageTitleHost({
   pluginId,
   panelPath,
   subPath,
+  search,
   children,
   focused = true,
 }: {
   pluginId: string;
   panelPath: string;
   subPath: string;
+  search?: string;
   children: ReactNode;
   focused?: boolean;
 }) {
-  const { navPanels } = usePluginSlots();
+  const navPanels = usePluginSlotKind("navPanels");
   const pane = useOptionalPaneContext();
   const panel = navPanels.find(
     (candidate) =>
@@ -46,6 +48,7 @@ export function PluginPageTitleHost({
       <PageTitleHookHost
         usePageTitle={panel.experimental_usePageTitle}
         subPath={subPath}
+        search={search}
         focused={focused}
       >
         {children}

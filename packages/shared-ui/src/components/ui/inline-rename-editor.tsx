@@ -1,9 +1,11 @@
-import { useEffect, useId, useRef } from "react";
+import { useCallback, useEffect, useId, useRef } from "react";
+import { useActivityMotion } from "./activity-motion";
 import { Icon } from "./icon";
 import { COARSE_POINTER_ICON_SIZE_CLASS } from "./coarse-pointer-sizing";
 import { cn } from "../../lib/utils";
 import { SIDEBAR_CONTROL_BUTTON_CLASS } from "./sidebar-row-classes";
 import type { InlineRenameEditorProps } from "./inline-rename";
+import { isImeComposing, isNonImeKey } from "../../lib/ime-keyboard";
 
 export function InlineRenameEditor({
   session,
@@ -12,6 +14,22 @@ export function InlineRenameEditor({
 }: InlineRenameEditorProps) {
   const isPending = Boolean(session.pending);
   const inputRef = useRef<HTMLInputElement>(null);
+  const {
+    attach: attachShine,
+    className: shineClassName,
+    "data-motion": shineMotion,
+  } = useActivityMotion("shine", isPending);
+  const setInputRef = useCallback(
+    (element: HTMLInputElement | null) => {
+      inputRef.current = element;
+      const release = attachShine(element);
+      return () => {
+        release?.();
+        inputRef.current = null;
+      };
+    },
+    [attachShine],
+  );
   const groupRef = useRef<HTMLSpanElement>(null);
   const anchorRef = useRef<HTMLElement | null>(null);
   const restoreFocusRef = useRef(false);
@@ -92,18 +110,22 @@ export function InlineRenameEditor({
       onKeyUp={(event) => event.stopPropagation()}
       onKeyDown={(event) => {
         event.stopPropagation();
-        if (event.nativeEvent.isComposing || composingRef.current) return;
-        if (event.key === "Escape") {
+        if (isImeComposing(event) || composingRef.current) return;
+        if (isNonImeKey(event, "Escape")) {
           event.preventDefault();
           cancel(true);
-        } else if (event.key === "Enter" && event.target === inputRef.current) {
+        } else if (
+          isNonImeKey(event, "Enter") &&
+          event.target === inputRef.current
+        ) {
           event.preventDefault();
           void submit(true);
         }
       }}
     >
       <input
-        ref={inputRef}
+        ref={setInputRef}
+        data-motion={shineMotion}
         aria-label={session.label}
         aria-invalid={Boolean(session.error)}
         aria-describedby={session.error ? errorId : undefined}
@@ -112,7 +134,8 @@ export function InlineRenameEditor({
         className={cn(
           "min-w-0 flex-1 appearance-none border-0 bg-transparent px-0 py-0 [font:inherit] outline-none",
           fitContent && "field-sizing-content",
-          isPending && "animate-shine motion-reduce:opacity-60",
+          shineClassName,
+          isPending && "motion-reduce:opacity-60",
         )}
         spellCheck={false}
         value={session.draft}

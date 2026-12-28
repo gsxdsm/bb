@@ -1,10 +1,4 @@
-import path from "node:path";
 import { HOST_DAEMON_RESTART_EXIT_CODE } from "@bb/config/machine-service";
-import {
-  readAgentCpuPriority,
-  setAgentWorkloadsLowered,
-  writeAgentCpuPriority,
-} from "@bb/process-utils";
 import { startDesktopBrowserBroker } from "./desktop-browser-broker.js";
 import { MachineEnvironment } from "./machine-environment.js";
 import { CommandRouter } from "./command-router.js";
@@ -36,12 +30,7 @@ import {
   type RuntimeManagerOptions,
 } from "./runtime-manager.js";
 import { WatchManager } from "./watch-manager.js";
-import {
-  ConnectTunnelClient,
-  resolveTrustedConnectGate,
-} from "./connect-tunnel/index.js";
-import { MachineNextTunnel, machineNextFrpDir } from "./connect-next/index.js";
-import { defaultTrustedCertificates, resolveFrpc } from "@bb/frp-client";
+import { ConnectTunnelClient } from "./connect-tunnel/index.js";
 import { TerminalManager } from "./terminals/terminal-manager.js";
 import {
   createServerClient,
@@ -70,11 +59,17 @@ import type {
   RuntimeOpenBackgroundWork,
 } from "@bb/agent-runtime";
 import { createProtocolSelfUpdater } from "./protocol-self-update.js";
+import type { ServerRouteResolver } from "./server-routes.js";
 import {
   disposeParcelWatcherBackend,
   type HostWatcher,
 } from "@bb/host-watcher";
 import { PluginHostManager } from "./plugin-host-manager.js";
+import {
+  createMachineFactsReader,
+  type MachineFactsReader,
+} from "./machine-facts.js";
+import { resolveHostPlatform } from "./host-platform.js";
 import type { SkillTreeTransport } from "./skill-trees.js";
 import { writeMachineSuspensionMarker } from "./suspension-marker.js";
 import {
@@ -148,7 +143,7 @@ interface StartIdleProviderSessionReaperArgs {
 
 interface CreateHostDaemonAppOptions {
   dataDir: string;
-  serverUrl: string;
+  routes: ServerRouteResolver;
   hostKey: string;
   bridgeBundleDir?: string;
   hostId: string;
@@ -157,19 +152,20 @@ interface CreateHostDaemonAppOptions {
   appUrl?: string;
   devAppPort?: number;
   logger: HostDaemonLogger;
-  serverHeaders?: Record<string, string>;
   autoUpdate?: boolean;
   supervised?: boolean;
   releaseLock: () => Promise<void>;
   localApiConfig: HostDaemonLocalApiConfig | null;
   createRuntime?: RuntimeManagerOptions["createRuntime"];
   runtimeShellEnv?: AgentRuntimeOptions["shellEnv"];
+  localAccessToken?: AgentRuntimeOptions["localAccessToken"];
   runtimeShellEnvResolvedAtMs?: number;
   resolveRuntimeShellEnv?: () => Promise<
     NonNullable<AgentRuntimeOptions["shellEnv"]>
   >;
   nowMs?: () => number;
   hostWatcher?: HostWatcher;
+  machineFacts?: MachineFactsReader;
   fetchFn?: FetchFn;
   createWebSocket?: CreateReconnectingWebSocket;
   closeMachineAuthProxy?: () => Promise<void>;
@@ -183,17 +179,26 @@ export interface HostDaemonApp {
   runtimeManager: RuntimeManager;
   watchManager: WatchManager;
   connectTunnel: ConnectTunnelClient;
-  machineNextTunnel: MachineNextTunnel;
   terminalManager: TerminalManager;
   router: CommandRouter;
   connection: ServerConnection;
 }
 
-interface PendingInteractiveInterruptRequest {
-  providerId: string;
-  reason: string;
-  threadIds: readonly string[];
-}
+type PendingInteractiveInterruptRequest =
+  | {
+      kind: "threads";
+      providerId: string;
+      reason: string;
+      threadIds: readonly string[];
+    }
+  | {
+      kind: "withdrawn";
+      reason: string;
+      request: HostDaemonInteractiveRequestKey;
+    };
+
+const WITHDRAWN_INTERACTIVE_REQUEST_REASON =
+  "The agent stopped waiting for this answer";
 
 export function startIdleProviderSessionReaper(
   args: StartIdleProviderSessionReaperArgs,
@@ -264,7 +269,6 @@ interface MaybeInvalidateSessionArgs {
 export async function createHostDaemonApp(
   options: CreateHostDaemonAppOptions,
 ): Promise<HostDaemonApp> {
-  setAgentWorkloadsLowered(readAgentCpuPriority(options.dataDir));
   const machineEnvironment = new MachineEnvironment(
     process.env,
     options.runtimeShellEnv ?? {},
@@ -334,11 +338,21 @@ export async function createHostDaemonApp(
     await eventSink.flush();
   }
 
+  const routes = options.routes;
+  const serverUrl = routes.anchorUrl;
+  const machineFacts =
+    options.machineFacts ??
+    createMachineFactsReader({
+      platform: resolveHostPlatform(),
+      logger: options.logger,
+    });
   const serverClient = createServerClient({
-    serverUrl: options.serverUrl,
+    target: () => routes.active(),
+    guardedDownloadTarget: () => routes.guardedDownloadTarget(),
+    hasMachineCredential: () => routes.connectGate() !== null,
+    machineFacts: () => machineFacts.read(),
     hostKey: options.hostKey,
     logger: options.logger,
-    serverHeaders: options.serverHeaders,
     getSessionId: () => {
       if (!sessionState.value) {
         throw new Error("Server session is not open");
@@ -352,11 +366,40 @@ export async function createHostDaemonApp(
   function buildInteractiveInterruptKey(
     request: PendingInteractiveInterruptRequest,
   ): string {
-    return [
-      request.providerId,
-      request.reason,
-      [...request.threadIds].sort().join(","),
-    ].join("|");
+    switch (request.kind) {
+      case "threads":
+        return [
+          request.kind,
+          request.providerId,
+          request.reason,
+          [...request.threadIds].sort().join(","),
+        ].join("|");
+      case "withdrawn":
+        return [
+          request.kind,
+          request.request.threadId,
+          request.request.providerId,
+          request.request.providerThreadId,
+          request.request.providerRequestId,
+        ].join("|");
+    }
+  }
+
+  function sendInteractiveInterrupt(
+    request: PendingInteractiveInterruptRequest,
+  ): Promise<unknown> {
+    switch (request.kind) {
+      case "threads":
+        return runSessionRequest({
+          source: "interruptInteractiveRequests",
+          request: () => serverClient.interruptInteractiveRequests(request),
+        });
+      case "withdrawn":
+        return runSessionRequest({
+          source: "withdrawInteractiveRequest",
+          request: () => serverClient.withdrawInteractiveRequest(request),
+        });
+    }
   }
 
   function clearInteractiveInterruptRetry(): void {
@@ -411,17 +454,15 @@ export async function createHostDaemonApp(
 
         const [key, request] = nextEntry;
         try {
-          await runSessionRequest({
-            source: "interruptInteractiveRequests",
-            request: () => serverClient.interruptInteractiveRequests(request),
-          });
+          await sendInteractiveInterrupt(request);
           pendingInteractiveInterrupts.delete(key);
           interactiveInterruptRetryDelayMs =
             INTERACTIVE_INTERRUPT_RETRY_DELAY_MS;
         } catch (error) {
           const logFields = {
-            providerId: request.providerId,
-            threadIds: request.threadIds,
+            ...(request.kind === "threads"
+              ? { providerId: request.providerId, threadIds: request.threadIds }
+              : request.request),
             ...runtimeErrorLogFields(error),
           };
           if (isRejectedInteractiveInterrupt(error)) {
@@ -479,9 +520,22 @@ export async function createHostDaemonApp(
       }),
     onRegistrationFailure: ({ error, request }) => {
       enqueueInteractiveInterrupt({
+        kind: "threads",
         providerId: request.providerId,
         reason: `Failed to register interactive request while provider was waiting: ${error.message}`,
         threadIds: [request.threadId],
+      });
+    },
+    onRequestWithdrawn: (request) => {
+      enqueueInteractiveInterrupt({
+        kind: "withdrawn",
+        reason: WITHDRAWN_INTERACTIVE_REQUEST_REASON,
+        request: {
+          threadId: request.threadId,
+          providerId: request.providerId,
+          providerThreadId: request.providerThreadId,
+          providerRequestId: request.providerRequestId,
+        },
       });
     },
   });
@@ -538,9 +592,8 @@ export async function createHostDaemonApp(
     },
   });
   const connectTunnel = new ConnectTunnelClient({
-    serverUrl: options.serverUrl,
+    gate: () => routes.connectGate(),
     hostName: options.hostName,
-    machineCredential: options.serverHeaders?.["x-bb-connect-machine"],
     fetchFn: options.fetchFn,
     logger: options.logger,
     onIdentity: (identity) => {
@@ -554,28 +607,6 @@ export async function createHostDaemonApp(
         { connectTunnelStatus: status },
         "Machine tunnel status",
       );
-    },
-  });
-  const machineNextTunnel = new MachineNextTunnel({
-    frpDir: machineNextFrpDir(options.dataDir),
-    trustedBaseDomain: () => {
-      try {
-        return resolveTrustedConnectGate(options.serverUrl).baseDomain;
-      } catch {
-        return null;
-      }
-    },
-    machineCredential: options.serverHeaders?.["x-bb-connect-machine"],
-    ensureIdentity: () => connectTunnel.ensureTunnelIdentity(),
-    resolveBinary: () =>
-      resolveFrpc({
-        dataDir: path.dirname(machineNextFrpDir(options.dataDir)),
-        env: process.env,
-      }),
-    trustedCertificates: () => defaultTrustedCertificates(process.env),
-    logger: options.logger,
-    onStatusChange: (status) => {
-      sendServerMessage({ type: "connect-next.status", status });
     },
   });
   const skillTreeTransport: SkillTreeTransport = {
@@ -599,6 +630,7 @@ export async function createHostDaemonApp(
     hostWatcher: options.hostWatcher,
     logger: options.logger,
     shellEnv: options.runtimeShellEnv,
+    localAccessToken: options.localAccessToken,
     applyMachineEnvironment: (shell) =>
       machineEnvironment.shellEnvironment(shell),
     onEvent: ({ environmentId, event }) => {
@@ -661,10 +693,29 @@ export async function createHostDaemonApp(
         throw error;
       }
     },
-    onInteractiveRequest: async (request) => {
+    onInteractiveRequest: async (request, signal) => {
       try {
-        return await interactiveRequestRegistry.registerAndWait(request);
+        return await interactiveRequestRegistry.registerAndWait(
+          request,
+          signal,
+        );
       } catch (error) {
+        if (
+          error instanceof InteractiveRequestRegistryError &&
+          error.code === "interactive_request_withdrawn"
+        ) {
+          options.logger.info(
+            {
+              threadId: request.threadId,
+              providerThreadId: request.providerThreadId,
+              turnId: request.turnId,
+              providerRequestId: request.providerRequestId,
+              kind: request.payload.kind,
+            },
+            "Interactive provider request withdrawn by the provider",
+          );
+          throw error;
+        }
         if (
           error instanceof InteractiveRequestRegistryError &&
           (error.code === "interactive_request_rejected" ||
@@ -723,6 +774,7 @@ export async function createHostDaemonApp(
       });
 
       enqueueInteractiveInterrupt({
+        kind: "threads",
         providerId: info.providerId,
         threadIds,
         reason,
@@ -796,6 +848,12 @@ export async function createHostDaemonApp(
         ...event,
       });
     },
+    onWorkerOutput: (event) => {
+      sendServerMessage({
+        type: "plugin-host.worker-output",
+        ...event,
+      });
+    },
     onSignal: (event) => {
       sendServerMessage({
         type: "plugin-host.signal",
@@ -807,7 +865,7 @@ export async function createHostDaemonApp(
   const desktopBrowserBroker = await startDesktopBrowserBroker({
     dataDir: options.dataDir,
     hostId: options.hostId,
-    serverUrl: options.serverUrl,
+    serverUrl,
     onChanged: (event) => sendServerMessage(event),
   });
 
@@ -819,9 +877,9 @@ export async function createHostDaemonApp(
     ...defaultServerMoveServiceOptions(),
     dataDir: options.dataDir,
     hostId: options.hostId,
-    serverUrl: options.serverUrl,
+    serverUrl,
     hostKey: options.hostKey,
-    serverHeaders: options.serverHeaders ?? {},
+    serverHeaders: routes.anchorHeaders,
     hostDaemonPort: options.localApiConfig?.port ?? null,
     autoUpdate: options.autoUpdate ?? false,
     supervised: options.supervised ?? false,
@@ -893,7 +951,7 @@ export async function createHostDaemonApp(
   let requestDaemonRestart = (): void => undefined;
   let requestMachineShutdown = async (): Promise<void> => undefined;
   const connection = new ServerConnection({
-    serverUrl: options.serverUrl,
+    routes,
     hostKey: options.hostKey,
     hostId: options.hostId,
     hostName: options.hostName,
@@ -901,30 +959,28 @@ export async function createHostDaemonApp(
     instanceId: options.instanceId,
     localApiPort: options.localApiConfig?.port ?? null,
     logger: options.logger,
-    serverHeaders: options.serverHeaders,
     serverClient,
     protocolSelfUpdater: createProtocolSelfUpdater({
       dataDir: options.dataDir,
       enabled: options.autoUpdate ?? false,
       fetchFn: options.fetchFn,
       logger: options.logger,
-      serverHeaders: options.serverHeaders ?? {},
-      serverUrl: options.serverUrl,
+      downloadTarget: () => routes.guardedDownloadTarget(),
     }),
     onSelfUpdateInstalled: () => requestDaemonRestart(),
     onMachineShutdown: () => requestMachineShutdown(),
     onInteractiveRequestsEnded: ({ reason, requests }) =>
       interactiveRequestRegistry.endRequests(requests, reason),
     onServerMoved: (notice) => serverMove.handleServerMoved(notice),
-    onMachineEnvironment: (environment) =>
-      machineEnvironment.replace(environment.entries),
+    onMachineEnvironment: (environment) => {
+      if (machineEnvironment.replace(environment.entries)) {
+        void runtimeManager.invalidateProviderMaintenanceRuntime();
+      }
+    },
     onIdleProviderSessionTimeout: (value) =>
       idleProviderSessionReaper.setTimeoutMinutes(value),
-    onAgentCpuPriority: (enabled) => {
-      setAgentWorkloadsLowered(enabled);
-      writeAgentCpuPriority(options.dataDir, enabled);
-    },
     createWebSocket: options.createWebSocket,
+    getTurnCommandThreadIds: () => router.listThreadIdsHandlingTurnCommands(),
     getActiveThreads: () => runtimeManager.listActiveThreads(),
     getUndeliveredEventThreadIds: () => eventSink.listUndeliveredThreadIds(),
     getOpenThreadWork: () =>
@@ -950,13 +1006,6 @@ export async function createHostDaemonApp(
         generation: message.generation,
         ports: message.ports,
       });
-      void machineNextTunnel.setPorts(connectTunnel.status().ports);
-    },
-    onConnectNextReplace: (message) => {
-      machineNextTunnel.replace({
-        generation: message.generation,
-        config: message.config,
-      });
     },
     onTerminalMessage: (message) => terminalManager.handleMessage(message),
     onSessionOpened: async (session) => {
@@ -975,12 +1024,6 @@ export async function createHostDaemonApp(
         );
       }
       connectTunnel.replaceAuthoritativeShareSet(session.connectShares);
-      machineNextTunnel.replaceAuthoritative(session.connectNext);
-      void machineNextTunnel.setPorts(connectTunnel.status().ports);
-      sendServerMessage({
-        type: "connect-next.status",
-        status: machineNextTunnel.status(),
-      });
       await pluginHostManager.reconcileGenerations(
         session.pluginHostGenerations,
       );
@@ -1013,10 +1056,8 @@ export async function createHostDaemonApp(
     setSession: (session) => {
       sessionState.value = session?.sessionId ?? null;
       desktopBrowserBroker.setConnected(session !== null);
-      if (session === null) machineNextTunnel.sessionLost();
-      else machineNextTunnel.sessionRestored();
       if (session === null) {
-        terminalManager.releaseOutputFlowControl();
+        terminalManager.releaseOutputStreams();
         clearInteractiveInterruptRetry();
         interactiveInterruptRetryDelayMs = INTERACTIVE_INTERRUPT_RETRY_DELAY_MS;
       }
@@ -1031,8 +1072,8 @@ export async function createHostDaemonApp(
         dataDir: options.dataDir,
         hostId: options.hostId,
         localApiConfig: options.localApiConfig,
-        serverUrl: options.serverUrl,
-        serverPort: Number(new URL(options.serverUrl).port) || 0,
+        serverUrl,
+        serverPort: Number(new URL(serverUrl).port) || 0,
         devAppPort: options.devAppPort,
         appUrl: options.appUrl,
         getConnected: () => connection.sessionId != null,
@@ -1071,7 +1112,6 @@ export async function createHostDaemonApp(
       await options.closeMachineAuthProxy?.();
       await localApi?.close();
       connectTunnel.shutdown();
-      await machineNextTunnel.shutdown();
       await watchManager.shutdown();
       disposeParcelWatcherBackend();
       await terminalManager.shutdownAll();
@@ -1085,7 +1125,7 @@ export async function createHostDaemonApp(
     },
     onStart: async () => {
       options.logger.info(
-        { dataDir: options.dataDir, serverUrl: options.serverUrl },
+        { dataDir: options.dataDir, serverUrl },
         "Host daemon connecting",
       );
       await connection.start();
@@ -1105,12 +1145,21 @@ export async function createHostDaemonApp(
   };
   requestServerMoveShutdown = (reason, exitCode) =>
     daemon.shutdown(reason, exitCode);
-  void serverMove.resumeActivation().catch((error: unknown) => {
-    options.logger.error(
-      { ...runtimeErrorLogFields(error) },
-      "Failed to resume the server move activation",
-    );
-  });
+  void serverMove
+    .updateServiceDefinition()
+    .catch((error: unknown) => {
+      options.logger.warn(
+        { ...runtimeErrorLogFields(error) },
+        "Failed to add the current OOM settings to the bb service definition",
+      );
+    })
+    .then(() => serverMove.resumeActivation())
+    .catch((error: unknown) => {
+      options.logger.error(
+        { ...runtimeErrorLogFields(error) },
+        "Failed to resume the server move activation",
+      );
+    });
   connection.setSessionCloseHandler((reason) =>
     daemon.shutdown(`session-close:${reason}`, 0),
   );
@@ -1122,7 +1171,6 @@ export async function createHostDaemonApp(
     runtimeManager,
     watchManager,
     connectTunnel,
-    machineNextTunnel,
     terminalManager,
     router,
     connection,

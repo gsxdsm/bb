@@ -6,11 +6,11 @@ import { promisify } from "node:util";
 import {
   createFakePluginHost,
   makeHostResponse,
-  makeThreadResponse,
-} from "@get-bb/plugin-sdk/testing";
-import { experimental_createHostEntryHarness } from "@get-bb/plugin-sdk/testing/host";
+  startPlugin,
+} from "@get-bb/plugin/testing";
+import { startHost } from "@get-bb/plugin/testing/host";
 import { expect, it } from "vitest";
-import { checkoutHostContract } from "./contract.js";
+import { ProjectCheckout } from "./contract.js";
 import { createCheckoutHostEntry } from "./host.js";
 import { PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID } from "./provider-id.js";
 import plugin from "./server.js";
@@ -34,17 +34,17 @@ it("keeps inherited commits out of a new checkout branch's diff", async () => {
     });
     return result.stdout;
   }
-  const host = experimental_createHostEntryHarness(createCheckoutHostEntry(), {
-    experimental_paths: { dataDir, tempDir: join(root, "tmp") },
+  const host = startHost(createCheckoutHostEntry(), {
+    paths: { dataDir, tempDir: join(root, "tmp") },
   });
   const { bb, harness } = createFakePluginHost({
     pluginId: "environment-project-checkout",
     experimental_callHostRpc: (call) => {
-      if (call.method !== "attach") throw new Error("Unexpected host method");
-      return host.experimental_call(
-        "attach",
-        checkoutHostContract.attach.input.parse(call.input),
-      );
+      if (call.method !== "svc.environment-project-checkout.checkout.attach")
+        throw new Error("Unexpected host method");
+      return host
+        .service(ProjectCheckout)
+        .attach(ProjectCheckout.members.attach.input.parse(call.input));
     },
     sdk: { environments: { list: () => [] }, threads: { list: () => [] } },
   });
@@ -59,11 +59,11 @@ it("keeps inherited commits out of a new checkout branch's diff", async () => {
     await git("commit", "-m", "base change");
     await git("update-ref", "refs/remotes/origin/topic-base", "HEAD");
     await git("switch", "main");
-    await plugin(bb);
+    await startPlugin(plugin, { bb });
     const provider = harness.registrations.environmentProviders.get(
       PROJECT_CHECKOUT_ENVIRONMENT_PROVIDER_ID,
     );
-    if (!provider) throw new Error("Missing provider");
+    if (provider?.apiVersion !== 2) throw new Error("Missing provider");
     const result = await provider.create({
       project: {
         id: "project-1",
@@ -74,14 +74,15 @@ it("keeps inherited commits out of a new checkout branch's diff", async () => {
         updatedAt: 1,
       },
       host: makeHostResponse({ id: "host-a" }),
-      projectCheckout: { path: repo, experimental_ownsPath: false },
+      projectCheckout: { path: repo, ownsPath: false },
       gitRemote: null,
       inputs: { branch: { kind: "new", baseBranch: "origin/topic-base" } },
-      thread: makeThreadResponse(),
-      suggestedBranchName: "bb/checkout-regression",
+      environment: { id: "env_test", name: null, projectId: "project-1" },
+      branchName: async () => "bb/checkout-regression",
+      setup: async () => {},
+      adopt: async () => {},
       attempt: 1,
       pathKey: "merge-base-regression",
-      experimental_claimPath: async () => true,
       report: { step() {}, log() {} },
       signal: new AbortController().signal,
     });
@@ -103,7 +104,7 @@ it("keeps inherited commits out of a new checkout branch's diff", async () => {
     expect(result.mergeBaseBranch).toBe("origin/topic-base");
   } finally {
     await harness.lifecycle.dispose();
-    await host.experimental_dispose();
+    await host.stop();
     await rm(root, { recursive: true, force: true });
   }
 });

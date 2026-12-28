@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { experimental_REASONING_PRESENTATION as REASONING_PRESENTATION } from "@get-bb/plugin-sdk/provider-bridge";
-import { experimental_createDeltaAssembler as createDeltaAssembler } from "@get-bb/plugin-sdk/provider-bridge/testing";
+import { REASONING_PRESENTATION } from "@get-bb/plugin/provider-bridge";
+import { createDeltaAssembler } from "@get-bb/plugin/provider-bridge/testing";
 import type {
   DeltaAssembler,
   ThreadEvent,
-} from "@get-bb/plugin-sdk/provider-bridge/testing";
+} from "@get-bb/plugin/provider-bridge/testing";
 import type { ServerNotification as CodexServerNotification } from "./generated/codex-app-server/schema/ServerNotification.js";
 import type { RateLimitSnapshot } from "./generated/codex-app-server/schema/v2/RateLimitSnapshot.js";
 import type { Turn } from "./generated/codex-app-server/schema/v2/Turn.js";
@@ -26,12 +26,6 @@ import { threadScope, turnScope } from "./event-scope.test-support.js";
 const THREAD_ID = "t-codex-translation";
 const ENTROPY = "cx-test";
 const ITEM_ID_PATTERN = /^cx-test-i\d+$/;
-
-const IMAGE_PRESENTATION = {
-  label: { pending: "Viewing image", completed: "Viewed image" },
-  icon: { glyph: "Eye" },
-  title: "image.png",
-};
 
 const IMAGE_GENERATION_PRESENTATION = {
   label: { pending: "Generating image", completed: "Generated image" },
@@ -452,6 +446,46 @@ describe("codex item translation", () => {
     expect(events).toMatchObject([]);
   });
 
+  it("shows a persistent sleep and wake as one interruptible tool call", () => {
+    const harness = createHarness();
+    const params = {
+      threadId: "t1",
+      turnId: "turn-1",
+      item: { type: "sleep", id: "sleep-1", durationMs: 60_000 },
+    } as const;
+    const started = harness.translate(
+      codexEvent("item/started", { ...params, startedAtMs: 0 }),
+    );
+    const id = harness.itemId("sleep-1");
+    expect(started).toMatchObject([
+      {
+        type: "item/started",
+        item: {
+          id,
+          type: "toolCall",
+          tool: "clock.sleep",
+          arguments: { duration_ms: 60_000 },
+          status: "pending",
+          presentation: { label: { pending: "Sleeping" } },
+        },
+      },
+    ]);
+
+    const completed = harness.translate(
+      codexEvent("item/completed", { ...params, completedAtMs: 500 }),
+    );
+    expect(completed).toMatchObject([
+      {
+        type: "item/completed",
+        item: {
+          id,
+          status: "completed",
+          presentation: { label: { completed: "Woke up" } },
+        },
+      },
+    ]);
+  });
+
   it("maps imageView items on start and completion", () => {
     const harness = createHarness();
     const started = harness.translate(
@@ -470,7 +504,6 @@ describe("codex item translation", () => {
           type: "imageView",
           id: harness.itemId("image-1"),
           path: "/tmp/image.png",
-          presentation: IMAGE_PRESENTATION,
         },
       }),
     );
@@ -491,7 +524,6 @@ describe("codex item translation", () => {
           type: "imageView",
           id: harness.itemId("image-1"),
           path: "/tmp/image.png",
-          presentation: IMAGE_PRESENTATION,
         },
       }),
     );
@@ -645,6 +677,23 @@ describe("codex item translation", () => {
           generation: {},
           tool_call: {},
           tool_response: {},
+        },
+      },
+    });
+
+    expect(events).toEqual([]);
+  });
+
+  it("ignores Codex thread read state changes", () => {
+    const harness = createHarness();
+    const events = harness.translate({
+      jsonrpc: "2.0",
+      method: "thread/readState/changed",
+      params: {
+        threadId: "t1",
+        readState: {
+          firstUnread: { type: "turn", turnId: "turn-1" },
+          revision: "b583efc9-57f1-4fd1-817e-3cffa47845e2",
         },
       },
     });
@@ -1754,29 +1803,66 @@ describe("codex error and warning translation", () => {
     );
   });
 
-  it("ignores MCP startup status updates", () => {
+  it("warns once per server when an MCP server needs sign-in and ignores other startup states", () => {
     const harness = createHarness();
-    const failedEvents = harness.translate({
-      jsonrpc: "2.0",
-      method: "mcpServer/startupStatus/updated",
-      params: {
+    const startup = (params: Record<string, unknown>) =>
+      harness.translate({
+        jsonrpc: "2.0",
+        method: "mcpServer/startupStatus/updated",
+        params,
+      });
+    const reauthFailure = {
+      name: "linear",
+      status: "failed",
+      error: "MCP client for `linear` failed to start: Auth required",
+      failureReason: "reauthenticationRequired",
+    };
+
+    expect(
+      startup({
         name: "codex_apps",
         status: "failed",
         error: "MCP client failed to start",
-      },
-    });
-    const readyEvents = harness.translate({
-      jsonrpc: "2.0",
-      method: "mcpServer/startupStatus/updated",
-      params: {
-        name: "codex_apps",
-        status: "ready",
-        error: null,
-      },
-    });
+      }),
+    ).toEqual([]);
+    expect(
+      startup({ name: "codex_apps", status: "ready", error: null }),
+    ).toEqual([]);
 
-    expect(failedEvents).toEqual([]);
-    expect(readyEvents).toEqual([]);
+    expect(startup(reauthFailure)).toContainEqual(
+      expect.objectContaining({
+        type: "provider/warning",
+        category: "general",
+        summary: 'MCP server "linear" needs you to sign in again',
+        details:
+          "Run codex mcp login linear on the machine running this thread, then send a message.",
+        mcpSignIn: { server: "linear" },
+      }),
+    );
+    expect(startup(reauthFailure)).toEqual([]);
+
+    expect(
+      startup({
+        name: "notion",
+        status: "failed",
+        error: "Auth required. Run `codex mcp login notion` to authenticate.",
+      }),
+    ).toContainEqual(
+      expect.objectContaining({
+        type: "provider/warning",
+        mcpSignIn: { server: "notion" },
+      }),
+    );
+
+    expect(startup({ name: "linear", status: "ready", error: null })).toEqual(
+      [],
+    );
+    expect(startup(reauthFailure)).toContainEqual(
+      expect.objectContaining({
+        type: "provider/warning",
+        mcpSignIn: { server: "linear" },
+      }),
+    );
   });
 });
 
@@ -2366,5 +2452,285 @@ describe("codex account rate-limit translation", () => {
         reachedReason: null,
       },
     });
+  });
+});
+
+describe("codex background commands", () => {
+  const COMMAND = "/bin/zsh -lc 'npm run dev'";
+
+  function commandItem(
+    status: "inProgress" | "completed" | "failed",
+    processId: string | null,
+  ) {
+    return {
+      type: "commandExecution" as const,
+      id: "exec-1",
+      command: COMMAND,
+      cwd: "/tmp",
+      processId,
+      pluginId: null,
+      scriptPath: null,
+      source: "unifiedExecStartup" as const,
+      status,
+      commandActions: [],
+      aggregatedOutput: status === "inProgress" ? null : "ready\n",
+      exitCode: status === "completed" ? 0 : status === "failed" ? -1 : null,
+      durationMs: status === "inProgress" ? null : 4000,
+    };
+  }
+
+  function startCommand(
+    harness: CodexEquivalenceHarness,
+    processId: string | null,
+  ): void {
+    harness.translate(
+      codexEvent("turn/started", {
+        threadId: "t1",
+        turn: codexTurn({ id: "turn-1", status: "inProgress", error: null }),
+      }),
+    );
+    harness.translate(
+      codexEvent("item/started", {
+        threadId: "t1",
+        turnId: "turn-1",
+        startedAtMs: 0,
+        item: commandItem("inProgress", processId),
+      }),
+    );
+  }
+
+  function completeTurn(harness: CodexEquivalenceHarness): ThreadEvent[] {
+    return harness.translate(
+      codexEvent("turn/completed", {
+        threadId: "t1",
+        turn: codexTurn({ id: "turn-1", status: "completed", error: null }),
+      }),
+    );
+  }
+
+  function finishCommand(
+    harness: CodexEquivalenceHarness,
+    status: "completed" | "failed",
+  ): ThreadEvent[] {
+    return harness.translate(
+      codexEvent("item/completed", {
+        threadId: "t1",
+        turnId: "turn-1",
+        completedAtMs: 0,
+        item: commandItem(status, "34893"),
+      }),
+    );
+  }
+
+  it("opens a stoppable background task for a command still running when the turn ends", () => {
+    const harness = createHarness();
+    startCommand(harness, "34893");
+
+    const events = completeTurn(harness);
+
+    expect(events.map((event) => event.type)).toEqual([
+      "item/started",
+      "turn/completed",
+    ]);
+    expect(events[0]).toMatchObject({
+      type: "item/started",
+      item: {
+        type: "backgroundTask",
+        familyId: "exec-1",
+        taskType: "local_bash",
+        description: "npm run dev",
+        status: "pending",
+        taskStatus: "running",
+        stoppable: true,
+        parentToolCallId: harness.itemId("exec-1"),
+      },
+    });
+    expect(
+      harness.translator.beginBackgroundCommandStop({
+        providerThreadId: "t1",
+        itemId: "exec-1",
+      }),
+    ).toBe("34893");
+  });
+
+  it("settles the background task when the command exits on its own", () => {
+    const harness = createHarness();
+    startCommand(harness, "34893");
+    completeTurn(harness);
+
+    const events = finishCommand(harness, "completed");
+
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "item/completed",
+        item: expect.objectContaining({
+          type: "commandExecution",
+          status: "completed",
+        }),
+      }),
+    );
+    const task = events.find(
+      (event) => event.type === "item/backgroundTask/completed",
+    );
+    expect(task).toMatchObject({
+      scope: threadScope(),
+      item: { taskStatus: "completed", status: "completed" },
+    });
+    expect(task).not.toHaveProperty("item.stoppable");
+  });
+
+  it("reports a stopped command as stopped rather than failed", () => {
+    const harness = createHarness();
+    startCommand(harness, "34893");
+    completeTurn(harness);
+    harness.translator.beginBackgroundCommandStop({
+      providerThreadId: "t1",
+      itemId: "exec-1",
+    });
+
+    const events = finishCommand(harness, "failed");
+
+    const command = events.find((event) => event.type === "item/completed");
+    expect(command).toMatchObject({
+      item: { type: "commandExecution", status: "interrupted" },
+    });
+    expect(command).not.toHaveProperty("item.exitCode");
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "item/backgroundTask/completed",
+        item: expect.objectContaining({
+          type: "backgroundTask",
+          taskStatus: "stopped",
+        }),
+      }),
+    );
+  });
+
+  it("keeps a failure as failed when the stop request was withdrawn", () => {
+    const harness = createHarness();
+    startCommand(harness, "34893");
+    completeTurn(harness);
+    const stopArgs = { providerThreadId: "t1", itemId: "exec-1" };
+    harness.translator.beginBackgroundCommandStop(stopArgs);
+    harness.translator.cancelBackgroundCommandStop(stopArgs);
+
+    const events = finishCommand(harness, "failed");
+
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        item: expect.objectContaining({
+          type: "backgroundTask",
+          taskStatus: "failed",
+        }),
+      }),
+    );
+  });
+
+  it("does not treat commands that finish inside the turn, or have no process, as background work", () => {
+    const finished = createHarness();
+    startCommand(finished, "34893");
+    finishCommand(finished, "completed");
+    const noProcess = createHarness();
+    startCommand(noProcess, null);
+
+    for (const harness of [finished, noProcess]) {
+      expect(completeTurn(harness).map((event) => event.type)).toEqual([
+        "turn/completed",
+      ]);
+      expect(
+        harness.translator.beginBackgroundCommandStop({
+          providerThreadId: "t1",
+          itemId: "exec-1",
+        }),
+      ).toBeNull();
+    }
+  });
+  it("stops a background command whose Codex app-server went away", () => {
+    const harness = createHarness();
+    startCommand(harness, "34893");
+    completeTurn(harness);
+
+    const events = harness.assembler.assemble({
+      threadId: THREAD_ID,
+      deltas: harness.translator.clearExitedChildThreadState({
+        providerThreadId: "t1",
+      }),
+    });
+
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "item/completed",
+        item: expect.objectContaining({
+          type: "commandExecution",
+          status: "interrupted",
+        }),
+      }),
+    );
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: "item/backgroundTask/completed",
+        item: expect.objectContaining({ taskStatus: "stopped" }),
+      }),
+    );
+    expect(
+      harness.translator.beginBackgroundCommandStop({
+        providerThreadId: "t1",
+        itemId: "exec-1",
+      }),
+    ).toBeNull();
+  });
+
+  it("does not background a command whose turn was interrupted, even when the next turn ends", () => {
+    const harness = createHarness();
+    startCommand(harness, "34893");
+
+    const interrupted = harness.translate(
+      codexEvent("turn/completed", {
+        threadId: "t1",
+        turn: codexTurn({ id: "turn-1", status: "interrupted", error: null }),
+      }),
+    );
+    harness.translate(
+      codexEvent("turn/started", {
+        threadId: "t1",
+        turn: codexTurn({ id: "turn-2", status: "inProgress", error: null }),
+      }),
+    );
+    const nextTurn = harness.translate(
+      codexEvent("turn/completed", {
+        threadId: "t1",
+        turn: codexTurn({ id: "turn-2", status: "completed", error: null }),
+      }),
+    );
+
+    expect([...interrupted, ...nextTurn].map((event) => event.type)).toEqual([
+      "turn/completed",
+      "turn/completed",
+    ]);
+  });
+
+  it("stops a background command Codex no longer runs when asked to stop it", () => {
+    const harness = createHarness();
+    startCommand(harness, "34893");
+    completeTurn(harness);
+
+    const events = harness.assembler.assemble({
+      threadId: THREAD_ID,
+      deltas: harness.translator.settleBackgroundCommand({
+        providerThreadId: "t1",
+        itemId: "exec-1",
+      }),
+    });
+
+    expect(events.map((event) => event.type)).toEqual([
+      "item/completed",
+      "item/backgroundTask/completed",
+    ]);
+    expect(
+      harness.translator.settleBackgroundCommand({
+        providerThreadId: "t1",
+        itemId: "exec-1",
+      }),
+    ).toEqual([]);
   });
 });

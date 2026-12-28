@@ -1,7 +1,6 @@
 import {
   createContext,
   useContext,
-  useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -31,9 +30,9 @@ export interface AppFixedTabDestination {
   availability?: "fixed" | "action";
   open(
     target: JsonValue | undefined,
-    options?: { params?: JsonValue; title?: string },
+    options?: { params?: JsonValue; title?: string; key?: string },
   ): boolean;
-  panelTabId(params: JsonValue | undefined): string | null;
+  panelTabId(params: JsonValue | undefined, key?: string): string | null;
   tab: AppFixedTabReference;
 }
 
@@ -106,6 +105,10 @@ export function getThreadFixedTabOwnerId(pluginId: string): string {
   return `plugin-thread:${pluginId}`;
 }
 
+export function getAnyPanelTabOwnerId(pluginId: string): string {
+  return `plugin-any-panel:${pluginId}`;
+}
+
 const rejectPanelIntent = () => false;
 export const UNAVAILABLE_APP_PANEL_CONTROLLER: AppPanelController = {
   openTab: rejectPanelIntent,
@@ -122,11 +125,18 @@ function resolveAppTabIntent(
   const { availability } = intent;
   if (
     availability === "fixed"
-      ? intent.params !== undefined || intent.title !== undefined
+      ? intent.params !== undefined ||
+        intent.title !== undefined ||
+        intent.key !== undefined
       : intent.target !== undefined
   )
     return null;
   if (intent.title !== undefined && typeof intent.title !== "string")
+    return null;
+  if (
+    intent.key !== undefined &&
+    (typeof intent.key !== "string" || intent.key.length === 0)
+  )
     return null;
   const params =
     intent.params === undefined
@@ -149,18 +159,20 @@ function resolveAppTabIntent(
     params: params?.success ? params.data : undefined,
     target: target?.success ? target.data : undefined,
     title: intent.title,
+    key: intent.key,
   };
 }
 
 function openResolvedTab(
   resolved: NonNullable<ReturnType<typeof resolveAppTabIntent>>,
 ): boolean {
-  const { destination, params, target, title } = resolved;
+  const { destination, key, params, target, title } = resolved;
   return (destination.availability ?? "fixed") === "fixed"
     ? destination.open(target)
     : destination.open(undefined, {
         ...(params === undefined ? {} : { params }),
         ...(title === undefined ? {} : { title }),
+        ...(key === undefined ? {} : { key }),
       });
 }
 
@@ -174,7 +186,8 @@ function toggleSurfaceTab(surface: AppPanelSurface, intent: AppTabOpenIntent) {
   if (resolved === null) return false;
   if (
     surface.activeTabId !== null &&
-    surface.activeTabId === resolved.destination.panelTabId(resolved.params)
+    surface.activeTabId ===
+      resolved.destination.panelTabId(resolved.params, resolved.key)
   ) {
     surface.close();
     return true;
@@ -198,12 +211,9 @@ export function createAppPanelController(
   };
 }
 
-const focusedControllers = new Map<symbol, AppPanelController>();
-
-export function useAppPanelController({
-  isFocused,
-  ...surface
-}: AppPanelSurface & { isFocused: boolean }): AppPanelController {
+export function useAppPanelController(
+  surface: AppPanelSurface,
+): AppPanelController {
   const surfaceRef = useRef(surface);
   useLayoutEffect(() => {
     surfaceRef.current = surface;
@@ -214,25 +224,7 @@ export function useAppPanelController({
     close: () => closeSurface(surfaceRef.current),
     ...createAppPanelTabsStore(),
   }));
-  useEffect(() => {
-    if (!isFocused) return;
-    const token = Symbol("app-panel-controller");
-    focusedControllers.set(token, controller);
-    return () => {
-      focusedControllers.delete(token);
-    };
-  }, [controller, isFocused]);
   return controller;
-}
-
-export function getFocusedAppPanelController(): AppPanelController | null {
-  let focused: AppPanelController | null = null;
-  for (const controller of focusedControllers.values()) focused = controller;
-  return focused;
-}
-
-export function resetFocusedAppPanelControllersForTest(): void {
-  focusedControllers.clear();
 }
 
 interface AppFixedTabTargetSnapshot {

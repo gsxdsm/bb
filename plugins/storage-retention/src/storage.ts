@@ -1,25 +1,35 @@
+import type { RetentionContext } from "./server.js";
+import { buildThreadLinks, createLinkedThreadLookup } from "./storage-links.js";
+import { openPluginDatabase } from "./database.js";
 import { randomUUID } from "node:crypto";
 import { ARCHIVE_UNDO_GRACE_MS } from "@bb/domain";
 import {
-  experimental_getHostPathComparisonKey as getHostPathComparisonKey,
-  experimental_getRelativeHostPath as getRelativeHostPath,
-  type BbPluginApi,
-} from "@get-bb/plugin-sdk";
+  getHostPathComparisonKey,
+  HttpError,
+  getRelativeHostPath,
+} from "@get-bb/plugin/server";
 import { z } from "zod";
 import {
   diskCapacitySchema,
-  hostStorageContract,
+  Machine,
   type MeasuredTarget,
 } from "./host-contract.js";
 import { readThreadsById, readThreadsInEnvironments } from "./sdk-data.js";
 import { LARGE_FILE_MIN_BYTES } from "./rules.js";
 import {
+  describeLeftoverCleanup,
+  summarizeLeftoverRetry,
+} from "./leftover-cleanup.js";
+import {
   developerStorageScanSchema,
   externalWorktreeScanSchema,
 } from "./storage-types.js";
 import type {
+  CleanupInput,
+  EntryCleanup,
   EntryCleanupInput,
   EntryCleanupStatus,
+  HostStorageLeftoverWorktree,
   ExternalWorktreeRemoval,
   ExternalWorktreeSkipReason,
   HostStorageRemoveExternalWorktreesResponse,
@@ -32,14 +42,12 @@ import type {
   MaintenanceStatus,
 } from "./storage-types.js";
 
-type Thread = Awaited<
-  ReturnType<BbPluginApi["sdk"]["threads"]["list"]>
->[number];
+type Thread = Awaited<ReturnType<RetentionContext["threads"]["list"]>>[number];
 type Environment = Awaited<
-  ReturnType<BbPluginApi["sdk"]["environments"]["list"]>
+  ReturnType<RetentionContext["environments"]["list"]>
 >[number];
 type Project = Awaited<
-  ReturnType<BbPluginApi["sdk"]["projects"]["list"]>
+  ReturnType<RetentionContext["projects"]["list"]>
 >[number];
 const cachedScanSchema = z.object({
   scannedAt: z.number(),
@@ -134,13 +142,19 @@ const liveEnvironment = (
   env.path !== null &&
   env.status !== "destroyed" &&
   env.lifecycle.teardown?.status !== "removed";
+const environmentPaths = (env: Environment) =>
+  env.path === null
+    ? []
+    : [env.path, ...env.additionalPaths.map((entry) => entry.path)];
 function bbOwnedPathList(
   hostId: string,
   environments: Environment[],
   projects: Project[],
 ) {
   return [
-    ...environments.flatMap((env) => (liveEnvironment(env) ? [env.path] : [])),
+    ...environments.flatMap((env) =>
+      liveEnvironment(env) ? environmentPaths(env) : [],
+    ),
     ...projects.flatMap((project) =>
       project.sources
         .filter((source) => source.hostId === hostId)
@@ -159,62 +173,48 @@ function bbOwnedPaths(
     ),
   );
 }
-type ThreadLink = { environmentIds: Set<string>; threadId: string | null };
-function threadLink(path: string, environments: Environment[]): ThreadLink {
-  const sourcePath = hostPath(path);
-  if (sourcePath === null) return { environmentIds: new Set(), threadId: null };
-  return {
-    environmentIds: new Set(
-      environments
-        .filter((env) => env.path !== null && hostPath(env.path) === sourcePath)
-        .map((env) => env.id),
-    ),
-    threadId:
-      sourcePath
-        .replaceAll("\\", "/")
-        .match(
-          /\/(?:worktrees|thread-storage)\/(thr_[a-zA-Z0-9]+)(?:-[^/]*)?\//,
-        )?.[1] ?? null,
-  };
-}
-function linkedThreads(link: ThreadLink, threads: Thread[]) {
-  return threads
-    .filter(
-      (thread) =>
-        (thread.environmentId !== null &&
-          link.environmentIds.has(thread.environmentId)) ||
-        thread.id === link.threadId,
-    )
-    .sort(
-      (a, b) =>
-        b.createdAt - a.createdAt || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0),
-    )
-    .map((thread) => ({
-      threadId: thread.id,
-      title: thread.title ?? thread.titleFallback ?? thread.id,
-      archived: thread.archivedAt !== null,
-    }));
-}
+type WorkspaceHold = { path: string; environments: Environment[] };
 function entriesHoldingWorkspaces(
   rootPath: string,
   environments: Environment[],
 ) {
-  const workspaces = new Map<string, string>();
+  const holds = new Map<string, WorkspaceHold>();
   const key = (name: string) => hostPath(`${rootPath}/${name}`);
   for (const env of environments) {
     if (!liveEnvironment(env)) continue;
     const relative = getRelativeHostPath({ rootPath, candidatePath: env.path });
     const name = relative?.split("/")[0];
     const entryKey = name ? key(name) : null;
-    if (entryKey !== null && !workspaces.has(entryKey))
-      workspaces.set(entryKey, env.path);
+    if (entryKey === null) continue;
+    const hold = holds.get(entryKey);
+    if (hold === undefined)
+      holds.set(entryKey, { path: env.path, environments: [env] });
+    else hold.environments.push(env);
   }
-  const get = (name: string) => {
-    const entryKey = key(name);
-    return entryKey === null ? undefined : workspaces.get(entryKey);
+  return {
+    holds: [...holds.values()],
+    get: (name: string) => {
+      const entryKey = key(name);
+      return entryKey === null ? undefined : holds.get(entryKey);
+    },
   };
-  return { has: (name: string) => get(name) !== undefined, get };
 }
+function heldWorkspace(
+  hold: (WorkspaceHold & { threads: Thread[]; inUse: boolean }) | undefined,
+) {
+  return hold?.inUse === true
+    ? {
+        path: hold.path,
+        threadTitles: hold.threads.map(
+          (thread) => thread.title ?? thread.titleFallback ?? thread.id,
+        ),
+      }
+    : null;
+}
+const threadHoldsEnvironment = (thread: Thread) =>
+  (thread.archivedAt === null && thread.deletedAt === null) ||
+  thread.status === "active" ||
+  thread.status === "stopping";
 const retiredEnvironments = (environments: Environment[]) =>
   environments.filter(
     (env) =>
@@ -229,19 +229,34 @@ const retiredEnvironments = (environments: Environment[]) =>
 function leftoverEnvironments(retired: Environment[], threads: Thread[]) {
   const occupied = new Set(
     threads
-      .filter(
-        (thread) =>
-          thread.archivedAt === null ||
-          thread.status === "active" ||
-          thread.status === "stopping",
-      )
+      .filter(threadHoldsEnvironment)
       .map((thread) => thread.environmentId),
   );
   return retired.filter((env) => !occupied.has(env.id));
 }
+const interruptedCleanup = (env: Environment) =>
+  env.lifecycle.teardown?.needsRecovery === true;
+type LeftoverCleanup = HostStorageLeftoverWorktree["cleanup"];
+function leftoverFailure(error: unknown): LeftoverCleanup {
+  const text = error instanceof Error ? error.message : String(error);
+  if (text.includes("process inspection"))
+    return { state: "recoveryUnsupported" };
+  if (
+    text.includes("processes remain") ||
+    text.includes("cannot inspect same-user processes") ||
+    text.includes("setup or a hook is still running")
+  )
+    return { state: "processesRunning" };
+  if (error instanceof HttpError && error.code === "environment_needs_recovery")
+    return { state: "interrupted" };
+  return { state: "failed", message: text.replace(/^HTTP \d+: /, "") };
+}
 const isStorageEntry = (name: string) =>
   /^(thr_[a-zA-Z0-9]+|\.bb-trash-[a-zA-Z0-9_-]+)$/.test(name);
 
+const FINISHED_ENTRY_CLEANUP_RETENTION_MS = 10 * 60_000;
+const plural = (count: number, noun: string) =>
+  `${count.toLocaleString()} ${count === 1 ? noun : `${noun}s`}`;
 class StorageLocationUnavailable extends Error {
   constructor() {
     super(
@@ -251,20 +266,25 @@ class StorageLocationUnavailable extends Error {
 }
 
 export function createStorage(
-  bb: BbPluginApi,
+  ctx: Pick<
+    RetentionContext,
+    | "storage"
+    | "log"
+    | "signal"
+    | "effect"
+    | "projects"
+    | "environments"
+    | "server"
+    | "hosts"
+    | "threads"
+    | "bbStorageRetentionMachine"
+  >,
+  changed: () => void,
   devCleanupEnabled: () => Promise<boolean>,
+  archiveCleanupEnabled: () => Promise<boolean>,
 ) {
-  const db = bb.storage.database();
-  bb.storage.migrate(db, [
-    "CREATE TABLE scans (host_id TEXT PRIMARY KEY, result_json TEXT NOT NULL)",
-    "CREATE TABLE archive_cleanup (thread_id TEXT PRIMARY KEY, archived_at INTEGER NOT NULL)",
-    "ALTER TABLE archive_cleanup ADD COLUMN failure_count INTEGER NOT NULL DEFAULT 0",
-    "ALTER TABLE archive_cleanup ADD COLUMN next_attempt_at INTEGER NOT NULL DEFAULT 0",
-  ]);
-  const worker = bb.hosts.experimental_client({
-    contract: hostStorageContract,
-  });
-  const lifecycle = new AbortController();
+  const db = openPluginDatabase(ctx);
+  const worker = ctx.bbStorageRetentionMachine;
   const busy = new Set<string>();
   const pendingDevelopmentCleanups = new Set<string>();
   const waiters = new Map<string, Array<() => void>>();
@@ -281,19 +301,19 @@ export function createStorage(
     Map<string, ExternalWorktreeRemoval>
   >();
   const jobs = new Set<Promise<void>>();
-  bb.onDispose(async () => {
-    lifecycle.abort();
+  const entryJobs = new Map<
+    string,
+    EntryCleanup & { finishedAt: number | null }
+  >();
+  const pendingEntries = new Map<string, string>();
+  ctx.effect(() => async () => {
     await Promise.allSettled(jobs);
   });
-  const changed = () => {
-    if (!lifecycle.signal.aborted) bb.realtime.publish("changed", null);
-  };
   function read(hostId: string): Scan | null {
     const row = db
-      .prepare<
-        [string],
-        { result_json: string }
-      >("SELECT result_json FROM scans WHERE host_id = ?")
+      .prepare<[string], { result_json: string }>(
+        "SELECT result_json FROM scans WHERE host_id = ?",
+      )
       .get(hostId);
     return row ? cachedScanSchema.parse(JSON.parse(row.result_json)) : null;
   }
@@ -302,6 +322,47 @@ export function createStorage(
       "INSERT INTO scans (host_id, result_json) VALUES (?, ?) ON CONFLICT(host_id) DO UPDATE SET result_json = excluded.result_json",
     ).run(hostId, JSON.stringify(scan));
     changed();
+  }
+  const leftoverCleanups = new Map<string, LeftoverCleanup>();
+  async function readWorkspaces(rootPath: string, environments: Environment[]) {
+    const workspaces = entriesHoldingWorkspaces(rootPath, environments);
+    const users = (
+      await readThreadsInEnvironments(
+        ctx,
+        workspaces.holds.flatMap((hold) =>
+          hold.environments.map((env) => env.id),
+        ),
+        ctx.signal,
+      )
+    ).filter(threadHoldsEnvironment);
+    return (name: string) => {
+      const hold = workspaces.get(name);
+      if (hold === undefined) return undefined;
+      const ids = new Set(hold.environments.map((env) => env.id));
+      const threads = users.filter(
+        (thread) =>
+          thread.environmentId !== null && ids.has(thread.environmentId),
+      );
+      return {
+        ...hold,
+        threads,
+        inUse:
+          threads.length > 0 ||
+          hold.environments.some((env) => env.heldBy !== null),
+      };
+    };
+  }
+  async function releaseWorkspace(hold: WorkspaceHold) {
+    for (const env of hold.environments) await ctx.environments.delete(env.id);
+    for (const env of hold.environments) {
+      const current = await ctx.environments.get(env.id, {
+        signal: ctx.signal,
+      });
+      if (current.status !== "destroyed")
+        throw new Error(
+          `The environment using ${hold.path} is still being removed. Clear the files again once it finishes`,
+        );
+    }
   }
   const scanRemovals = new Map<string, Removal>();
   const removedTargets = new Map<
@@ -340,21 +401,21 @@ export function createStorage(
     if (cached) store(hostId, withoutRemoved(cached, removal));
   }
   async function requireHost(hostId: string, online = false) {
-    lifecycle.signal.throwIfAborted();
-    const host = await bb.sdk.hosts.get({ hostId });
+    ctx.signal.throwIfAborted();
+    const host = await ctx.hosts.get(hostId);
     if (host.type !== "persistent")
       throw new Error("Storage is only tracked for persistent machines");
     if (online && host.status !== "connected")
       throw new Error("The machine must be online");
   }
   async function storageRoot(hostId: string) {
-    const host = await bb.sdk.hosts.get({ hostId });
+    const host = await ctx.hosts.get(hostId);
     if (host.threadStorageRootPath === null)
       throw new Error("The machine has not reported its filesystem locations");
     return host.threadStorageRootPath;
   }
   async function acquire(hostId: string, started?: () => void) {
-    lifecycle.signal.throwIfAborted();
+    ctx.signal.throwIfAborted();
     if (busy.has(hostId)) {
       await new Promise<void>((resolve) => {
         const queued = waiters.get(hostId) ?? [];
@@ -373,9 +434,9 @@ export function createStorage(
           void cleanDevelopmentStorage(hostId);
       }
     };
-    if (lifecycle.signal.aborted) {
+    if (ctx.signal.aborted) {
       release();
-      lifecycle.signal.throwIfAborted();
+      ctx.signal.throwIfAborted();
     }
     started?.();
     return release;
@@ -392,16 +453,16 @@ export function createStorage(
   }
   function isCurrentInstance(developerPath: string, name: string) {
     const entry = hostPath(`${developerPath}/${name}`);
-    return entry !== null && entry === hostPath(bb.server.experimental_dataDir);
+    return entry !== null && entry === hostPath(ctx.server.dataDir);
   }
   async function readEnvironments(hostId: string) {
     const environments: Environment[] = [];
     for (let offset = 0; ; offset += 500) {
-      const page = await bb.sdk.environments.list({
+      const page = await ctx.environments.list({
         hostId,
         limit: 500,
         offset,
-        signal: lifecycle.signal,
+        signal: ctx.signal,
       });
       environments.push(...page);
       if (page.length < 500) break;
@@ -409,20 +470,20 @@ export function createStorage(
     return environments;
   }
   async function workspaceEntries(hostId: string, rootPath: string) {
-    return entriesHoldingWorkspaces(rootPath, await readEnvironments(hostId));
+    return readWorkspaces(rootPath, await readEnvironments(hostId));
   }
   async function readLeftoverEnvironments(environments: Environment[]) {
     const retired = retiredEnvironments(environments);
     return leftoverEnvironments(
       retired,
       await readThreadsInEnvironments(
-        bb,
+        ctx,
         retired.map((env) => env.id),
-        lifecycle.signal,
+        ctx.signal,
       ),
     );
   }
-  const readProjects = () => bb.sdk.projects.list({ signal: lifecycle.signal });
+  const readProjects = () => ctx.projects.list({ signal: ctx.signal });
   function sharedProjects() {
     let pending: ReturnType<typeof readProjects> | null = null;
     return () => (pending ??= readProjects());
@@ -435,25 +496,26 @@ export function createStorage(
     const [projects, allEnvironments, machine] = await Promise.all([
       projectsOnce(),
       readEnvironments(hostId),
-      bb.sdk.hosts.get({ hostId }),
+      ctx.hosts.get(hostId),
     ]);
     const bbPaths = bbOwnedPaths(hostId, allEnvironments, projects);
     const unownedWorktrees = scan.externalWorktrees.filter(
       (worktree) => !ownedByBb(bbPaths, worktree.path),
     );
-    const links = new Map(
+    const links = buildThreadLinks(
       [
         ...unownedWorktrees.map((worktree) => worktree.path),
         ...(scan.developerStorage?.entries ?? []).flatMap((entry) =>
           entry.sourcePath === null ? [] : [entry.sourcePath],
         ),
-      ].map((path) => [path, threadLink(path, allEnvironments)]),
+      ],
+      allEnvironments,
     );
     const retired = retiredEnvironments(allEnvironments);
     const entries = scan.entries.filter((entry) => !entry.empty);
     const [threadsById, environmentThreads] = await Promise.all([
       readThreadsById(
-        bb,
+        ctx,
         [
           ...new Set([
             ...entries.map((entry) => entry.name),
@@ -463,30 +525,28 @@ export function createStorage(
             ),
           ]),
         ],
-        lifecycle.signal,
+        ctx.signal,
       ),
       readThreadsInEnvironments(
-        bb,
+        ctx,
         [
           ...new Set([
             ...retired.map((env) => env.id),
             ...[...links.values()].flatMap((link) => [...link.environmentIds]),
           ]),
         ],
-        lifecycle.signal,
+        ctx.signal,
       ),
     ]);
     const byId = new Map(threadsById);
     for (const thread of environmentThreads) byId.set(thread.id, thread);
     const threads = [...byId.values()];
-    const linked = (path: string) => linkedThreads(links.get(path)!, threads);
-    const workspaces =
+    const linked = createLinkedThreadLookup(links, threads, byId);
+    const workspace =
       machine.threadStorageRootPath === null
-        ? new Map<string, string>()
-        : entriesHoldingWorkspaces(
-            machine.threadStorageRootPath,
-            allEnvironments,
-          );
+        ? () => undefined
+        : await readWorkspaces(machine.threadStorageRootPath, allEnvironments);
+    const held = (name: string) => workspace(name)?.inUse === true;
     const environments = new Map(
       leftoverEnvironments(retired, threads).map((env) => [env.id, env]),
     );
@@ -497,7 +557,7 @@ export function createStorage(
     for (const env of allEnvironments) {
       if (
         !env.managed ||
-        !env.isWorktree ||
+        (!env.isWorktree && !environments.has(env.id)) ||
         env.path === null ||
         env.status === "destroyed" ||
         env.lifecycle.teardown?.status === "removed"
@@ -511,12 +571,36 @@ export function createStorage(
       if (environments.has(env.id)) counts.pendingPaths.add(env.path);
       projectCounts.set(env.projectId, counts);
     }
+    const environmentIds = new Set(allEnvironments.map((env) => env.id));
     const externalWorktrees = unownedWorktrees
-      .map((worktree) => ({
-        ...worktree,
-        threads: linked(worktree.path),
-      }))
-      .sort((a, b) => b.sizeBytes - a.sizeBytes);
+      .map((worktree) => {
+        const threadsUsing = linked(worktree.path);
+        const threadActivity = threadsUsing.map(
+          (thread) => byId.get(thread.threadId)?.updatedAt ?? 0,
+        );
+        const latest = Math.max(
+          worktree.lastActivityAt ?? 0,
+          ...threadActivity,
+        );
+        const removedEnvironment = worktree.path
+          .replaceAll("\\", "/")
+          .match(/\/worktrees\/(env_[a-zA-Z0-9]+)\//)?.[1];
+        return {
+          ...worktree,
+          threads: threadsUsing,
+          lastUsedAt: latest > 0 ? latest : null,
+          origin:
+            removedEnvironment !== undefined &&
+            !environmentIds.has(removedEnvironment)
+              ? ("removedEnvironment" as const)
+              : ("outsideBb" as const),
+        };
+      })
+      .sort(
+        (a, b) =>
+          (a.lastUsedAt ?? 0) - (b.lastUsedAt ?? 0) ||
+          b.sizeBytes - a.sizeBytes,
+      );
     const externalCounts = new Map<string, { count: number; bytes: number }>();
     for (const worktree of externalWorktrees) {
       const counts = externalCounts.get(worktree.projectId) ?? {
@@ -532,7 +616,7 @@ export function createStorage(
       return thread ? [{ ...entry, thread }] : [];
     });
     const orphans = entries.filter(
-      (entry) => !byId.has(entry.name) && !workspaces.has(entry.name),
+      (entry) => !byId.has(entry.name) && !held(entry.name),
     );
     const worktrees = scan.worktrees.flatMap((entry) => {
       const env = environments.get(entry.environmentId);
@@ -542,6 +626,11 @@ export function createStorage(
               ...entry,
               projectId: env.projectId,
               teardownMessage: env.lifecycle.teardown?.message ?? null,
+              cleanup:
+                leftoverCleanups.get(env.id) ??
+                (interruptedCleanup(env)
+                  ? { state: "interrupted" as const }
+                  : { state: "retrying" as const }),
             },
           ]
         : [];
@@ -562,11 +651,14 @@ export function createStorage(
       return (
         thread !== undefined &&
         clearableArchived(thread) &&
-        !workspaces.has(entry.name)
+        workspace(entry.name) === undefined
       );
     });
+    const largest = owned
+      .sort((a, b) => b.sizeBytes - a.sizeBytes)
+      .slice(0, 20);
     const clearableOwned = owned.filter(
-      (entry) => clearableArchived(entry.thread) && !workspaces.has(entry.name),
+      (entry) => clearableArchived(entry.thread) && !held(entry.name),
     );
     return {
       hostId,
@@ -596,20 +688,18 @@ export function createStorage(
         fileCount: clearable.reduce((total, entry) => total + entry.count, 0),
         bytes: sum(clearable),
       },
-      largestThreads: owned
-        .sort((a, b) => b.sizeBytes - a.sizeBytes)
-        .slice(0, 20)
-        .map(({ thread, sizeBytes }) => ({
-          threadId: thread.id,
-          projectId: thread.projectId,
-          title: thread.title ?? thread.titleFallback ?? thread.id,
-          archivedAt: thread.archivedAt,
-          updatedAt: thread.updatedAt,
-          hidden: thread.visibility === "hidden",
-          pinned: thread.pinnedAt !== null,
-          running: ["starting", "active", "stopping"].includes(thread.status),
-          sizeBytes,
-        })),
+      largestThreads: largest.map(({ thread, sizeBytes }) => ({
+        threadId: thread.id,
+        projectId: thread.projectId,
+        title: thread.title ?? thread.titleFallback ?? thread.id,
+        archivedAt: thread.archivedAt,
+        updatedAt: thread.updatedAt,
+        hidden: thread.visibility === "hidden",
+        pinned: thread.pinnedAt !== null,
+        running: ["starting", "active", "stopping"].includes(thread.status),
+        sizeBytes,
+        heldWorkspace: heldWorkspace(workspace(thread.id)),
+      })),
       leftoverWorktrees: worktrees,
       projectWorktrees: projects
         .filter(
@@ -679,8 +769,8 @@ export function createStorage(
     };
   }
   async function hosts() {
-    lifecycle.signal.throwIfAborted();
-    const machines = await bb.sdk.hosts.list({ type: "persistent" });
+    ctx.signal.throwIfAborted();
+    const machines = await ctx.hosts.list({ type: "persistent" });
     const projectsOnce = sharedProjects();
     return {
       hosts: await Promise.all(
@@ -689,6 +779,7 @@ export function createStorage(
           ...(await hostResponse(machine.id, projectsOnce)),
         })),
       ),
+      entryCleanups: entryCleanups(),
     };
   }
   function developerCandidatePaths(
@@ -714,16 +805,16 @@ export function createStorage(
     projects: Project[],
   ): Promise<Scan["developerStorage"]> {
     const developerRoot = `${homeDirectory.replace(/[\\/]$/, "")}/.bb-dev`;
-    const result = await worker.call(
-      "measure",
+    const result = await worker.measure(
+      hostId,
       {
         targets: [{ path: developerRoot, perChild: true }],
         largeFileMinBytes: null,
         timeoutMs: 29 * 60_000,
       },
-      { hostId, timeoutMs: 30 * 60_000, signal: lifecycle.signal },
+      { timeoutMs: 30 * 60_000, signal: ctx.signal },
     );
-    lifecycle.signal.throwIfAborted();
+    ctx.signal.throwIfAborted();
     const developer = result.targets.find(
       (target) => target.path === developerRoot,
     );
@@ -734,7 +825,7 @@ export function createStorage(
     const inspected = new Map<
       string,
       z.infer<
-        typeof hostStorageContract.inspectDeveloperEntries.output
+        typeof Machine.members.inspectDeveloperEntries.output
       >["entries"][number]
     >();
     const candidatePaths = developerCandidatePaths(
@@ -743,8 +834,8 @@ export function createStorage(
       projects,
     );
     for (let offset = 0; offset < developerEntries.length; offset += 500) {
-      const inspection = await worker.call(
-        "inspectDeveloperEntries",
+      const inspection = await worker.inspectDeveloperEntries(
+        hostId,
         {
           rootPath: developerRoot,
           names: developerEntries
@@ -752,7 +843,7 @@ export function createStorage(
             .map((entry) => entry.name),
           candidatePaths,
         },
-        { hostId, signal: lifecycle.signal },
+        { signal: ctx.signal },
       );
       for (const entry of inspection.entries) inspected.set(entry.name, entry);
     }
@@ -788,13 +879,13 @@ export function createStorage(
       Omit<Scan["externalWorktrees"][number], "sizeBytes">
     >();
     for (let offset = 0; offset < repositoryPaths.length; offset += 100) {
-      const result = await worker.call(
-        "listGitWorktrees",
+      const result = await worker.listGitWorktrees(
+        hostId,
         {
           repositoryPaths: repositoryPaths.slice(offset, offset + 100),
           ownedPaths,
         },
-        { hostId, timeoutMs: 10 * 60_000, signal: lifecycle.signal },
+        { timeoutMs: 10 * 60_000, signal: ctx.signal },
       );
       for (const repository of result.repositories)
         for (const worktree of repository.worktrees) {
@@ -839,14 +930,13 @@ export function createStorage(
           readProjects(),
         ]);
         const environments = await readLeftoverEnvironments(allEnvironments);
-        const homeDirectory = await worker.call("homeDirectory", null, {
-          hostId,
-          signal: lifecycle.signal,
+        const homeDirectory = await worker.homeDirectory(hostId, {
+          signal: ctx.signal,
         });
-        const disk = await worker.call(
-          "capacity",
+        const disk = await worker.capacity(
+          hostId,
           { path: rootPath },
-          { hostId, signal: lifecycle.signal },
+          { signal: ctx.signal },
         );
         const measured = new Map<string, MeasuredTarget>();
         const largeFiles = new Map<
@@ -869,7 +959,7 @@ export function createStorage(
         );
         const worktreeTargets = [
           ...environments.flatMap((env) =>
-            env.path === null ? [] : [{ path: env.path, perChild: false }],
+            environmentPaths(env).map((path) => ({ path, perChild: false })),
           ),
           ...externals.map((worktree) => ({
             path: worktree.path,
@@ -882,12 +972,12 @@ export function createStorage(
             largeFileMinBytes: null,
           });
         for (const batch of batches) {
-          const result = await worker.call(
-            "measure",
+          const result = await worker.measure(
+            hostId,
             { ...batch, timeoutMs: 29 * 60_000 },
-            { hostId, timeoutMs: 30 * 60_000, signal: lifecycle.signal },
+            { timeoutMs: 30 * 60_000, signal: ctx.signal },
           );
-          lifecycle.signal.throwIfAborted();
+          ctx.signal.throwIfAborted();
           for (const target of result.targets)
             measured.set(target.path, target);
           for (const file of result.largeFiles) {
@@ -927,15 +1017,23 @@ export function createStorage(
           worktrees: environments.flatMap((env) => {
             const entry =
               env.path === null ? undefined : measured.get(env.path);
-            return entry?.outcome === "measured"
-              ? [
-                  {
-                    environmentId: env.id,
-                    path: entry.path,
-                    sizeBytes: entry.sizeBytes,
-                  },
-                ]
-              : [];
+            if (entry?.outcome !== "measured") return [];
+            const additionalBytes = env.additionalPaths.reduce(
+              (total, additional) => {
+                const measuredAdditional = measured.get(additional.path);
+                return measuredAdditional?.outcome === "measured"
+                  ? total + measuredAdditional.sizeBytes
+                  : total;
+              },
+              0,
+            );
+            return [
+              {
+                environmentId: env.id,
+                path: entry.path,
+                sizeBytes: entry.sizeBytes + additionalBytes,
+              },
+            ];
           }),
           externalWorktrees: externals.flatMap((worktree) => {
             const entry = measured.get(worktree.path);
@@ -946,8 +1044,9 @@ export function createStorage(
         };
         store(hostId, withoutRemoved(scan, removal));
         completed = true;
+        void backfillArchivedStorage();
       } catch (error) {
-        if (!lifecycle.signal.aborted) {
+        if (!ctx.signal.aborted) {
           scans.set(hostId, {
             state: "failed",
             failedAt: Date.now(),
@@ -974,32 +1073,36 @@ export function createStorage(
     let bytes = 0;
     const filled = entries.filter((entry) => !entry.empty);
     for (let offset = 0; offset < filled.length; offset += 100) {
-      lifecycle.signal.throwIfAborted();
+      ctx.signal.throwIfAborted();
       const candidates = filled.slice(offset, offset + 100);
       const [byId, workspaces] = await Promise.all([
         readThreadsById(
-          bb,
+          ctx,
           candidates.map((entry) => entry.name),
-          lifecycle.signal,
+          ctx.signal,
         ),
         workspaceEntries(hostId, rootPath),
       ]);
       const batch = candidates.filter((entry) => {
-        if (workspaces.has(entry.name)) return false;
+        if (workspaces(entry.name)?.inUse === true) return false;
         const thread = byId.get(entry.name);
         return eligibility === "orphan"
           ? thread === undefined
           : thread !== undefined && clearableArchived(thread);
       });
       if (batch.length === 0) continue;
-      await worker.call(
-        "discard",
+      for (const entry of batch) {
+        const hold = workspaces(entry.name);
+        if (hold !== undefined) await releaseWorkspace(hold);
+      }
+      await worker.discard(
+        hostId,
         {
           rootPath,
           names: batch.map((entry) => entry.name),
           recreate: false,
         },
-        { hostId, timeoutMs: 30 * 60_000, signal: lifecycle.signal },
+        { timeoutMs: 30 * 60_000, signal: ctx.signal },
       );
       forget(hostId, {
         entries: new Set(batch.map((entry) => entry.name)),
@@ -1049,10 +1152,10 @@ export function createStorage(
       let fileCount = 0;
       let bytes = 0;
       for (let offset = 0; offset < names.length; offset += 100) {
-        lifecycle.signal.throwIfAborted();
+        ctx.signal.throwIfAborted();
         const candidates = names.slice(offset, offset + 100);
         const [byId, workspaces] = await Promise.all([
-          readThreadsById(bb, candidates, lifecycle.signal),
+          readThreadsById(ctx, candidates, ctx.signal),
           workspaceEntries(hostId, rootPath),
         ]);
         const batch = candidates.filter((name) => {
@@ -1060,18 +1163,18 @@ export function createStorage(
           return (
             thread !== undefined &&
             clearableArchived(thread) &&
-            !workspaces.has(name)
+            workspaces(name) === undefined
           );
         });
         if (batch.length === 0) continue;
-        const { removed } = await worker.call(
-          "discardLargeFiles",
+        const { removed } = await worker.discardLargeFiles(
+          hostId,
           {
             rootPath,
             names: batch,
             minBytes: LARGE_FILE_MIN_BYTES,
           },
-          { hostId, timeoutMs: 30 * 60_000, signal: lifecycle.signal },
+          { timeoutMs: 30 * 60_000, signal: ctx.signal },
         );
         forget(hostId, {
           largeFiles: new Set(removed.map((entry) => entry.name)),
@@ -1129,7 +1232,7 @@ export function createStorage(
         );
         archivedFileCleanups.set(hostId, { state: "completed", ...result });
       } catch (error) {
-        if (!lifecycle.signal.aborted)
+        if (!ctx.signal.aborted)
           archivedFileCleanups.set(hostId, {
             state: "failed",
             clearedThreads,
@@ -1185,7 +1288,7 @@ export function createStorage(
         );
       const [environments, projects] = await Promise.all([
         readEnvironments(hostId),
-        bb.sdk.projects.list({ signal: lifecycle.signal }),
+        ctx.projects.list({ signal: ctx.signal }),
       ]);
       const candidatePaths = developerCandidatePaths(
         hostId,
@@ -1217,9 +1320,9 @@ export function createStorage(
       let removedBytes = 0;
       let stoppedProcessCount = 0;
       for (let offset = 0; offset < targets.length; offset += 100) {
-        lifecycle.signal.throwIfAborted();
-        const result = await worker.call(
-          "removeDeveloperEntries",
+        ctx.signal.throwIfAborted();
+        const result = await worker.removeDeveloperEntries(
+          hostId,
           {
             rootPath: developer.path,
             names: targets
@@ -1231,7 +1334,7 @@ export function createStorage(
                 ? { condition: "checkoutMissing" }
                 : { condition: "any", stopRunning: input.stopRunning },
           },
-          { hostId, timeoutMs: 30 * 60_000, signal: lifecycle.signal },
+          { timeoutMs: 30 * 60_000, signal: ctx.signal },
         );
         const removed = new Set(result.removed);
         const bytes = developer.entries
@@ -1255,9 +1358,9 @@ export function createStorage(
     }
   }
   async function largeFileTargets(hostId: string | null) {
-    lifecycle.signal.throwIfAborted();
+    ctx.signal.throwIfAborted();
     return hostId === null
-      ? (await bb.sdk.hosts.list({ type: "persistent" }))
+      ? (await ctx.hosts.list({ type: "persistent" }))
           .filter(
             (machine) =>
               machine.status === "connected" && read(machine.id) !== null,
@@ -1270,7 +1373,7 @@ export function createStorage(
     const targets: string[] = [];
     for (const target of candidates) {
       const names = (read(target)?.largeFiles ?? []).map((entry) => entry.name);
-      const byId = await readThreadsById(bb, names, lifecycle.signal);
+      const byId = await readThreadsById(ctx, names, ctx.signal);
       if (
         names.some((name) => {
           const thread = byId.get(name);
@@ -1307,7 +1410,7 @@ export function createStorage(
             clearedBytes: result.bytes,
           });
         } catch (error) {
-          if (!lifecycle.signal.aborted) {
+          if (!ctx.signal.aborted) {
             largeFileCleanups.set(target, {
               state: "failed",
               message: error instanceof Error ? error.message : String(error),
@@ -1337,13 +1440,12 @@ export function createStorage(
   let cleaningDevelopment = false;
   function cleanDevelopmentStorage(hostId: string) {
     pendingDevelopmentCleanups.add(hostId);
-    if (cleaningDevelopment || lifecycle.signal.aborted)
-      return Promise.resolve();
+    if (cleaningDevelopment || ctx.signal.aborted) return Promise.resolve();
     cleaningDevelopment = true;
     const job = (async () => {
       try {
         for (;;) {
-          if (lifecycle.signal.aborted) return;
+          if (ctx.signal.aborted) return;
           if (!(await devCleanupEnabled())) {
             pendingDevelopmentCleanups.clear();
             return;
@@ -1357,8 +1459,8 @@ export function createStorage(
             if (read(next) === null) await startScan(next);
             else await removeMissingDevelopment(next, await acquire(next));
           } catch (error) {
-            if (!lifecycle.signal.aborted)
-              bb.log.warn(
+            if (!ctx.signal.aborted)
+              ctx.log.warn(
                 `Could not clean development storage on ${next}: ${error instanceof Error ? error.message : String(error)}`,
               );
           }
@@ -1376,12 +1478,9 @@ export function createStorage(
     try {
       await requireHost(hostId, true);
       const [homeDirectory, environments, projects] = await Promise.all([
-        worker.call("homeDirectory", null, {
-          hostId,
-          signal: lifecycle.signal,
-        }),
+        worker.homeDirectory(hostId, { signal: ctx.signal }),
         readEnvironments(hostId),
-        bb.sdk.projects.list({ signal: lifecycle.signal }),
+        ctx.projects.list({ signal: ctx.signal }),
       ]);
       const developerStorage = await measureDeveloperStorage(
         hostId,
@@ -1407,26 +1506,25 @@ export function createStorage(
   }
   async function reconcileHostDevelopmentStorage(hostId: string) {
     try {
-      if (lifecycle.signal.aborted || !(await devCleanupEnabled())) return;
+      if (ctx.signal.aborted || !(await devCleanupEnabled())) return;
       await startScan(hostId);
     } catch (error) {
-      if (!lifecycle.signal.aborted)
-        bb.log.warn(
+      if (!ctx.signal.aborted)
+        ctx.log.warn(
           `Could not reconcile development storage on ${hostId}: ${error instanceof Error ? error.message : String(error)}`,
         );
     }
   }
   let reconcilingDevelopment = false;
   function reconcileDevelopmentStorage() {
-    if (reconcilingDevelopment || lifecycle.signal.aborted)
-      return Promise.resolve();
+    if (reconcilingDevelopment || ctx.signal.aborted) return Promise.resolve();
     reconcilingDevelopment = true;
     const job = (async () => {
       try {
         if (await devCleanupEnabled()) await scanAll();
       } catch (error) {
-        if (!lifecycle.signal.aborted)
-          bb.log.warn(
+        if (!ctx.signal.aborted)
+          ctx.log.warn(
             `Could not reconcile development storage: ${error instanceof Error ? error.message : String(error)}`,
           );
       } finally {
@@ -1438,8 +1536,8 @@ export function createStorage(
     return job;
   }
   async function scanAll() {
-    lifecycle.signal.throwIfAborted();
-    const machines = await bb.sdk.hosts.list({ type: "persistent" });
+    ctx.signal.throwIfAborted();
+    const machines = await ctx.hosts.list({ type: "persistent" });
     for (const machine of machines)
       if (
         machine.status === "connected" &&
@@ -1456,19 +1554,18 @@ export function createStorage(
     archivedAt: number | null,
     started?: () => void,
   ) {
-    lifecycle.signal.throwIfAborted();
-    const thread = await bb.sdk.threads.get({ threadId });
+    ctx.signal.throwIfAborted();
+    const thread = await ctx.threads.get(threadId);
     if (["starting", "active", "stopping"].includes(thread.status))
       throw new Error("Stop the thread before clearing its storage");
     let hostId: string;
     if (thread.environmentId !== null) {
-      hostId = (await bb.sdk.threads.storageLocation({ threadId })).hostId;
+      hostId = (await ctx.threads.storage.location(threadId)).hostId;
     } else {
       const matches = db
-        .prepare<
-          [string],
-          { host_id: string }
-        >("SELECT host_id FROM scans WHERE EXISTS (SELECT 1 FROM json_each(scans.result_json, '$.entries') WHERE json_extract(value, '$.name') = ?)")
+        .prepare<[string], { host_id: string }>(
+          "SELECT host_id FROM scans WHERE EXISTS (SELECT 1 FROM json_each(scans.result_json, '$.entries') WHERE json_extract(value, '$.name') = ?)",
+        )
         .all(threadId);
       const match = matches[0];
       if (
@@ -1486,7 +1583,7 @@ export function createStorage(
     const release = await acquire(hostId, started);
     try {
       const rootPath = await storageRoot(hostId);
-      const current = await bb.sdk.threads.get({ threadId });
+      const current = await ctx.threads.get(threadId);
       if (["starting", "active", "stopping"].includes(current.status))
         throw new Error("Stop the thread before clearing its storage");
       if (archivedAt !== null) {
@@ -1500,27 +1597,26 @@ export function createStorage(
         if (["starting", "active", "stopping"].includes(current.status))
           throw new Error("Stop the thread before clearing its storage");
       }
-      const workspace = (await workspaceEntries(hostId, rootPath)).get(
-        threadId,
-      );
-      if (workspace !== undefined) {
+      const workspace = (await workspaceEntries(hostId, rootPath))(threadId);
+      if (workspace?.inUse === true) {
         if (archivedAt !== null) return { ok: true as const };
         throw new Error(
-          `This thread’s storage contains the workspace ${workspace}, which an environment still uses`,
+          `This thread’s storage contains the folder ${workspace.path}, which an environment still uses`,
         );
       }
+      if (workspace !== undefined) await releaseWorkspace(workspace);
       const removedBytes =
         archivedAt === null
           ? null
           : await measureThreadStorage(hostId, rootPath, threadId);
-      await worker.call(
-        "discard",
+      await worker.discard(
+        hostId,
         { rootPath, names: [threadId], recreate: true },
-        { hostId, signal: lifecycle.signal },
+        { signal: ctx.signal },
       );
       forget(hostId, { entries: new Set([threadId]) });
       if (archivedAt !== null)
-        bb.log.info(
+        ctx.log.info(
           `Cleared archived storage for thread ${threadId} (archived_at ${new Date(archivedAt).toISOString()}): removed ${removedBytes} bytes`,
         );
       return { ok: true as const };
@@ -1534,14 +1630,14 @@ export function createStorage(
     threadId: string,
   ) {
     const directory = `${rootPath.replace(/[\\/]$/, "")}/${threadId}`;
-    const result = await worker.call(
-      "measure",
+    const result = await worker.measure(
+      hostId,
       {
         targets: [{ path: directory, perChild: false }],
         largeFileMinBytes: null,
         timeoutMs: 29 * 60_000,
       },
-      { hostId, timeoutMs: 30 * 60_000, signal: lifecycle.signal },
+      { timeoutMs: 30 * 60_000, signal: ctx.signal },
     );
     const measured = result.targets.find((target) => target.path === directory);
     return measured?.outcome === "measured" ? measured.sizeBytes : 0;
@@ -1556,7 +1652,7 @@ export function createStorage(
     db.prepare("DELETE FROM archive_cleanup WHERE thread_id = ?").run(threadId);
   }
   function clearPendingArchives(enabled: () => Promise<boolean>) {
-    if (cleaningArchives || lifecycle.signal.aborted) return Promise.resolve();
+    if (cleaningArchives || ctx.signal.aborted) return Promise.resolve();
     cleaningArchives = true;
     const job = drainPendingArchives(enabled).finally(() => {
       cleaningArchives = false;
@@ -1577,18 +1673,18 @@ export function createStorage(
       .prepare<
         [number],
         { thread_id: string; archived_at: number; failure_count: number }
-      >("SELECT thread_id, archived_at, failure_count FROM archive_cleanup WHERE next_attempt_at <= ? ORDER BY archived_at")
+      >(
+        "SELECT thread_id, archived_at, failure_count FROM archive_cleanup WHERE next_attempt_at <= ? ORDER BY archived_at",
+      )
       .all(Date.now());
     for (const entry of pending) {
-      if (lifecycle.signal.aborted) return;
+      if (ctx.signal.aborted) return;
       if (!(await enabled())) {
         db.prepare("DELETE FROM archive_cleanup").run();
         return;
       }
       try {
-        const thread = await bb.sdk.threads.get({
-          threadId: entry.thread_id,
-        });
+        const thread = await ctx.threads.get(entry.thread_id);
         if (
           thread.archivedAt !== entry.archived_at ||
           thread.deletedAt !== null ||
@@ -1603,11 +1699,7 @@ export function createStorage(
           "DELETE FROM archive_cleanup WHERE thread_id = ? AND archived_at = ?",
         ).run(entry.thread_id, entry.archived_at);
       } catch (error) {
-        if (
-          error instanceof Error &&
-          "status" in error &&
-          error.status === 404
-        ) {
+        if (error instanceof HttpError && error.status === 404) {
           cancelArchivedStorage(entry.thread_id);
           continue;
         }
@@ -1624,34 +1716,137 @@ export function createStorage(
           entry.archived_at,
         );
         if (missingLocation) continue;
-        bb.log.warn(
+        ctx.log.warn(
           `Could not clear archived storage for ${entry.thread_id}: ${error instanceof Error ? error.message : String(error)}`,
         );
       }
     }
   }
+  async function backfillArchivedStorage() {
+    try {
+      if (ctx.signal.aborted || !(await archiveCleanupEnabled())) return;
+      const names = db
+        .prepare<[], { name: string }>(
+          "SELECT DISTINCT json_extract(entry.value, '$.name') AS name FROM scans, json_each(scans.result_json, '$.entries') AS entry WHERE COALESCE(json_extract(entry.value, '$.empty'), 0) = 0",
+        )
+        .all()
+        .map((row) => row.name)
+        .filter((name) => /^thr_[a-zA-Z0-9]+$/.test(name));
+      const threads = await readThreadsById(ctx, names, ctx.signal);
+      for (const thread of threads.values())
+        if (
+          thread.archivedAt !== null &&
+          thread.pinnedAt === null &&
+          thread.deletedAt === null
+        )
+          queueArchivedStorage(thread.id, thread.archivedAt);
+      await clearPendingArchives(archiveCleanupEnabled);
+    } catch (error) {
+      if (!ctx.signal.aborted)
+        ctx.log.warn(
+          `Could not clear storage of already archived threads: ${error instanceof Error ? error.message : String(error)}`,
+        );
+    }
+  }
   async function retryWorktreeCleanup(
-    { hostId }: { hostId: string },
+    {
+      hostId,
+      includeUncommitted,
+      interruptedOnly,
+    }: {
+      hostId: string;
+      includeUncommitted: boolean;
+      interruptedOnly: boolean;
+    },
     reserved: (() => void) | null = null,
   ) {
     const release = reserved ?? (await acquire(hostId));
     try {
       await requireHost(hostId, true);
-      const environments = await readLeftoverEnvironments(
-        await readEnvironments(hostId),
+      const environments = (
+        await readLeftoverEnvironments(await readEnvironments(hostId))
+      ).filter((env) => !interruptedOnly || interruptedCleanup(env));
+      const interruptedPaths = environments.flatMap((env) =>
+        interruptedCleanup(env) ? environmentPaths(env) : [],
       );
+      const changes = new Map<string, number>();
+      for (let offset = 0; offset < interruptedPaths.length; offset += 100) {
+        const { checkouts } = await worker.inspectCheckouts(
+          hostId,
+          { paths: interruptedPaths.slice(offset, offset + 100) },
+          { signal: ctx.signal },
+        );
+        for (const checkout of checkouts)
+          if (checkout.state === "changed")
+            changes.set(checkout.path, checkout.changedFileCount);
+      }
       let retriedCount = 0;
+      const kept: { environmentId: string; message: string }[] = [];
+      const failed: { environmentId: string; message: string }[] = [];
       for (const env of environments) {
-        lifecycle.signal.throwIfAborted();
-        await bb.sdk.environments.experimental_cleanup({
-          environmentId: env.id,
-        });
-        retriedCount++;
+        ctx.signal.throwIfAborted();
+        const recover = interruptedCleanup(env);
+        const changedCounts = recover
+          ? environmentPaths(env).flatMap((path) => {
+              const count = changes.get(path);
+              return count === undefined ? [] : [count];
+            })
+          : [];
+        const changedFileCount =
+          changedCounts.length === 0
+            ? undefined
+            : changedCounts.reduce((total, count) => total + count, 0);
+        if (changedFileCount !== undefined && !includeUncommitted) {
+          const cleanup = {
+            state: "uncommittedChanges" as const,
+            changedFileCount,
+          };
+          leftoverCleanups.set(env.id, cleanup);
+          kept.push({
+            environmentId: env.id,
+            message: describeLeftoverCleanup(cleanup),
+          });
+          continue;
+        }
+        try {
+          await ctx.environments.cleanup(env.id, {
+            recover,
+          });
+          leftoverCleanups.delete(env.id);
+          retriedCount++;
+        } catch (error) {
+          ctx.signal.throwIfAborted();
+          const cleanup = leftoverFailure(error);
+          leftoverCleanups.set(env.id, cleanup);
+          (cleanup.state === "failed" ? failed : kept).push({
+            environmentId: env.id,
+            message: describeLeftoverCleanup(cleanup),
+          });
+        }
       }
       changed();
-      return { retriedCount };
+      return { retriedCount, kept, failed };
     } finally {
       release();
+    }
+  }
+  async function recoverInterruptedWorktrees() {
+    ctx.signal.throwIfAborted();
+    const machines = await ctx.hosts.list({ type: "persistent" });
+    for (const machine of machines) {
+      if (machine.status !== "connected") continue;
+      try {
+        await retryWorktreeCleanup({
+          hostId: machine.id,
+          includeUncommitted: false,
+          interruptedOnly: true,
+        });
+      } catch (error) {
+        if (ctx.signal.aborted) return;
+        ctx.log.warn(
+          `Could not recover interrupted worktree cleanup on ${machine.id}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
     }
   }
   async function externalWorktreeTargets(
@@ -1675,7 +1870,7 @@ export function createStorage(
       );
     const [environments, projects] = await Promise.all([
       readEnvironments(hostId),
-      bb.sdk.projects.list({ signal: lifecycle.signal }),
+      ctx.projects.list({ signal: ctx.signal }),
     ]);
     return { targets, owned: bbOwnedPaths(hostId, environments, projects) };
   }
@@ -1725,13 +1920,13 @@ export function createStorage(
                 : []),
             ]
           : (
-              await worker.call(
-                "inspectGitWorktree",
+              await worker.inspectGitWorktree(
+                hostId,
                 {
                   repositoryPath: worktree.repositoryPath,
                   path: target,
                 },
-                { hostId, signal: lifecycle.signal },
+                { signal: ctx.signal },
               )
             ).reasons;
     if (reasons.length > 0) return { state: "skipped" as const, reasons };
@@ -1775,7 +1970,7 @@ export function createStorage(
                 },
         );
       } catch (error) {
-        if (!lifecycle.signal.aborted)
+        if (!ctx.signal.aborted)
           setWorktreeRemoval(hostId, {
             path: target,
             state: "failed",
@@ -1819,16 +2014,16 @@ export function createStorage(
       }
       for (const [repositoryPath, group] of byRepository)
         for (let offset = 0; offset < group.length; offset += 100) {
-          lifecycle.signal.throwIfAborted();
+          ctx.signal.throwIfAborted();
           const batch = group.slice(offset, offset + 100);
-          const { results } = await worker.call(
-            "removeGitWorktrees",
+          const { results } = await worker.removeGitWorktrees(
+            hostId,
             {
               repositoryPath,
               paths: batch.map((worktree) => worktree.path),
               force,
             },
-            { hostId, timeoutMs: 30 * 60_000, signal: lifecycle.signal },
+            { timeoutMs: 30 * 60_000, signal: ctx.signal },
           );
           const removed = new Set<string>();
           for (const result of results) {
@@ -1855,13 +2050,8 @@ export function createStorage(
       release();
     }
   }
-  async function startCleanup({
-    hostId,
-    kind,
-  }: {
-    hostId: string;
-    kind: MaintenanceKind;
-  }) {
+  async function startCleanup(input: CleanupInput) {
+    const { hostId, kind } = input;
     await requireHost(hostId, true);
     if (!read(hostId))
       throw new Error("Scan the machine before cleaning up storage");
@@ -1875,28 +2065,49 @@ export function createStorage(
         const release = await reservation;
         setMaintenance(hostId, { state: "running", kind });
         let message: string;
-        if (kind === "orphans") {
+        let freedBytes: number | null = null;
+        if (input.kind === "orphans") {
           const result = await removeOrphans({ hostId }, release);
-          message = `Removed ${result.removedCount} orphaned storage folders`;
-        } else if (kind === "development") {
+          message = `Removed ${plural(result.removedCount, "orphaned storage folder")}`;
+          freedBytes = result.removedBytes;
+        } else if (input.kind === "development") {
           const result = await removeDevInstances(
             { hostId, names: null },
             release,
           );
-          message = `Removed ${result.removedCount} development instances; ${result.skippedCount} skipped`;
-        } else if (kind === "externalWorktrees") {
+          message = `Removed ${plural(result.removedCount, "development instance")}; ${result.skippedCount} skipped`;
+          freedBytes = result.removedBytes;
+        } else if (input.kind === "externalWorktrees") {
           const result = await removeExternalWorktrees(
-            { hostId, paths: null },
+            input.paths === null
+              ? { hostId, paths: null }
+              : { hostId, paths: input.paths, force: input.force },
             release,
           );
-          message = `Removed ${result.removedCount} worktrees created outside BB; ${result.skipped.length + result.failed.length} kept`;
+          const kept = result.skipped.length + result.failed.length;
+          message = `Removed ${plural(result.removedCount, "worktree")}${kept > 0 ? `; ${kept} kept` : ""}`;
+          freedBytes = result.removedBytes;
         } else {
-          const result = await retryWorktreeCleanup({ hostId }, release);
-          message = `Retried cleanup for ${result.retriedCount} worktrees`;
+          const result = await retryWorktreeCleanup(
+            {
+              hostId,
+              includeUncommitted: input.includeUncommitted,
+              interruptedOnly: false,
+            },
+            release,
+          );
+          const summary = summarizeLeftoverRetry(result);
+          if (summary.state === "failed") throw new Error(summary.message);
+          message = summary.message;
         }
-        setMaintenance(hostId, { state: "completed", kind, message });
+        setMaintenance(hostId, {
+          state: "completed",
+          kind,
+          message,
+          freedBytes,
+        });
       } catch (error) {
-        if (!lifecycle.signal.aborted)
+        if (!ctx.signal.aborted)
           setMaintenance(hostId, {
             state: "failed",
             kind,
@@ -1910,13 +2121,32 @@ export function createStorage(
     void job.finally(() => jobs.delete(job));
     return null;
   }
-  const entryJobs = new Map<string, EntryCleanupStatus>();
-  const pendingEntries = new Map<string, string>();
-  function entryCleanup({ id }: { id: string }) {
-    const status = entryJobs.get(id);
-    if (!status)
-      throw new Error("Cleanup is no longer available; refresh Storage");
-    return status;
+  function setEntryCleanup(
+    id: string,
+    target: EntryCleanupInput,
+    status: EntryCleanupStatus,
+  ) {
+    entryJobs.set(id, {
+      id,
+      target,
+      status,
+      finishedAt:
+        status.state === "completed" || status.state === "failed"
+          ? Date.now()
+          : null,
+    });
+    changed();
+  }
+  function entryCleanups(): EntryCleanup[] {
+    const cutoff = Date.now() - FINISHED_ENTRY_CLEANUP_RETENTION_MS;
+    for (const [id, entry] of entryJobs)
+      if (entry.finishedAt !== null && entry.finishedAt < cutoff)
+        entryJobs.delete(id);
+    return [...entryJobs.values()].map(({ id, target, status }) => ({
+      id,
+      target,
+      status,
+    }));
   }
   function startEntryCleanup(input: EntryCleanupInput) {
     const key = JSON.stringify(
@@ -1928,8 +2158,8 @@ export function createStorage(
     if (current) return { id: current };
     const id = randomUUID();
     pendingEntries.set(key, id);
-    entryJobs.set(id, { state: "queued" });
-    const started = () => entryJobs.set(id, { state: "running" });
+    setEntryCleanup(id, input, { state: "queued" });
+    const started = () => setEntryCleanup(id, input, { state: "running" });
     const job = (async () => {
       try {
         const result =
@@ -1942,9 +2172,9 @@ export function createStorage(
                 kind: input.kind,
                 ...(await removeDevInstances(input, null, started)),
               };
-        entryJobs.set(id, { state: "completed", result });
+        setEntryCleanup(id, input, { state: "completed", result });
       } catch (error) {
-        entryJobs.set(id, {
+        setEntryCleanup(id, input, {
           state: "failed",
           message: error instanceof Error ? error.message : String(error),
         });
@@ -1958,7 +2188,6 @@ export function createStorage(
   }
   return {
     startEntryCleanup,
-    entryCleanup,
     startCleanup,
     host,
     hosts,
@@ -1980,6 +2209,8 @@ export function createStorage(
     cancelArchivedStorage,
     clearPendingArchives,
     retryWorktreeCleanup,
+    recoverInterruptedWorktrees,
+    backfillArchivedStorage,
   };
 }
 export type Storage = ReturnType<typeof createStorage>;

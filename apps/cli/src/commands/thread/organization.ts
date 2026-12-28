@@ -1,3 +1,4 @@
+import { outputJson, printJsonResult } from "../../command-result.js";
 import { Command } from "commander";
 import { updateThreadTabsRequestSchema } from "@bb/server-contract";
 import {
@@ -13,6 +14,7 @@ import {
   truncateCell,
 } from "../../table.js";
 import { describeQueueWait } from "./actions.js";
+import { resolveSenderThreadId } from "../../context-env.js";
 import { formatQueueSendCountdown, parseSendAt } from "./send-time.js";
 import { action } from "../../action.js";
 import { createCliBbSdk } from "../../client.js";
@@ -22,19 +24,18 @@ import {
   TEXT_FILE_HELP_SUFFIX,
 } from "../../text-input.js";
 import {
-  collectOption,
   confirmDestructiveAction,
-  outputJson,
   parseReasoningLevel,
   requireThreadIdOrSelf,
 } from "../helpers.js";
 import {
-  buildPromptInputs,
+  addPromptAttachmentOptions,
+  preparePromptInputs,
+  type PromptAttachmentOptions,
   parsePermissionMode,
   parseServiceTier,
   PERMISSION_MODE_HELP,
   SERVICE_TIER_HELP,
-  uploadClientAttachmentInputs,
 } from "./helpers.js";
 
 interface JsonOptions {
@@ -61,17 +62,13 @@ interface QueueListOptions extends JsonOptions {
   waitHolder?: string;
 }
 
-interface QueueCreateOptions extends JsonOptions {
-  file?: string[];
-  image?: string[];
+interface QueueCreateOptions extends JsonOptions, PromptAttachmentOptions {
   messageFile?: string;
   model?: string;
 }
 
-interface QueueUpdateOptions extends JsonOptions {
+interface QueueUpdateOptions extends JsonOptions, PromptAttachmentOptions {
   clearSendAt?: boolean;
-  file?: string[];
-  image?: string[];
   messageFile?: string;
   model?: string;
   permissionMode?: string;
@@ -114,10 +111,6 @@ function parsePositiveInteger(
     throw new Error(`${flag} must be at most ${maximum}.`);
   }
   return value;
-}
-
-function printHumanJson(value: unknown): void {
-  console.log(JSON.stringify(value, null, 2));
 }
 
 const MAX_QUEUE_TEXT_WIDTH = 40;
@@ -279,8 +272,7 @@ export function registerOrganizationCommands(
             THREAD_SEARCH_LIMIT_PER_GROUP_MAX,
           ),
         });
-        if (outputJson(opts, result)) return;
-        printHumanJson(result);
+        printJsonResult(result);
       }),
     );
 
@@ -295,8 +287,7 @@ export function registerOrganizationCommands(
           threadId: id,
           limit: parsePositiveInteger(opts.limit, "--limit"),
         });
-        if (outputJson(opts, result)) return;
-        printHumanJson(result);
+        printJsonResult(result);
       }),
     );
 
@@ -370,26 +361,15 @@ export function registerOrganizationCommands(
         printQueueTable(result);
       }),
     );
-  queue
+  const createMessage = queue
     .command("create <threadId> [message]")
     .description("Create a queued message with text and attachments")
     .option("--model <model>", "Model override for the queued message")
     .option(
       "--message-file <path>",
       `Read the message from a file instead of [message]; ${TEXT_FILE_HELP_SUFFIX}`,
-    )
-    .option(
-      "--file <path>",
-      "Upload an absolute path or file: URL from this CLI machine or pass an uploaded attachment path (repeatable)",
-      collectOption,
-      [],
-    )
-    .option(
-      "--image <path>",
-      "Upload an absolute path or file: URL from this CLI machine or pass an uploaded attachment path (repeatable)",
-      collectOption,
-      [],
-    )
+    );
+  addPromptAttachmentOptions(createMessage)
     .option("--json", "Print machine-readable JSON output")
     .action(
       action(
@@ -405,20 +385,18 @@ export function registerOrganizationCommands(
             inlineLabel: "<message>",
           });
           const sdk = createCliBbSdk(getUrl());
-          const input = await uploadClientAttachmentInputs({
-            input: buildPromptInputs({
-              message,
-              files: opts.file,
-              images: opts.image,
-            }),
-            resolveProjectId: async () =>
-              (await sdk.threads.get({ threadId })).projectId,
+          const input = await preparePromptInputs({
             sdk,
+            target: { threadId },
+            message,
+            attachments: opts,
           });
+          const senderThreadId = resolveSenderThreadId(threadId);
           const result = await sdk.threads.queuedMessages.create({
             threadId,
             input,
             ...(opts.model ? { model: opts.model } : {}),
+            ...(senderThreadId !== undefined ? { senderThreadId } : {}),
           });
           if (outputJson(opts, result)) return;
           console.log(
@@ -427,7 +405,7 @@ export function registerOrganizationCommands(
         },
       ),
     );
-  queue
+  const updateMessage = queue
     .command("update <threadId> <messageId> [message]")
     .description(
       "Update a queued message's text, send time, or execution options in place",
@@ -435,19 +413,8 @@ export function registerOrganizationCommands(
     .option(
       "--message-file <path>",
       `Read the message from a file instead of [message]; ${TEXT_FILE_HELP_SUFFIX}`,
-    )
-    .option(
-      "--file <path>",
-      "Upload an absolute path or file: URL from this CLI machine or pass an uploaded attachment path (repeatable)",
-      collectOption,
-      [],
-    )
-    .option(
-      "--image <path>",
-      "Upload an absolute path or file: URL from this CLI machine or pass an uploaded attachment path (repeatable)",
-      collectOption,
-      [],
-    )
+    );
+  addPromptAttachmentOptions(updateMessage)
     .option(
       "--send-at <when>",
       "Change when it sends: an ISO 8601 timestamp (2026-08-25T09:00) or a duration from now (30s, 10m, 2h, 7d); the message text is optional",
@@ -501,8 +468,7 @@ export function registerOrganizationCommands(
             inline: inlineMessage,
             inlineLabel: "<message>",
           };
-          const attachesFiles =
-            (opts.file?.length ?? 0) > 0 || (opts.image?.length ?? 0) > 0;
+          const attachesFiles = opts.file.length > 0 || opts.image.length > 0;
           const message =
             (sendAt === undefined && !changesExecution) || attachesFiles
               ? await requireTextInput(textInput)
@@ -520,15 +486,11 @@ export function registerOrganizationCommands(
           const input =
             message === undefined
               ? undefined
-              : await uploadClientAttachmentInputs({
-                  input: buildPromptInputs({
-                    message,
-                    files: opts.file,
-                    images: opts.image,
-                  }),
-                  resolveProjectId: async () =>
-                    (await sdk.threads.get({ threadId })).projectId,
+              : await preparePromptInputs({
                   sdk,
+                  target: { threadId },
+                  message,
+                  attachments: opts,
                 });
           const result = await queuedMessages.update({
             threadId,
@@ -682,8 +644,7 @@ export function registerOrganizationCommands(
         const result = await createCliBbSdk(getUrl()).threads.tabs.get({
           threadId,
         });
-        if (outputJson(opts, result)) return;
-        printHumanJson(result);
+        printJsonResult(result);
       }),
     );
   tabs

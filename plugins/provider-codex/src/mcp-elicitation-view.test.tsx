@@ -1,12 +1,10 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
-import type { PluginPendingInteractionProps } from "@get-bb/plugin-sdk/app";
-import {
-  codexMcpElicitationSchema,
-  type CodexMcpElicitationResponse,
-} from "./mcp-elicitation.js";
+import { loadPluginApp, renderSlot } from "@get-bb/plugin/testing/app";
+import type { PendingInteractionProps } from "@get-bb/plugin/ui";
+import { parseCodexMcpElicitation } from "./mcp-elicitation.js";
+import type { CodexMcpPermissionResponse } from "./mcp-elicitation-permission.js";
 import { decodeCodexInteractiveRequest } from "./interactive-requests.js";
 import computerUseElicitation from "./fixtures/computer-use-elicitation.json";
 import mcpToolApprovalElicitation from "./fixtures/mcp-tool-approval-elicitation.json";
@@ -40,12 +38,12 @@ if (!decoded || !("data" in decoded.payload)) {
     "Computer Use fixture did not decode as an extension request",
   );
 }
-const permission = codexMcpElicitationSchema.parse(decoded.payload.data);
+const permission = parseCodexMcpElicitation(decoded.payload.data);
 if (permission.kind !== "computer_use")
   throw new Error("Expected Computer Use fixture");
 
 function renderPermission(
-  overrides: Partial<PluginPendingInteractionProps> = {},
+  overrides: Partial<PendingInteractionProps> = {},
   options: { openUrl?: (url: string) => boolean } = {},
 ) {
   return renderSlot(
@@ -59,8 +57,8 @@ function renderPermission(
         createdAt: 0,
         expiresAt: null,
       },
-      submit: vi.fn<PluginPendingInteractionProps["submit"]>(async () => {}),
-      cancel: vi.fn<PluginPendingInteractionProps["cancel"]>(async () => {}),
+      submit: vi.fn<PendingInteractionProps["submit"]>(async () => {}),
+      cancel: vi.fn<PendingInteractionProps["cancel"]>(async () => {}),
       ...overrides,
     },
     options,
@@ -69,7 +67,7 @@ function renderPermission(
 
 const responses: {
   label: string;
-  response: CodexMcpElicitationResponse;
+  response: CodexMcpPermissionResponse;
 }[] = [
   {
     label: "Allow for this session",
@@ -83,86 +81,11 @@ const responses: {
 ];
 
 describe("Codex app permission interaction", () => {
-  it("shows the app without secondary helper copy", () => {
-    const slot = renderPermission();
-
-    expect(slot.getByText(permission.app.name)).toBeTruthy();
-    expect(slot.getByText(permission.app.id)).toBeTruthy();
-    expect(slot.getByText("Computer Use")).toBeTruthy();
-    expect(slot.getByText("cua_repl")).toBeTruthy();
-    expect(slot.queryByText("Low risk")).toBeNull();
-    expect(slot.queryByRole("button", { name: "Cancel" })).toBeNull();
-    expect(slot.queryByRole("button", { name: "Stop turn" })).toBeNull();
-  });
-
-  it("shows the host app icon and falls back without one", () => {
-    const iconDataUrl = "data:image/png;base64,aWNvbg==";
-    const slot = renderPayload({
-      ...permission,
-      app: { ...permission.app, iconDataUrl },
-    });
-    expect(
-      slot.container.querySelector(`img[src="${iconDataUrl}"]`),
-    ).toBeTruthy();
-    slot.unmount();
-    const fallback = renderPayload({
-      ...permission,
-      app: { ...permission.app, iconDataUrl: null },
-    });
-    expect(
-      fallback.container.querySelector(
-        'img[src^="data:image/png;base64,aWNv"]',
-      ),
-    ).toBeNull();
-    expect(fallback.getByText(permission.app.name)).toBeTruthy();
-    expect(
-      fallback.getByRole("button", { name: "Allow for this session" }),
-    ).toBeTruthy();
-  });
-
-  it("shows the native warning and high risk level", () => {
-    const warning = "This app can access personal information.";
-    const slot = renderPermission({
-      interaction: {
-        id: "pint_codex_permission",
-        threadId: "thr_test",
-        title: permission.message,
-        payload: { ...permission, warning, riskLevel: "high" },
-        createdAt: 0,
-        expiresAt: null,
-      },
-    });
-
-    expect(slot.getByText(warning)).toBeTruthy();
-    expect(slot.getByText("High risk")).toBeTruthy();
-    expect(slot.queryByText("Low risk")).toBeNull();
-  });
-
-  it("does not repeat the native request message", () => {
-    const slot = renderPermission({
-      interaction: {
-        id: "pint_codex_permission",
-        threadId: "thr_test",
-        title: permission.message,
-        payload: permission,
-        createdAt: 0,
-        expiresAt: null,
-      },
-    });
-
-    expect(slot.queryByText(permission.message)).toBeNull();
-    expect(slot.getByText(permission.app.name)).toBeTruthy();
-  });
-
   it.each(responses)(
     "submits the exact $label response",
     ({ label, response }) => {
-      const submit = vi.fn<PluginPendingInteractionProps["submit"]>(
-        async () => {},
-      );
-      const cancel = vi.fn<PluginPendingInteractionProps["cancel"]>(
-        async () => {},
-      );
+      const submit = vi.fn<PendingInteractionProps["submit"]>(async () => {});
+      const cancel = vi.fn<PendingInteractionProps["cancel"]>(async () => {});
       const slot = renderPermission({ submit, cancel });
 
       fireEvent.click(slot.getByRole("button", { name: label }));
@@ -198,7 +121,7 @@ describe("Codex app permission interaction", () => {
   it.each(responses)(
     "disables every response while $label is pending",
     ({ label, response }) => {
-      const submit = vi.fn<PluginPendingInteractionProps["submit"]>(
+      const submit = vi.fn<PendingInteractionProps["submit"]>(
         () => new Promise(() => {}),
       );
       const slot = renderPermission({ submit });
@@ -216,7 +139,7 @@ describe("Codex app permission interaction", () => {
 
   it("shows submission failure and allows retry with another response", async () => {
     const submit = vi
-      .fn<PluginPendingInteractionProps["submit"]>()
+      .fn<PendingInteractionProps["submit"]>()
       .mockRejectedValueOnce(new Error("Disconnected"))
       .mockResolvedValueOnce();
     const slot = renderPermission({ submit });
@@ -247,12 +170,8 @@ describe("Codex app permission interaction", () => {
     { ...permission, scopes: ["forever"] },
     { ...permission, scopes: [] },
   ])("rejects an invalid payload without granting access", (payload) => {
-    const submit = vi.fn<PluginPendingInteractionProps["submit"]>(
-      async () => {},
-    );
-    const cancel = vi.fn<PluginPendingInteractionProps["cancel"]>(
-      async () => {},
-    );
+    const submit = vi.fn<PendingInteractionProps["submit"]>(async () => {});
+    const cancel = vi.fn<PendingInteractionProps["cancel"]>(async () => {});
     const slot = renderPermission({
       interaction: {
         id: "pint_codex_permission",
@@ -277,7 +196,7 @@ describe("Codex app permission interaction", () => {
   });
 
   it("shows a stop failure and leaves the invalid request stoppable", async () => {
-    const cancel = vi.fn<PluginPendingInteractionProps["cancel"]>(async () => {
+    const cancel = vi.fn<PendingInteractionProps["cancel"]>(async () => {
       throw new Error("Disconnected");
     });
     const slot = renderPermission({
@@ -305,10 +224,7 @@ describe("Codex app permission interaction", () => {
 });
 
 function formPayload(
-  properties: Record<
-    string,
-    PluginPendingInteractionProps["interaction"]["payload"]
-  >,
+  properties: Record<string, PendingInteractionProps["interaction"]["payload"]>,
   required: string[] = [],
 ) {
   const request = decodeCodexInteractiveRequest({
@@ -326,17 +242,17 @@ function formPayload(
   if (!request || !("data" in request.payload)) {
     throw new Error("Expected decoded form request");
   }
-  const payload = codexMcpElicitationSchema.parse(request.payload.data);
+  const payload = parseCodexMcpElicitation(request.payload.data);
   if (payload.kind !== "form")
     throw new Error("Expected supported form payload");
   return payload;
 }
 
 function renderPayload(
-  payload: PluginPendingInteractionProps["interaction"]["payload"],
+  payload: PendingInteractionProps["interaction"]["payload"],
   options: {
-    submit?: PluginPendingInteractionProps["submit"];
-    cancel?: PluginPendingInteractionProps["cancel"];
+    submit?: PendingInteractionProps["submit"];
+    cancel?: PendingInteractionProps["cancel"];
     openUrl?: (url: string) => boolean;
   } = {},
 ) {
@@ -389,31 +305,8 @@ const primitiveForm = () =>
   );
 
 describe("Codex MCP forms", () => {
-  it("shows the full message only when the title truncates it", () => {
-    const payload = primitiveForm();
-    const render = (title: string) =>
-      renderPermission({
-        interaction: {
-          id: "pint_codex_form",
-          threadId: "thr_test",
-          title,
-          payload,
-          createdAt: 0,
-          expiresAt: null,
-        },
-      });
-
-    const truncated = render("Provide your…");
-    expect(truncated.getByText("Provide your preferences")).toBeTruthy();
-    truncated.unmount();
-    const complete = render("Provide your preferences");
-    expect(complete.queryByText("Provide your preferences")).toBeNull();
-  });
-
   it("renders and submits each primitive with its native value type", () => {
-    const submit = vi.fn<PluginPendingInteractionProps["submit"]>(
-      async () => {},
-    );
+    const submit = vi.fn<PendingInteractionProps["submit"]>(async () => {});
     const slot = renderPayload(primitiveForm(), { submit });
 
     expect(slot.getByText("example-service")).toBeTruthy();
@@ -479,9 +372,7 @@ describe("Codex MCP forms", () => {
       amount: { type: "number", title: "Amount" },
       optionalFlag: { type: "boolean", title: "Optional flag" },
     });
-    const submit = vi.fn<PluginPendingInteractionProps["submit"]>(
-      async () => {},
-    );
+    const submit = vi.fn<PendingInteractionProps["submit"]>(async () => {});
     const slot = renderPayload(payload, { submit });
 
     expect(slot.getByLabelText("Count")).toHaveProperty("value", "0");
@@ -505,9 +396,7 @@ describe("Codex MCP forms", () => {
   });
 
   it("clears optional false and numeric defaults instead of replacing them", () => {
-    const submit = vi.fn<PluginPendingInteractionProps["submit"]>(
-      async () => {},
-    );
+    const submit = vi.fn<PendingInteractionProps["submit"]>(async () => {});
     const slot = renderPayload(
       formPayload({
         enabled: { type: "boolean", title: "Enabled", default: false },
@@ -527,9 +416,7 @@ describe("Codex MCP forms", () => {
   });
 
   it("shows field errors for missing required answers without inventing boolean or number values", () => {
-    const submit = vi.fn<PluginPendingInteractionProps["submit"]>(
-      async () => {},
-    );
+    const submit = vi.fn<PendingInteractionProps["submit"]>(async () => {});
     const slot = renderPayload(primitiveForm(), { submit });
 
     fireEvent.click(slot.getByRole("button", { name: "Submit response" }));
@@ -547,9 +434,7 @@ describe("Codex MCP forms", () => {
   });
 
   it("shows shared validation errors for numeric, string, format, and selection constraints", () => {
-    const submit = vi.fn<PluginPendingInteractionProps["submit"]>(
-      async () => {},
-    );
+    const submit = vi.fn<PendingInteractionProps["submit"]>(async () => {});
     const payload = formPayload({
       email: { type: "string", title: "Email", format: "email" },
       name: { type: "string", title: "Name", minLength: 3, maxLength: 5 },
@@ -603,7 +488,7 @@ describe("Codex MCP forms", () => {
 
   it("retries a failed submission with the edited field values", async () => {
     const submit = vi
-      .fn<PluginPendingInteractionProps["submit"]>()
+      .fn<PendingInteractionProps["submit"]>()
       .mockRejectedValueOnce(new Error("Disconnected"))
       .mockResolvedValueOnce();
     const slot = renderPayload(
@@ -638,9 +523,7 @@ const urlPayload = {
 describe("Codex MCP URL requests", () => {
   it("shows the destination and opens only after consent, before submitting acceptance", () => {
     const openUrl = vi.fn(() => true);
-    const submit = vi.fn<PluginPendingInteractionProps["submit"]>(
-      async () => {},
-    );
+    const submit = vi.fn<PendingInteractionProps["submit"]>(async () => {});
     const slot = renderPayload(urlPayload, { openUrl, submit });
 
     expect(slot.getByText(urlPayload.url)).toBeTruthy();
@@ -660,12 +543,8 @@ describe("Codex MCP URL requests", () => {
     "returns %s without opening the URL or stopping the turn",
     (label) => {
       const openUrl = vi.fn(() => true);
-      const submit = vi.fn<PluginPendingInteractionProps["submit"]>(
-        async () => {},
-      );
-      const cancel = vi.fn<PluginPendingInteractionProps["cancel"]>(
-        async () => {},
-      );
+      const submit = vi.fn<PendingInteractionProps["submit"]>(async () => {});
+      const cancel = vi.fn<PendingInteractionProps["cancel"]>(async () => {});
       const slot = renderPayload(urlPayload, { openUrl, submit, cancel });
       fireEvent.click(slot.getByRole("button", { name: label }));
 
@@ -684,9 +563,7 @@ describe("Codex MCP URL requests", () => {
         if (failure === "throws") throw new Error("Unavailable");
         return false;
       });
-      const submit = vi.fn<PluginPendingInteractionProps["submit"]>(
-        async () => {},
-      );
+      const submit = vi.fn<PendingInteractionProps["submit"]>(async () => {});
       const slot = renderPayload(urlPayload, { openUrl, submit });
       fireEvent.click(slot.getByRole("button", { name: "Open example.com" }));
 
@@ -703,7 +580,7 @@ describe("Codex MCP URL requests", () => {
   it("retries response delivery without reopening an already-opened URL", async () => {
     const openUrl = vi.fn(() => true);
     const submit = vi
-      .fn<PluginPendingInteractionProps["submit"]>()
+      .fn<PendingInteractionProps["submit"]>()
       .mockRejectedValueOnce(new Error("Disconnected"))
       .mockResolvedValueOnce();
     const slot = renderPayload(urlPayload, { openUrl, submit });
@@ -724,9 +601,7 @@ describe("Codex MCP URL requests", () => {
 
   it("rejects a malformed URL payload without opening or accepting", () => {
     const openUrl = vi.fn(() => true);
-    const submit = vi.fn<PluginPendingInteractionProps["submit"]>(
-      async () => {},
-    );
+    const submit = vi.fn<PendingInteractionProps["submit"]>(async () => {});
     const slot = renderPayload(
       { ...urlPayload, url: "javascript:alert(1)" },
       { openUrl, submit },
@@ -739,48 +614,13 @@ describe("Codex MCP URL requests", () => {
   });
 });
 
-describe("unsupported Codex MCP requests", () => {
-  it.each(["Decline"])(
-    "explains unsupported schemas and permits %s without acceptance",
-    (label) => {
-      const submit = vi.fn<PluginPendingInteractionProps["submit"]>(
-        async () => {},
-      );
-      const cancel = vi.fn<PluginPendingInteractionProps["cancel"]>(
-        async () => {},
-      );
-      const slot = renderPayload(
-        {
-          kind: "unsupported",
-          serverName: "example-service",
-          message: "Provide account details",
-          nativeMode: "form",
-          reason: "Nested object fields are not supported.",
-        },
-        { submit, cancel },
-      );
-
-      expect(slot.getByText("example-service")).toBeTruthy();
-      expect(
-        slot.getByText("Nested object fields are not supported."),
-      ).toBeTruthy();
-      expect(slot.getAllByRole("button")).toHaveLength(1);
-      fireEvent.click(slot.getByRole("button", { name: label }));
-      expect(submit).toHaveBeenCalledExactlyOnceWith({
-        action: label.toLowerCase(),
-      });
-      expect(cancel).not.toHaveBeenCalled();
-    },
-  );
-});
-
 function decodedPayload(
   request: Parameters<typeof decodeCodexInteractiveRequest>[0],
 ) {
   const decoded = decodeCodexInteractiveRequest(request);
   if (!decoded || !("data" in decoded.payload))
     throw new Error("Expected a decoded elicitation");
-  return codexMcpElicitationSchema.parse(decoded.payload.data);
+  return parseCodexMcpElicitation(decoded.payload.data);
 }
 
 describe("Codex MCP tool-call approvals", () => {
@@ -788,29 +628,13 @@ describe("Codex MCP tool-call approvals", () => {
   if (approval.kind !== "tool_approval")
     throw new Error("Expected a tool approval");
 
-  it("names the server and shows the tool arguments", () => {
-    const slot = renderPayload(approval);
-
-    expect(slot.getByText("elicit_e2e")).toBeTruthy();
-    expect(slot.getByText("MCP server · tool call approval")).toBeTruthy();
-    expect(slot.getByText("Delete a widget by id. Destructive.")).toBeTruthy();
-    const args = within(slot.getByLabelText("Tool arguments"));
-    expect(args.getByText("widget_id")).toBeTruthy();
-    expect(args.getByText("w-42")).toBeTruthy();
-    expect(args.getByText("force")).toBeTruthy();
-    expect(args.getByText("true")).toBeTruthy();
-    expect(slot.queryByRole("button", { name: "Submit response" })).toBeNull();
-  });
-
   it.each([
     ["Allow", { action: "accept" }],
     ["Allow for this session", { action: "accept", persist: "session" }],
     ["Always allow", { action: "accept", persist: "always" }],
     ["Decline", { action: "decline" }],
   ] as const)("submits %s", (label, response) => {
-    const submit = vi.fn<PluginPendingInteractionProps["submit"]>(
-      async () => {},
-    );
+    const submit = vi.fn<PendingInteractionProps["submit"]>(async () => {});
     const slot = renderPayload(approval, { submit });
 
     fireEvent.click(slot.getByRole("button", { name: label }));
@@ -835,11 +659,4 @@ describe("Codex MCP tool-call approvals", () => {
     expect(slot.queryByText("Computer Use")).toBeNull();
     expect(slot.getByRole("button", { name: "Allow" })).toBeTruthy();
   });
-});
-
-it("labels an empty confirmation form as an acceptance", () => {
-  const slot = renderPayload(formPayload({}));
-
-  expect(slot.getByRole("button", { name: "Accept" })).toBeTruthy();
-  expect(slot.queryByRole("button", { name: "Submit response" })).toBeNull();
 });

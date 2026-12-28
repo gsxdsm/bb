@@ -1,10 +1,10 @@
-import { experimental_hostToolchain as hostToolchain } from "@get-bb/plugin-sdk/process";
+import { hostToolchain } from "@get-bb/plugin/process";
 import {
   type InstructionMode,
   type ReasoningLevel,
   type ServiceTier,
   type RuntimePermissionScope,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@get-bb/plugin/provider-bridge";
 import { accessSync, constants, statSync } from "node:fs";
 import { join } from "node:path";
 import type { Options, Settings } from "@anthropic-ai/claude-agent-sdk";
@@ -130,7 +130,7 @@ export function buildReadonlyDenialMessage(): string {
 }
 
 export function buildWorkspaceWriteDenialMessage(): string {
-  return "bb's workspace sandbox allows work inside the current workspace only. Stay inside the workspace or explain why extra access is needed.";
+  return "bb's folder sandbox allows work inside the thread's folders only. Stay inside them or explain why extra access is needed.";
 }
 
 function isWorkspaceWriteSession(params: WorkspaceWriteSandboxArgs): boolean {
@@ -143,7 +143,7 @@ function isWorkspaceWriteSession(params: WorkspaceWriteSandboxArgs): boolean {
 
 export function buildWorkspaceWriteSandbox(
   params: WorkspaceWriteSandboxArgs,
-): Options["sandbox"] | undefined {
+): SdkSessionOptions["sandbox"] {
   if (!params.sandboxEnabled || !isWorkspaceWriteSession(params)) {
     return undefined;
   }
@@ -162,6 +162,14 @@ export function buildWorkspaceWriteSandbox(
 }
 
 const CLAUDE_WINDOWS_EXECUTABLE_NAME = "claude.exe";
+
+function isExistingDirectory(candidatePath: string): boolean {
+  try {
+    return statSync(candidatePath).isDirectory();
+  } catch {
+    return false;
+  }
+}
 
 function isExecutableFile(candidatePath: string): boolean {
   try {
@@ -237,7 +245,7 @@ export function buildSessionOptions(
   const model = params.model;
   const sandbox = buildWorkspaceWriteSandbox(params);
   const additionalDirectories = isWorkspaceWriteSession(params)
-    ? (params.additionalWorkspaceWriteRoots ?? [])
+    ? (params.additionalWorkspaceWriteRoots ?? []).filter(isExistingDirectory)
     : [];
   const pathToClaudeCodeExecutable = resolveClaudeCodeExecutable({ env });
   const flagSettings = buildFlagSettings(params);

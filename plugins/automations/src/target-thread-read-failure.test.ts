@@ -1,8 +1,10 @@
+import { Threads, type Client } from "@get-bb/plugin";
+import { definePlugin, HttpError } from "@get-bb/plugin/server";
+import { createFakePluginHost, startPlugin } from "@get-bb/plugin/testing";
 import { describe, expect, it, vi } from "vitest";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { createScriptRunScope } from "./script-runner.js";
-import plugin from "./server.js";
-import { createAutomationService } from "./service.js";
+import entry from "./server.js";
+import { createTestService as createAutomationService } from "./test-service.js";
 
 const PROJECT_ID = "proj_test";
 const THREAD_ID = "thr_target";
@@ -69,12 +71,24 @@ async function createHost(
       },
     },
   });
-  await plugin(host.bb as unknown as Parameters<typeof plugin>[0]);
-  return host;
+  await startPlugin(entry, { bb: host.bb });
+  let work: Client<typeof Threads> | undefined;
+  await startPlugin(
+    definePlugin({
+      inject: [Threads],
+      apply(ctx) {
+        work = ctx.threads;
+      },
+    }),
+    { bb: host.bb },
+  );
+  if (!work) throw new Error("Missing threads");
+  return { ...host, work };
 }
 
 function createService(host: Awaited<ReturnType<typeof createHost>>) {
   return createAutomationService({
+    threads: host.work,
     bb: host.bb as never,
     db: host.bb.storage.database(),
     pluginDataDir: "/tmp/bb-automations-read-failure-test",
@@ -158,7 +172,12 @@ describe("target thread read failures", () => {
     {
       cause: "a verified missing thread",
       readThread: async () => {
-        throw Object.assign(new Error("thread not found"), { status: 404 });
+        throw new HttpError({
+          status: 404,
+          code: null,
+          message: "thread not found",
+          body: null,
+        });
       },
       error: "Target thread thr_target no longer exists",
     },

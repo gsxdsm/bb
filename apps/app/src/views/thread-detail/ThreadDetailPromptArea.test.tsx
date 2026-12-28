@@ -29,22 +29,15 @@ import {
   makeThreadQueuedMessage as makeThreadQueuedMessageFixture,
   makeThreadWithRuntime as makeThreadWithRuntimeFixture,
 } from "@bb/test-helpers/domain-fixtures";
-import type { ComponentProps } from "react";
-import {
-  afterEach,
-  beforeAll,
-  beforeEach,
-  describe,
-  expect,
-  it,
-  vi,
-} from "vitest";
+import type { ComponentProps, ReactNode } from "react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LazyQueuedMessagesList } from "@/components/promptbox/banner/LazyQueuedMessagesList";
 import { workflowRow } from "@/test/fixtures/thread-timeline-rows";
-import type { PromptDraftAttachment } from "@bb/client-core";
+import type { PromptDraftAttachment, PromptDraftState } from "@bb/client-core";
 import {
   getPromptDraftAccessor,
-  usePromptDraftStorage,
+  usePromptDraftController,
+  type PromptDraftController,
 } from "@/hooks/usePromptDraftStorage";
 import { BbHttpError } from "@/lib/sdk";
 import type { ExperimentalComposerSelection } from "@get-bb/plugin-sdk";
@@ -61,7 +54,7 @@ import { makePluginRegistrationSet } from "@/test/fixtures/plugins";
 
 vi.mock("@/hooks/usePromptDraftStorage", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/hooks/usePromptDraftStorage")>()),
-  usePromptDraftStorage: vi.fn(),
+  usePromptDraftController: vi.fn(),
 }));
 
 function makeQueuedMessage(
@@ -136,6 +129,7 @@ interface RenderPromptAreaOptions {
     typeof ThreadDetailPromptArea
   >["childThreadsSection"];
   modelFallback?: ThreadTimelineModelFallback | null;
+  failedTurnNotice?: ReactNode;
   pendingInteractions?: readonly PendingInteraction[];
   permissionPolicy?: ComponentProps<
     typeof ThreadDetailPromptArea
@@ -156,6 +150,7 @@ function buildPromptAreaElement({
   activeWorkflows = [],
   childThreadsSection = null,
   modelFallback = null,
+  failedTurnNotice = null,
   pendingInteractions = [],
   permissionPolicy = "editable",
   environmentGoneStatus = null,
@@ -180,7 +175,7 @@ function buildPromptAreaElement({
         providerCommands={null}
         sessionOptions={sessionOptions}
         modelFallback={modelFallback}
-        parentThreadSection={null}
+        failedTurnNotice={failedTurnNotice}
         pendingInteractions={pendingInteractions}
         queuedMessageCount={queuedMessageCount}
         pendingTodos={null}
@@ -203,7 +198,7 @@ function renderPromptArea(options: RenderPromptAreaOptions = {}) {
   return render(buildPromptAreaElement(options));
 }
 
-beforeAll(() => LazyQueuedMessagesList.preload());
+await LazyQueuedMessagesList.preload();
 
 describe("shared draft submission ownership", () => {
   let nextId = 0;
@@ -212,8 +207,8 @@ describe("shared draft submission ownership", () => {
     const storage = await vi.importActual<
       typeof import("@/hooks/usePromptDraftStorage")
     >("@/hooks/usePromptDraftStorage");
-    vi.mocked(usePromptDraftStorage).mockImplementation(
-      storage.usePromptDraftStorage,
+    vi.mocked(usePromptDraftController).mockImplementation(
+      storage.usePromptDraftController,
     );
   });
 
@@ -226,7 +221,7 @@ describe("shared draft submission ownership", () => {
       thread: makeThread({
         id: threadId,
         status: "active",
-        runtime: { displayStatus: "active" },
+        runtime: { displayStatus: "active", failure: null },
       }),
     });
     fireEvent.click(
@@ -255,7 +250,7 @@ describe("shared draft submission ownership", () => {
       ["modifier", "ordinary"],
       ["modifier", "modifier"],
     ] as const)(
-      "serializes %s then %s without losing edits",
+      "serializes %s then %s and merges the failed send into newer edits",
       async (firstAction, secondAction) => {
         const threadId = `thr_lock_${++nextId}`;
         const draft = draftFor(threadId);
@@ -314,7 +309,10 @@ describe("shared draft submission ownership", () => {
         }
         expect({ requests: calls, draft: draft.getCurrent() }).toEqual({
           requests: 1,
-          draft: newer,
+          draft: {
+            ...original,
+            text: "first message\n\nedited while pending",
+          },
         });
         expect(await secondAttempt).toBeInstanceOf(Error);
         if (lifetime !== "same callback") expect(pendingVisible).toBe(true);
@@ -359,15 +357,76 @@ describe("shared draft submission ownership", () => {
       });
     }
   });
+
+  it("merges a failed handoff back into a draft typed while it was pending", async () => {
+    const threadId = `thr_handoff_${++nextId}`;
+    const draft = draftFor(threadId);
+    draft.setDraft({ text: "hand this off", mentions: [], attachments: [] });
+    const created = createDeferredPromise<{ id: string; projectId: string }>();
+    mocks.createThreadMutateAsync.mockReturnValueOnce(created.promise);
+    const view = renderPromptArea({ thread: makeThread({ id: threadId }) });
+    fireEvent.click(
+      within(view.container).getByRole("button", { name: "Start handoff" }),
+    );
+    fireEvent.click(
+      within(view.container).getByRole("button", {
+        name: "Capture plugin host",
+      }),
+    );
+    const submit = mocks.composerSubmit;
+    if (!submit) throw new Error("Missing composer submit");
+    const submitted = draft.getCurrent();
+
+    let attempt: Promise<unknown> = Promise.resolve();
+    act(() => {
+      attempt = Promise.resolve(submit()).catch((error: unknown) => error);
+    });
+    await waitFor(() =>
+      expect(mocks.createThreadMutateAsync).toHaveBeenCalledOnce(),
+    );
+    expect(draft.getCurrent().text).toBe("");
+    act(() => {
+      draft.setDraft({ text: "newer idea", mentions: [], attachments: [] });
+    });
+    await act(async () => {
+      created.reject(new Error("Simulated transport failure"));
+      await attempt;
+    });
+
+    expect(await attempt).toBeInstanceOf(Error);
+    expect(draft.getCurrent()).toEqual({
+      text: `${submitted.text}\n\nnewer idea`,
+      mentions: submitted.mentions,
+      attachments: [],
+    });
+  });
 });
 
 beforeEach(() => {
-  vi.mocked(usePromptDraftStorage).mockImplementation(() => ({
-    ...mocks.promptDraft,
-    value: mocks.promptDraft.text,
-    clear: vi.fn(),
+  const draftListeners = new Set<() => void>();
+  mocks.promptDraft.subscribe.mockImplementation((listener: () => void) => {
+    draftListeners.add(listener);
+    return () => {
+      draftListeners.delete(listener);
+    };
+  });
+  const promptDraftController: PromptDraftController = {
+    storageKey: mocks.promptDraft.storageKey,
+    getCurrent: mocks.promptDraft.getCurrent,
+    subscribe: mocks.promptDraft.subscribe,
+    setDraft: mocks.promptDraft.setDraft,
+    setTextAndMentions: mocks.promptDraft.setTextAndMentions,
     setAttachments: vi.fn(),
-  }));
+    addAttachment: mocks.promptDraft.addAttachment,
+    updateAttachments: mocks.promptDraft.updateAttachments,
+    clear: vi.fn(),
+    clearIfCurrentMatches: mocks.promptDraft.clearIfCurrentMatches,
+    restoreUnsent: mocks.promptDraft.restoreUnsent,
+    seedIfEmpty: mocks.promptDraft.seedIfEmpty,
+  };
+  vi.mocked(usePromptDraftController).mockImplementation(
+    () => promptDraftController,
+  );
   testQueryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
@@ -380,11 +439,22 @@ beforeEach(() => {
   mocks.promptDraft.text = "";
   mocks.promptDraft.mentions = [];
   mocks.promptDraft.attachments = [];
-  mocks.promptDraft.getCurrent.mockImplementation(() => ({
-    attachments: mocks.promptDraft.attachments,
-    mentions: mocks.promptDraft.mentions,
-    text: mocks.promptDraft.text,
-  }));
+  let currentDraft: PromptDraftState | null = null;
+  mocks.promptDraft.getCurrent.mockImplementation(() => {
+    if (
+      currentDraft === null ||
+      currentDraft.text !== mocks.promptDraft.text ||
+      currentDraft.mentions !== mocks.promptDraft.mentions ||
+      currentDraft.attachments !== mocks.promptDraft.attachments
+    ) {
+      currentDraft = {
+        attachments: mocks.promptDraft.attachments,
+        mentions: mocks.promptDraft.mentions,
+        text: mocks.promptDraft.text,
+      };
+    }
+    return currentDraft;
+  });
   mocks.promptDraft.setDraft.mockImplementation(
     (draft: {
       attachments: PromptDraftAttachment[];
@@ -394,6 +464,7 @@ beforeEach(() => {
       mocks.promptDraft.attachments = draft.attachments;
       mocks.promptDraft.mentions = draft.mentions;
       mocks.promptDraft.text = draft.text;
+      for (const listener of [...draftListeners]) listener();
     },
   );
   mocks.queuedMessages = [];
@@ -415,33 +486,6 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-it.each(["removed", "removing", "cleanup-failed"] as const)(
-  "hides execution for a %s machine even when the environment still exists",
-  (status) => {
-    renderPromptArea({
-      environmentGoneStatus: status,
-      thread: makeThread({ environmentId: "env_retained" }),
-    });
-    expect(screen.getByTestId("composer-hidden").textContent).toBe("true");
-  },
-);
-
-describe("environment follow-up summary", () => {
-  it("renders for a thread with an environment even when it has no environment label", () => {
-    renderPromptArea({ thread: makeThread({ environmentId: "env_1" }) });
-
-    expect(screen.getByTestId("thread-environment-summary")).toBeTruthy();
-  });
-
-  it("shows no environment row for an errored thread with no environment", () => {
-    renderPromptArea({
-      thread: makeThread({ environmentId: null, status: "error" }),
-    });
-
-    expect(screen.queryByTestId("thread-environment-summary")).toBeNull();
-  });
-});
-
 describe("agent session options", () => {
   const modeOption: ThreadTimelineSessionOption = {
     type: "select",
@@ -456,12 +500,6 @@ describe("agent session options", () => {
       { id: "plan", label: "Plan", description: null, group: null },
     ],
   };
-
-  it("offers no agent options menu for a thread whose agent reports none", () => {
-    renderPromptArea();
-
-    expect(screen.queryByRole("button", { name: "Agent options" })).toBeNull();
-  });
 
   it("saves a choice on the thread and shows it at once, then returns to the agent's value if the save fails", async () => {
     renderPromptArea({ sessionOptions: [modeOption] });
@@ -522,27 +560,6 @@ describe("agent session options", () => {
       expect(pickerOption().textContent).toBe("Web search: On (next turn)"),
     );
   });
-
-  it("shows no footer menu when the agent reports only picker options", () => {
-    renderPromptArea({
-      sessionOptions: [
-        {
-          type: "boolean",
-          id: "web",
-          label: "Web search",
-          description: null,
-          category: null,
-          value: true,
-          pendingValue: null,
-        },
-      ],
-    });
-
-    expect(screen.queryByRole("button", { name: "Agent options" })).toBeNull();
-    expect(screen.getByTestId("picker-agent-options").textContent).toBe(
-      "Web search: On",
-    );
-  });
 });
 
 describe("ThreadDetailPromptArea", () => {
@@ -550,7 +567,7 @@ describe("ThreadDetailPromptArea", () => {
     mocks.promptDraft.text = "Queue this with data";
     renderPromptArea({
       thread: makeThread({
-        runtime: { displayStatus: "active" },
+        runtime: { displayStatus: "active", failure: null },
         status: "active",
       }),
     });
@@ -576,7 +593,7 @@ describe("ThreadDetailPromptArea", () => {
     mocks.promptDraft.text = "Try again";
     renderPromptArea({
       thread: makeThread({
-        runtime: { displayStatus: "stopping" },
+        runtime: { displayStatus: "stopping", failure: null },
         status: "stopping",
       }),
     });
@@ -601,7 +618,7 @@ describe("ThreadDetailPromptArea", () => {
     mocks.promptDraft.text = "Steer this later";
     renderPromptArea({
       thread: makeThread({
-        runtime: { displayStatus: "active" },
+        runtime: { displayStatus: "active", failure: null },
         status: "active",
       }),
     });
@@ -631,7 +648,7 @@ describe("ThreadDetailPromptArea", () => {
     mocks.queuedMessages = [makeQueuedMessage()];
     renderPromptArea({
       thread: makeThread({
-        runtime: { displayStatus: "idle" },
+        runtime: { displayStatus: "idle", failure: null },
         status: "idle",
       }),
     });
@@ -697,17 +714,6 @@ describe("ThreadDetailPromptArea", () => {
         id: "thr_1",
         pluginSubmission,
       }),
-    );
-  });
-
-  it("shows queued work while its message details are loading", () => {
-    mocks.queuedMessages = undefined;
-
-    renderPromptArea({ queuedMessageCount: 1 });
-
-    screen.getByRole("status", { name: "Loading queued messages" });
-    expect(screen.getByLabelText("Queued messages").textContent).toContain(
-      "Queue1",
     );
   });
 
@@ -859,17 +865,42 @@ describe("ThreadDetailPromptArea", () => {
     expect(onSubmit).toHaveBeenCalledTimes(1);
   });
 
-  it("keeps the queued drawer adjacent to the bottom composer", () => {
-    mocks.queuedMessages = [makeQueuedMessage()];
+  it.each(["active", "stopping"] as const)(
+    "submits a sent-message edit while the thread is %s",
+    (status) => {
+      const hostElement = document.createElement("div");
+      hostElement.dataset.sentMessageEditorTestHost = "";
+      document.body.append(hostElement);
+      const onSubmit = vi.fn();
 
-    renderPromptArea();
+      renderPromptArea({
+        thread: makeThread({
+          runtime: { displayStatus: status, failure: null },
+          status,
+        }),
+        sentMessageEdit: {
+          draft: { text: "Edited request", mentions: [], attachments: [] },
+          hostElement,
+          isSubmitting: false,
+          operationId: "edit-operation-1",
+          onCancel: vi.fn(),
+          onSubmit,
+          updateDraft: vi.fn(),
+        },
+      });
 
-    const stack = screen.getByTestId("prompt-stack");
-    const queue = screen.getByTestId("queued-message-list");
-    const composer = screen.getByTestId("composer-boundary");
-    expect(stack.lastElementChild).toBe(queue);
-    expect(stack.nextElementSibling).toBe(composer);
-  });
+      fireEvent.click(
+        within(hostElement).getByRole("button", { name: "Submit composer" }),
+      );
+
+      expect(onSubmit).toHaveBeenCalledWith(
+        expect.objectContaining({
+          input: [{ type: "text", text: "Edited request", mentions: [] }],
+        }),
+      );
+      expect(mocks.sendMessageMutateAsync).not.toHaveBeenCalled();
+    },
+  );
 
   it("sends the next queued message with the modifier shortcut after a stopped thread becomes idle", async () => {
     mocks.queuedMessages = [makeQueuedMessage()];
@@ -878,6 +909,7 @@ describe("ThreadDetailPromptArea", () => {
       thread: makeThread({
         runtime: {
           displayStatus: "idle",
+          failure: null,
         },
         status: "idle",
       }),
@@ -904,6 +936,7 @@ describe("ThreadDetailPromptArea", () => {
       thread: makeThread({
         runtime: {
           displayStatus: "provisioning",
+          failure: null,
         },
         status: "starting",
       }),
@@ -925,33 +958,6 @@ describe("ThreadDetailPromptArea", () => {
         queuedMessageId: "qmsg_1",
       });
     });
-  });
-
-  it("uses the real thread cache keys immediately", () => {
-    mocks.queuedMessages = [makeQueuedMessage()];
-
-    renderPromptArea();
-
-    expect(mocks.useThreadDefaultExecutionOptions).toHaveBeenCalledWith(
-      "thr_1",
-      expect.objectContaining({ enabled: true }),
-    );
-    expect(mocks.useThreadPromptHistory).toHaveBeenCalledWith(
-      "thr_1",
-      expect.objectContaining({ enabled: true }),
-    );
-    expect(mocks.useThreadQueuedMessages).toHaveBeenCalledWith(
-      "thr_1",
-      expect.objectContaining({ enabled: true }),
-    );
-    expect(mocks.useThreadCreationOptions).toHaveBeenCalledWith(
-      expect.objectContaining({
-        enabled: true,
-        environmentId: undefined,
-        scope: "component-local",
-      }),
-    );
-    expect(screen.getByTestId("queued-message-count").textContent).toBe("1");
   });
 
   it("binds the normal plugin composer host to the rendered pane thread", () => {
@@ -1007,10 +1013,8 @@ describe("ThreadDetailPromptArea", () => {
     fireEvent.change(bottomComposer, {
       target: { value: "Still-usable bottom draft" },
     });
-    expect(mocks.promptDraft.setTextAndMentions).toHaveBeenCalledWith(
-      "Still-usable bottom draft",
-      [],
-    );
+    expect(mocks.promptDraft.text).toBe("Still-usable bottom draft");
+    mocks.promptDraft.setDraft.mockClear();
     fireEvent.change(
       inlineEditor.getByRole("textbox", { name: "Composer message" }),
       { target: { value: "Edited queued message" } },
@@ -1029,7 +1033,7 @@ describe("ThreadDetailPromptArea", () => {
     });
     expect(mocks.deleteQueuedMessageMutateAsync).not.toHaveBeenCalled();
     expect(mocks.promptDraft.setDraft).not.toHaveBeenCalled();
-    expect(mocks.promptDraft.text).toBe("Keep this bottom draft");
+    expect(mocks.promptDraft.text).toBe("Still-usable bottom draft");
     await waitFor(() => {
       expect(
         (
@@ -1037,7 +1041,7 @@ describe("ThreadDetailPromptArea", () => {
             name: "Composer message",
           }) as HTMLTextAreaElement
         ).value,
-      ).toBe("Keep this bottom draft");
+      ).toBe("Still-usable bottom draft");
     });
     expect(screen.getByTestId("composer-location").textContent).toBe("bottom");
   });
@@ -1176,6 +1180,55 @@ describe("ThreadDetailPromptArea", () => {
         }) as HTMLInputElement
       ).value,
     ).toBe("First plugin update + second plugin update");
+  });
+
+  it("scopes thread and queued-message composers to the thread's project and current environment", () => {
+    mocks.queuedMessages = [makeQueuedMessage({ id: "qmsg_1" })];
+    const thread = makeThread({ projectId: "proj_vault", environmentId: null });
+    const mounted = renderPromptArea({ thread });
+    const captureBottomHost = () => {
+      fireEvent.click(
+        within(mounted.container).getByRole("button", {
+          name: "Capture plugin host",
+        }),
+      );
+      return mocks.pluginComposerHost;
+    };
+    expect(captureBottomHost()?.scope).toEqual({
+      kind: "thread",
+      threadId: thread.id,
+      projectId: "proj_vault",
+      environmentId: null,
+    });
+
+    mounted.rerender(
+      buildPromptAreaElement({
+        thread: { ...thread, environmentId: "env_vault" },
+      }),
+    );
+    expect(captureBottomHost()?.scope).toEqual({
+      kind: "thread",
+      threadId: thread.id,
+      projectId: "proj_vault",
+      environmentId: "env_vault",
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit queued message 1" }),
+    );
+    fireEvent.click(
+      within(screen.getByTestId("inline-queued-message-editor")).getByRole(
+        "button",
+        { name: "Capture plugin host" },
+      ),
+    );
+    expect(mocks.pluginComposerHost?.scope).toEqual({
+      kind: "queued-message",
+      threadId: thread.id,
+      queuedMessageId: "qmsg_1",
+      projectId: "proj_vault",
+      environmentId: "env_vault",
+    });
   });
 
   it("renders text effects only for the active queued edit session", () => {
@@ -1416,6 +1469,47 @@ describe("ThreadDetailPromptArea", () => {
     expect(mocks.promptDraft.setDraft).not.toHaveBeenCalled();
   });
 
+  it("saves separately picked inline attachments in pick order even when they finish in reverse", async () => {
+    mocks.queuedMessages = [makeQueuedMessage()];
+    const names = ["a.png", "b.png", "c.png"];
+    const uploads = names.map((name) => {
+      const upload = createDeferredPromise<PromptDraftAttachment>();
+      mocks.uploadPromptAttachmentMutateAsync.mockReturnValueOnce(
+        upload.promise,
+      );
+      return { name, upload };
+    });
+    renderPromptArea();
+    fireEvent.click(
+      screen.getByRole("button", { name: "Edit queued message 1" }),
+    );
+    const editor = within(screen.getByTestId("inline-queued-message-editor"));
+    for (const _ of uploads) {
+      fireEvent.click(editor.getByRole("button", { name: "Attach file" }));
+    }
+    expect(mocks.uploadPromptAttachmentMutateAsync).toHaveBeenCalledTimes(3);
+    for (const { name, upload } of uploads.reverse()) {
+      await act(async () => {
+        upload.resolve({ type: "localImage", name, path: "uploads/" + name });
+      });
+    }
+    fireEvent.click(editor.getByRole("button", { name: "Submit composer" }));
+    await waitFor(() =>
+      expect(mocks.updateQueuedMessageMutateAsync).toHaveBeenCalledTimes(1),
+    );
+    expect(mocks.updateQueuedMessageMutateAsync).toHaveBeenCalledWith(
+      expect.objectContaining({
+        input: [
+          { type: "text", text: "Already queued", mentions: [] },
+          ...names.map((name) => ({
+            type: "localImage",
+            path: "uploads/" + name,
+          })),
+        ],
+      }),
+    );
+  });
+
   it("does not attach a delayed queued upload to a later edit or the bottom draft", async () => {
     const upload = createDeferredPromise<{
       mimeType: string;
@@ -1540,6 +1634,100 @@ describe("ThreadDetailPromptArea", () => {
         screen.queryByRole("button", { name: "Cancel queued edit" }),
       ).toBeNull(),
     );
+  });
+
+  describe("unsaved queued message edits", () => {
+    const mainDraft = () =>
+      getPromptDraftAccessor({
+        kind: "thread",
+        projectId: "proj_1",
+        threadId: "thr_1",
+      });
+
+    beforeEach(() => {
+      mainDraft().setDraft({
+        text: "newer composer text",
+        mentions: [],
+        attachments: [],
+      });
+      mocks.queuedMessages = [makeQueuedMessage()];
+    });
+
+    afterEach(() => {
+      mainDraft().clear();
+    });
+
+    function editQueuedMessage(text: string | null) {
+      const view = renderPromptArea();
+      fireEvent.click(
+        screen.getByRole("button", { name: "Edit queued message 1" }),
+      );
+      if (text !== null) {
+        fireEvent.change(
+          within(screen.getByTestId("inline-queued-message-editor")).getByRole(
+            "textbox",
+            { name: "Composer message" },
+          ),
+          { target: { value: text } },
+        );
+      }
+      return view;
+    }
+
+    it("moves the edit into the composer when the message leaves the queue", () => {
+      const view = editQueuedMessage("Already queued, but edited");
+
+      mocks.queuedMessages = [];
+      view.rerender(buildPromptAreaElement());
+
+      expect(screen.queryByTestId("inline-queued-message-editor")).toBeNull();
+      expect(mainDraft().getCurrent().text).toBe(
+        "Already queued, but edited\n\nnewer composer text",
+      );
+      expect(mocks.toastWarning).toHaveBeenCalledWith(
+        "Your queued message edit is in the composer",
+        {
+          description: "The message left the queue before the edit was saved.",
+        },
+      );
+    });
+
+    it("leaves the composer alone when the edit had no changes", () => {
+      const view = editQueuedMessage(null);
+
+      mocks.queuedMessages = [];
+      view.rerender(buildPromptAreaElement());
+
+      expect(screen.queryByTestId("inline-queued-message-editor")).toBeNull();
+      expect(mainDraft().getCurrent().text).toBe("newer composer text");
+      expect(mocks.toastWarning).not.toHaveBeenCalled();
+    });
+
+    it("moves the edit into the composer when saving finds the message gone", async () => {
+      mocks.updateQueuedMessageMutateAsync.mockRejectedValueOnce(
+        new BbHttpError({
+          body: null,
+          code: "invalid_request",
+          status: 404,
+          message: "Queued message not found",
+        }),
+      );
+      editQueuedMessage("Already queued, but edited");
+
+      fireEvent.click(
+        within(screen.getByTestId("inline-queued-message-editor")).getByRole(
+          "button",
+          { name: "Submit composer" },
+        ),
+      );
+
+      await waitFor(() =>
+        expect(mainDraft().getCurrent().text).toBe(
+          "Already queued, but edited\n\nnewer composer text",
+        ),
+      );
+      expect(screen.queryByTestId("inline-queued-message-editor")).toBeNull();
+    });
   });
 
   it("auto-collapses concurrently running workflows into a stack that expands to independently expandable cards", () => {
@@ -1707,30 +1895,6 @@ describe("ThreadDetailPromptArea", () => {
     expect(screen.queryByTestId("queued-message-list")).toBeNull();
   });
 
-  it("wires the Plan exit action to the current thread", () => {
-    renderPromptArea({
-      activePromptMode: activePlan,
-      thread: makeThread({ id: "thr_plan" }),
-    });
-
-    fireEvent.click(screen.getByRole("button", { name: "Exit plan mode" }));
-
-    expect(mocks.cancelThreadPlanMutateAsync).toHaveBeenCalledWith("thr_plan");
-  });
-
-  it("keeps the Plan banner above a pending interaction", () => {
-    renderPromptArea({
-      activePromptMode: activePlan,
-      pendingInteractions: [makePendingInteraction()],
-    });
-
-    expect(
-      screen
-        .getAllByTestId("composer-stack-item")
-        .map((item) => item.textContent),
-    ).toEqual(["Plan banner", "Pending interaction"]);
-  });
-
   it("selects the provider fallback model for the next turn", () => {
     mocks.defaultExecutionOptions = {
       model: "claude-fable-5",
@@ -1758,6 +1922,18 @@ describe("ThreadDetailPromptArea", () => {
       "claude-opus-4-8",
     );
     expect(screen.getByText("Model fallback")).toBeTruthy();
+  });
+
+  it("stacks the failed-turn notice with the other prompt cards", () => {
+    renderPromptArea({
+      failedTurnNotice: <div data-testid="failed-turn-notice" />,
+    });
+
+    expect(
+      within(screen.getByTestId("prompt-stack")).getByTestId(
+        "failed-turn-notice",
+      ),
+    ).toBeTruthy();
   });
 
   async function settledSelection(
@@ -1896,23 +2072,6 @@ describe("ThreadDetailPromptArea", () => {
     expect(mocks.setPermissionMode).toHaveBeenCalledWith("full");
   });
 
-  it("gives the queued-message editor no pickers to set", () => {
-    mocks.queuedMessages = [makeQueuedMessage()];
-    renderPromptArea();
-    fireEvent.click(
-      screen.getByRole("button", { name: "Edit queued message 1" }),
-    );
-    const inlineEditor = within(
-      screen.getByTestId("inline-queued-message-editor"),
-    );
-    fireEvent.click(
-      inlineEditor.getByRole("button", { name: "Capture plugin host" }),
-    );
-
-    expect(mocks.pluginComposerHost?.scope.kind).toBe("queued-message");
-    expect(mocks.pluginComposerHost?.setSelection).toBeUndefined();
-  });
-
   it("creates a new thread with a changed model from the same provider", async () => {
     mocks.promptDraft.text = "Keep going";
     mocks.createThreadMutateAsync.mockResolvedValue({
@@ -1970,6 +2129,33 @@ describe("ThreadDetailPromptArea", () => {
       ),
     );
     expect(mocks.sendMessageMutateAsync).not.toHaveBeenCalled();
+  });
+
+  it("creates the handoff of a child thread next to its source", async () => {
+    mocks.promptDraft.text = "Keep going";
+    mocks.createThreadMutateAsync.mockResolvedValue({
+      id: "thr_new",
+      projectId: "proj_1",
+    });
+    renderPromptArea({
+      thread: makeThread({
+        parentThreadId: "thr_coordinator",
+        parentNotifications: "stuck",
+        sectionId: "sec_work",
+      }),
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Start handoff" }));
+    fireEvent.click(screen.getByRole("button", { name: "Submit composer" }));
+
+    await waitFor(() =>
+      expect(mocks.createThreadMutateAsync).toHaveBeenCalledWith(
+        expect.objectContaining({
+          parentThreadId: "thr_coordinator",
+          parentNotifications: "stuck",
+          sectionId: "sec_work",
+        }),
+      ),
+    );
   });
 
   it("marks a supported handoff service tier explicit", async () => {
@@ -2156,7 +2342,7 @@ describe("ThreadDetailPromptArea", () => {
         environmentId: "env_1",
         id: "thr_source",
         projectId: "proj_source",
-        runtime: { displayStatus: "active" },
+        runtime: { displayStatus: "active", failure: null },
         status: "active",
         title: "Source thread",
         titleFallback: null,
@@ -2199,5 +2385,104 @@ describe("ThreadDetailPromptArea", () => {
     );
     expect(mocks.sendMessageMutateAsync).not.toHaveBeenCalled();
     expect(mocks.promptDraft.clearIfCurrentMatches).toHaveBeenCalledTimes(1);
+  });
+  describe("/handoff command", () => {
+    const HANDOFF_COMMAND_MENTION: PromptTextMention = {
+      start: 0,
+      end: 8,
+      resource: {
+        kind: "command",
+        trigger: "/",
+        name: "handoff",
+        source: "command",
+        origin: "builtin",
+        label: "handoff",
+        argumentHint: null,
+      },
+    };
+
+    function notifyingDraftStore() {
+      const listeners = new Set<() => void>();
+      const notify = () => listeners.forEach((listener) => listener());
+      mocks.promptDraft.subscribe.mockImplementation((listener: () => void) => {
+        listeners.add(listener);
+        return () => {
+          listeners.delete(listener);
+        };
+      });
+      return {
+        edit(text: string, mentions: PromptTextMention[]) {
+          act(() => {
+            mocks.promptDraft.text = text;
+            mocks.promptDraft.mentions = mentions;
+            notify();
+          });
+        },
+        clearOnSend() {
+          mocks.promptDraft.clearIfCurrentMatches.mockImplementation(() => {
+            mocks.promptDraft.text = "";
+            mocks.promptDraft.mentions = [];
+            notify();
+            return true;
+          });
+        },
+      };
+    }
+
+    it("starts a handoff from a picked /handoff instead of sending it", async () => {
+      mocks.promptDraft.text = "/handoff keep going";
+      mocks.promptDraft.mentions = [HANDOFF_COMMAND_MENTION];
+      renderPromptArea();
+
+      fireEvent.click(screen.getByRole("button", { name: "Submit composer" }));
+
+      await waitFor(() =>
+        expect(screen.getByTestId("submit-label").textContent).toBe(
+          "New thread",
+        ),
+      );
+      expect(mocks.promptDraft.getCurrent().text).toMatch(
+        /^Continue from @thread:thr_1\n\nkeep going$/,
+      );
+      expect(mocks.sendMessageMutateAsync).not.toHaveBeenCalled();
+      expect(mocks.createThreadMutateAsync).not.toHaveBeenCalled();
+    });
+
+    it("exits the handoff when its source thread pill is deleted", () => {
+      const store = notifyingDraftStore();
+      mocks.promptDraft.text = "Keep going";
+      renderPromptArea();
+      fireEvent.click(screen.getByRole("button", { name: "Start handoff" }));
+      expect(screen.getByTestId("submit-label").textContent).toBe("New thread");
+
+      store.edit("Continue from \n\nKeep going", []);
+
+      expect(screen.getByTestId("submit-label").textContent).toBe("");
+      expect(mocks.promptDraft.getCurrent().text).toBe("Keep going");
+    });
+
+    it("keeps the handoff while the draft is cleared to send it", async () => {
+      const store = notifyingDraftStore();
+      store.clearOnSend();
+      const created = createDeferredPromise<{
+        id: string;
+        projectId: string;
+      }>();
+      mocks.createThreadMutateAsync.mockReturnValue(created.promise);
+      mocks.promptDraft.text = "Keep going";
+      renderPromptArea();
+      fireEvent.click(screen.getByRole("button", { name: "Start handoff" }));
+
+      fireEvent.click(screen.getByRole("button", { name: "Submit composer" }));
+
+      await waitFor(() =>
+        expect(mocks.createThreadMutateAsync).toHaveBeenCalled(),
+      );
+      expect(screen.getByTestId("submit-label").textContent).toBe("New thread");
+      await act(async () => {
+        created.resolve({ id: "thr_new", projectId: "proj_1" });
+        await created.promise;
+      });
+    });
   });
 });

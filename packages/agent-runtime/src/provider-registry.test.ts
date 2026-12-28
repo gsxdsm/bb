@@ -1,5 +1,4 @@
 import path from "node:path";
-import { existsSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { createProviderForId } from "./provider-registry.js";
 import type { AgentRuntimeBridgeLaunch } from "./types.js";
@@ -27,9 +26,9 @@ const ACP_BRIDGE_LAUNCH: AgentRuntimeBridgeLaunch = {
   },
   providerOptions: {
     acpLaunchSpec: {
-      displayName: "Cursor",
-      command: "cursor-agent",
-      args: ["acp"],
+      displayName: "Grok Build",
+      command: "grok",
+      args: ["agent", "stdio"],
       env: {},
     },
   },
@@ -64,25 +63,6 @@ const PI_BRIDGE_LAUNCH: AgentRuntimeBridgeLaunch = {
   },
 };
 
-function expectSourceBridgeSpawn(
-  provider: { process: { args: string[] } },
-  moduleArg: string,
-): void {
-  const args = provider.process.args;
-  expect(args.slice(-3)).toEqual([
-    moduleArg,
-    "provider-fixture",
-    "/data/plugins/provider-fixture/bridge-data",
-  ]);
-  const workerArgs = args.slice(0, -3);
-  expect(workerArgs.slice(0, 3)).toEqual([
-    "--conditions=source",
-    "--import",
-    import.meta.resolve("tsx"),
-  ]);
-  expect(workerArgs.at(-1)).toMatch(/bridge-worker-entry\.ts$/u);
-}
-
 describe("provider registry", () => {
   it("starts bridge workers with only the daemon's Node network flags", () => {
     const execArgv = process.execArgv;
@@ -94,7 +74,6 @@ describe("provider registry", () => {
     ];
     try {
       const provider = createProviderForId("pi", {
-        additionalWorkspaceWriteRoots: [],
         bridgeBundleDir: "/tmp",
         bridgeLaunch: PI_BRIDGE_LAUNCH,
       });
@@ -111,57 +90,8 @@ describe("provider registry", () => {
     }
   });
 
-  it("runs the bridge under the configured bridge node runtime", () => {
-    const bridgeNodeEnv = { ELECTRON_RUN_AS_NODE: "1" };
-    const provider = createProviderForId("pi", {
-      additionalWorkspaceWriteRoots: [],
-      bridgeLaunch: PI_BRIDGE_LAUNCH,
-      bridgeNodeEnv,
-      bridgeNodeExecutablePath: "/Applications/bb.app/Contents/MacOS/bb",
-    });
-
-    expect(provider.process.command).toBe(
-      "/Applications/bb.app/Contents/MacOS/bb",
-    );
-    expect(provider.process.env).toEqual(bridgeNodeEnv);
-  });
-
-  it("creates pi provider with expected process config", () => {
-    const provider = createProviderForId("pi", {
-      additionalWorkspaceWriteRoots: [],
-      bridgeLaunch: PI_BRIDGE_LAUNCH,
-    });
-    expect(provider.id).toBe("pi");
-    expect(provider.process.command).toBe("node");
-    expectSourceBridgeSpawn(provider, "/data/provider-bridges/pi.mjs");
-    expect(existsSync(provider.process.args.at(-4) ?? "")).toBe(true);
-  });
-
-  it("passes the requested workspace to Pi model listing", () => {
-    const provider = createProviderForId("pi", {
-      additionalWorkspaceWriteRoots: [],
-      bridgeLaunch: PI_BRIDGE_LAUNCH,
-    });
-
-    expect(
-      provider.buildCommandPlan({
-        type: "model/list",
-        cwd: "/tmp/project",
-        envVars: { CODEX_OPENAI_BASE_URL: "http://pool.test/v1" },
-      }),
-    ).toEqual({
-      kind: "request",
-      method: "model/list",
-      params: {
-        cwd: "/tmp/project",
-        envVars: { CODEX_OPENAI_BASE_URL: "http://pool.test/v1" },
-      },
-    });
-  });
-
   it("carries a configured acp agent's declared launch spec", () => {
     const provider = createProviderForId("acp-custom", {
-      additionalWorkspaceWriteRoots: ["/extra-root"],
       bridgeLaunch: {
         ...ACP_BRIDGE_LAUNCH,
         providerOptions: { acpLaunchSpec: dynamicAcpLaunchSpec },
@@ -190,6 +120,8 @@ describe("provider registry", () => {
         approvalReviewer: null,
         permissionEscalation: null,
         envVars: { BB_THREAD_ID: "thread-1" },
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: ["/extra-root"],
       },
       instructionMode: "append",
     });
@@ -200,16 +132,14 @@ describe("provider registry", () => {
         options: {
           providerOptions: {
             acpLaunchSpec: dynamicAcpLaunchSpec,
-            additionalWorkspaceWriteRoots: ["/extra-root"],
           },
         },
       },
     });
   });
 
-  it("carries environment write roots and declared capabilities onto an artifact bridge", () => {
+  it("carries session write roots and declared capabilities onto an artifact bridge", () => {
     const provider = createProviderForId("codex", {
-      additionalWorkspaceWriteRoots: ["/extra-root"],
       bridgeLaunch: {
         pluginId: "provider-fixture",
         dataDir: "/data/plugins/provider-fixture/bridge-data",
@@ -248,6 +178,8 @@ describe("provider registry", () => {
         permissionScope: "full",
         approvalReviewer: null,
         permissionEscalation: null,
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: ["/extra-root"],
       },
       instructionMode: "append",
     });
@@ -256,9 +188,7 @@ describe("provider registry", () => {
       method: "thread/start",
       params: {
         options: {
-          providerOptions: {
-            additionalWorkspaceWriteRoots: ["/extra-root"],
-          },
+          providerOptions: {},
         },
       },
     });

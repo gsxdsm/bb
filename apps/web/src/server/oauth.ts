@@ -32,12 +32,14 @@ import {
   first,
 } from "@bb/connect-db";
 import type { Env } from "./env.js";
+import { sliceUtf16Head } from "@bb/text-utils";
 
 export const OAUTH_CLIENT_METADATA_MAX_BYTES = 5 * 1024;
 export const OAUTH_CLIENT_METADATA_TIMEOUT_MS = 5_000;
 export const OAUTH_CLIENT_NAME_MAX_LENGTH = 80;
 export const OAUTH_AUDIT_ACTION_GRANT = "mcp.oauth.grant";
 export const OAUTH_AUDIT_ACTION_REVOKE = "mcp.oauth.revoke";
+const PUBLIC_CLIENT_AUTH_METHOD = "none";
 
 const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const IPV4_LITERAL = /^\d+(\.\d+){3}$/u;
@@ -49,7 +51,7 @@ const REFRESH_SUCCESSOR_CONTEXT = "bb-mcp-refresh-successor-v1";
 
 export type OAuthEnv = Pick<
   Env,
-  "APP_URL" | "BASE_DOMAIN" | "BETTER_AUTH_SECRET" | "NEXT_BASE_DOMAIN"
+  "APP_URL" | "BASE_DOMAIN" | "BETTER_AUTH_SECRET"
 >;
 
 export interface OAuthAuthorizeDeps {
@@ -109,11 +111,6 @@ export interface OAuthAuthorizationServerMetadata {
   authorization_response_iss_parameter_supported: boolean;
 }
 
-function nextBaseDomain(env: Pick<Env, "NEXT_BASE_DOMAIN">): string | null {
-  const value = env.NEXT_BASE_DOMAIN?.trim() ?? "";
-  return value === "" ? null : value;
-}
-
 export function oauthIssuer(env: Pick<Env, "APP_URL">): string {
   return env.APP_URL.trim().replace(/\/+$/u, "");
 }
@@ -134,7 +131,7 @@ export function oauthAuthorizationServerMetadata(
     response_types_supported: ["code"],
     grant_types_supported: ["authorization_code", "refresh_token"],
     code_challenge_methods_supported: ["S256"],
-    token_endpoint_auth_methods_supported: ["none"],
+    token_endpoint_auth_methods_supported: [PUBLIC_CLIENT_AUTH_METHOD],
     scopes_supported: [...MCP_SCOPES],
     client_id_metadata_document_supported: true,
     authorization_response_iss_parameter_supported: true,
@@ -272,6 +269,23 @@ function isJsonContentType(value: string | null): boolean {
   );
 }
 
+function clientAuthMethods(document: Record<string, unknown>): string[] | null {
+  const preferred = document.token_endpoint_auth_method;
+  const supported = document.token_endpoint_auth_methods_supported;
+  if (preferred !== undefined && typeof preferred !== "string") return null;
+  if (supported === undefined) {
+    return [preferred ?? PUBLIC_CLIENT_AUTH_METHOD];
+  }
+  if (
+    !Array.isArray(supported) ||
+    !supported.every((method): method is string => typeof method === "string")
+  ) {
+    return null;
+  }
+  if (preferred !== undefined && !supported.includes(preferred)) return null;
+  return supported;
+}
+
 function parseClientMetadataDocument(
   clientId: string,
   text: string,
@@ -296,11 +310,10 @@ function parseClientMetadataDocument(
   }
   const clientName =
     typeof document.client_name === "string"
-      ? document.client_name
-          .replace(INVISIBLE_CONTROL_CHARACTERS, "")
-          .trim()
-          .slice(0, OAUTH_CLIENT_NAME_MAX_LENGTH)
-          .trim()
+      ? sliceUtf16Head(
+          document.client_name.replace(INVISIBLE_CONTROL_CHARACTERS, "").trim(),
+          OAUTH_CLIENT_NAME_MAX_LENGTH,
+        ).trim()
       : "";
   if (!clientName) {
     return { ok: false, message: "client metadata has no client_name" };
@@ -313,10 +326,14 @@ function parseClientMetadataDocument(
   ) {
     return { ok: false, message: "client metadata has no redirect_uris" };
   }
-  if (
-    document.token_endpoint_auth_method !== undefined &&
-    document.token_endpoint_auth_method !== "none"
-  ) {
+  const authMethods = clientAuthMethods(document);
+  if (authMethods === null) {
+    return {
+      ok: false,
+      message: "client metadata token endpoint auth methods are malformed",
+    };
+  }
+  if (!authMethods.includes(PUBLIC_CLIENT_AUTH_METHOD)) {
     return {
       ok: false,
       message:
@@ -458,7 +475,6 @@ async function validateAuthorization(
       ? null
       : parseMcpResource(rawResource, {
           baseDomain: env.BASE_DOMAIN,
-          nextBaseDomain: nextBaseDomain(env),
           allowHttp,
         });
   if (parsedResource === null) {
@@ -790,7 +806,6 @@ function resourceMatches(
   if (presented === null) return true;
   const parsed = parseMcpResource(presented, {
     baseDomain: env.BASE_DOMAIN,
-    nextBaseDomain: nextBaseDomain(env),
     allowHttp: issuerAllowsHttp(oauthIssuer(env)),
   });
   return parsed !== null && parsed.resource === stored;

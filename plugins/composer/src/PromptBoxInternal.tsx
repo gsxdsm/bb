@@ -1,28 +1,31 @@
 import {
-  experimental_ComposerRoot as ComposerRoot,
-  experimental_FailedVoiceRecordings as FailedVoiceRecordings,
-  experimental_Icon as SdkIcon,
-  experimental_ShortcutHint as AppCommandShortcutHint,
-  experimental_useComposerCommandSearch as useComposerCommandSearch,
-  experimental_useComposerContributions as useComposerContributions,
-  experimental_useComposerMentionSearch as useComposerMentionSearch,
-  experimental_useComposerRenderer as useComposerRenderer,
+  ComposerRoot,
+  FailedVoiceRecordings,
+  Icon as SdkIcon,
+  matchesShortcutKey,
+  ShortcutHint as AppCommandShortcutHint,
+  useComposerCommandSearch,
+  useComposerContributions,
+  useComposerMentionSearch,
+  useComposerRenderer,
+  readPromptMentionClipboard,
+  VoiceInputButton,
+  VoiceRecordingBar,
+  type ComposerCommandSuggestion,
+  type ComposerEditor,
+  type ComposerEditorState,
+  type ComposerAction,
+  type ComposerInput,
+  type DroppedThreadMention,
+  type ComposerPromptAction as PromptBoxAction,
+} from "@get-bb/plugin/experimental-ui";
+import {
   useComposer,
-  experimental_readPromptMentionClipboard as readPromptMentionClipboard,
-  experimental_VoiceInputButton as VoiceInputButton,
-  experimental_VoiceRecordingBar as VoiceRecordingBar,
   type ComposerAttachment,
   type ComposerDraft,
   type ComposerDraftSnapshot,
   type ComposerMention,
-  type ExperimentalComposerCommandSuggestion,
-  type ExperimentalComposerEditor,
-  type ExperimentalComposerEditorState,
-  type ExperimentalComposerAction,
-  type ExperimentalComposerInput,
-  type ExperimentalDroppedThreadMention,
-  type ExperimentalComposerPromptAction as PromptBoxAction,
-} from "@get-bb/plugin-sdk/app";
+} from "@get-bb/plugin/ui";
 import type { Node as ProseMirrorNode, Slice } from "@tiptap/pm/model";
 import { CommandManager } from "@tiptap/core";
 import { closeHistory } from "@tiptap/pm/history";
@@ -46,7 +49,7 @@ import {
   type Ref,
 } from "react";
 import {
-  commandPillDismissedRangeEnd,
+  pillDismissedRangeEnd,
   findActiveTrigger,
   type ActiveTrigger,
   type TypeaheadTrigger,
@@ -61,6 +64,7 @@ import {
   type TypeaheadSuggestion,
 } from "./mentions/typeahead-suggestions";
 import { Button } from "@/components/ui/button";
+import { ActivityMotion } from "@/components/ui/activity-motion";
 import { Icon } from "@/components/ui/icon";
 import {
   Tooltip,
@@ -81,6 +85,7 @@ import {
   REDUCED_MOTION_QUERY,
 } from "@/components/ui/hooks/use-media-query";
 import { blurActiveKeyboardInputWithin } from "@/components/ui/overlay-trigger";
+import { observeSharedResize } from "@/lib/shared-resize-observer";
 import { cn } from "@/lib/utils";
 import { AttachmentPreview } from "./AttachmentPreview";
 import { areDraftsEqual, isDraftEmpty } from "./composer-draft";
@@ -132,9 +137,9 @@ import {
   ComposerEditorSlot,
 } from "./ComposerEditorSlot";
 import { isModifierSubmitKeyEvent } from "./modifier-submit-key";
-import { composerSubmittingBlockedReason } from "./composer-submit-gate";
 
 import { ComposerSendMenu } from "./ComposerSendMenu";
+import { isImeComposing, isNonImeKey } from "@/lib/ime-keyboard";
 
 const PROMPTBOX_MIN_HEIGHT = 68;
 const DEFAULT_MENTION_TRIGGER = "@";
@@ -365,10 +370,7 @@ function PromptSubmitButton({
       )}
     >
       {isBusy ? (
-        <Icon
-          name="Loading"
-          className="size-4 animate-spin motion-reduce:animate-none"
-        />
+        <ActivityMotion motion="spin" icon="Loading" iconClassName="size-4" />
       ) : (
         <>
           <SdkIcon name={icon ?? "CornerDownLeft"} className="size-4" />
@@ -1000,7 +1002,7 @@ function usePostCompositionKeyDownEvents(): WeakSet<KeyboardEvent> {
 
 function isIPadHardwareEnterCandidate(event: KeyboardEvent): boolean {
   return (
-    event.key === "Enter" &&
+    isNonImeKey(event, "Enter") &&
     (event.code === "Enter" || event.code === "NumpadEnter")
   );
 }
@@ -1010,7 +1012,7 @@ export function PromptBoxInternal({
   onEscape,
   placeholder = "Ask anything. @ to mention files, folders, or sections",
   autoFocus = true,
-  handoff,
+  destination,
   executionControls,
   compactBeforeSend,
   submission,
@@ -1027,7 +1029,7 @@ export function PromptBoxInternal({
   compact,
   history,
   voice,
-}: ExperimentalComposerInput) {
+}: ComposerInput) {
   const compactWhen = compact?.when ?? null;
   const compactPlaceholder = compact?.placeholder;
   const renderer = useComposerRenderer();
@@ -1072,7 +1074,7 @@ export function PromptBoxInternal({
   const isCompactViewport = useIsCompactViewport();
   const blurOnPointerSubmit =
     surface === "thread" && isCompactViewport && isPointerCoarse;
-  const isIPadOSWebKitDevice = useMemo(isIPadOSWebKit, []);
+  const isIPadOSWebKitDevice = useMemo(() => isIPadOSWebKit(), []);
   const editorEnterKeyHint = isPointerCoarse ? "enter" : "send";
   const formRef = useRef<HTMLFormElement>(null);
   const typeaheadMenuRef = useRef<HTMLDivElement>(null);
@@ -1081,12 +1083,12 @@ export function PromptBoxInternal({
   useEffect(() => {
     const formElement = formRef.current;
     if (!formElement || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(() => {
-      lastObservedHeightRef.current =
-        formElement.getBoundingClientRect().height;
+    return observeSharedResize(formElement, {
+      read: () => formElement.getBoundingClientRect().height,
+      write: (height) => {
+        lastObservedHeightRef.current = height;
+      },
     });
-    observer.observe(formElement);
-    return () => observer.disconnect();
   }, []);
   useLayoutEffect(() => {
     const formElement = formRef.current;
@@ -1098,19 +1100,20 @@ export function PromptBoxInternal({
       );
       return;
     }
-    const capEditor = () => {
-      const chromeHeight =
-        formElement.offsetHeight - scrollElement.offsetHeight;
+    const readChromeHeight = () =>
+      formElement.offsetHeight - scrollElement.offsetHeight;
+    const capEditor = (chromeHeight: number) => {
       formElement.style.setProperty(
         COMPOSER_EDITOR_AVAILABLE_HEIGHT_PROPERTY,
         `${maxHeight - chromeHeight}px`,
       );
     };
-    capEditor();
+    capEditor(readChromeHeight());
     if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(capEditor);
-    observer.observe(formElement);
-    return () => observer.disconnect();
+    return observeSharedResize(formElement, {
+      read: readChromeHeight,
+      write: capEditor,
+    });
   }, [maxHeight]);
   useLayoutEffect(() => {
     const formElement = formRef.current;
@@ -1208,7 +1211,7 @@ export function PromptBoxInternal({
   const [selectedSuggestionKey, setSelectedSuggestionKey] = useState<
     string | null
   >(null);
-  const [expandedImageIndex, setExpandedImageIndex] = useState<number | null>(
+  const [expandedImagePath, setExpandedImagePath] = useState<string | null>(
     null,
   );
   const [activeHistoryIndex, setActiveHistoryIndex] = useState<number | null>(
@@ -1791,14 +1794,13 @@ export function PromptBoxInternal({
             pasteWithoutFormattingRef.current =
               (event.metaKey || event.ctrlKey) &&
               event.shiftKey &&
-              event.key.toLowerCase() === "v";
+              matchesShortcutKey(event, "v");
             if (
               !_view.editable ||
               !isIPadOSWebKitDevice ||
               !isIPadHardwareEnterCandidate(event) ||
               _view.composing ||
-              event.isComposing ||
-              event.keyCode === 229
+              isImeComposing(event)
             ) {
               return false;
             }
@@ -2484,11 +2486,7 @@ export function PromptBoxInternal({
   );
 
   const insertDroppedThreads = useCallback(
-    (
-      threads: readonly ExperimentalDroppedThreadMention[],
-      x: number,
-      y: number,
-    ) => {
+    (threads: readonly DroppedThreadMention[], x: number, y: number) => {
       const currentEditor = editorRef.current;
       if (!currentEditor || currentEditor.isDestroyed || threads.length === 0)
         return;
@@ -2522,6 +2520,10 @@ export function PromptBoxInternal({
       if (!currentEditor || activeTrigger?.kind !== "mention") return;
 
       const replacement = item.text.trim();
+      const trailingText = mentionPillTrailingText(
+        currentEditor.state.doc,
+        activeTrigger.to,
+      );
       insertPromptMentionPill({
         editor: currentEditor,
         range: { from: activeTrigger.from, to: activeTrigger.to },
@@ -2533,13 +2535,13 @@ export function PromptBoxInternal({
               : `${activeTrigger.char}${replacement}`,
           },
         ],
-        trailingText: mentionPillTrailingText(
-          currentEditor.state.doc,
-          activeTrigger.to,
-        ),
+        trailingText,
         dismissedTrigger: {
           start: activeTrigger.from,
-          end: activeTrigger.from + 2,
+          end: pillDismissedRangeEnd({
+            triggerPosition: activeTrigger.from,
+            trailingText,
+          }),
           hasLeftRange: false,
           reopenBeforeOffset: null,
         },
@@ -2549,7 +2551,7 @@ export function PromptBoxInternal({
   );
 
   const applyCommandSuggestion = useCallback(
-    (item: ExperimentalComposerCommandSuggestion) => {
+    (item: ComposerCommandSuggestion) => {
       const currentEditor = editorRef.current;
       if (!currentEditor || activeTrigger === null) return;
       if (activeTrigger.kind !== "command") return;
@@ -2570,7 +2572,7 @@ export function PromptBoxInternal({
         trailingText,
         dismissedTrigger: {
           start: activeTrigger.from,
-          end: commandPillDismissedRangeEnd({
+          end: pillDismissedRangeEnd({
             triggerPosition: activeTrigger.from,
             trailingText,
           }),
@@ -2596,7 +2598,7 @@ export function PromptBoxInternal({
   const handleComposerMenuKeyDown = useCallback(
     (event: KeyboardEvent): boolean => {
       if (!composerMenuOpen || event.defaultPrevented) return false;
-      if (event.key === "Escape") {
+      if (isNonImeKey(event, "Escape")) {
         event.preventDefault();
         event.stopPropagation();
         dismissComposerMenu(true);
@@ -2604,7 +2606,7 @@ export function PromptBoxInternal({
       }
       if (
         popupOpen &&
-        event.key === "Enter" &&
+        isNonImeKey(event, "Enter") &&
         event.target instanceof HTMLInputElement
       ) {
         event.preventDefault();
@@ -2814,48 +2816,22 @@ export function PromptBoxInternal({
     ],
   );
 
-  const canSubmitActionAfterVoice = (
-    action: ExperimentalComposerAction | null,
-  ) =>
+  const canSubmitActionAfterVoice = (action: ComposerAction | null) =>
     action !== null &&
     (!action.requiresInput || hasSubmittableInput) &&
     !isAttaching &&
     !isSubmitting &&
     !submitDisabled;
-  const canSubmitAction = (action: ExperimentalComposerAction | null) =>
+  const canSubmitAction = (action: ComposerAction | null) =>
     canSubmitActionAfterVoice(action) && !showVoiceActionGroup;
   const canSubmitVoiceTranscript =
     hasSubmittableInput && canSubmitActionAfterVoice(primarySubmitAction);
   const canPrimarySubmit = canSubmitAction(primarySubmitAction);
   const canSubmit = hasSubmittableInput && canPrimarySubmit;
   const canModifierSubmit = canSubmitAction(modifierSubmitAction);
-  const submittingBlockedReason = composerSubmittingBlockedReason({
-    canSubmit: canPrimarySubmit,
-    hasSubmittableInput,
-    isAttaching,
-    isSubmitting,
-    voiceActive: showVoiceActionGroup,
-    submitDisabledReason,
-  });
-  const composerEditorState = useMemo<ExperimentalComposerEditorState>(
-    () => ({
-      layout: composerLayout,
-      isRunning,
-      isSubmitting,
-      isSubmittingBlocked: !canPrimarySubmit,
-      submittingBlockedReason,
-      isAttaching,
-      attachmentError,
-    }),
-    [
-      attachmentError,
-      canPrimarySubmit,
-      composerLayout,
-      isAttaching,
-      isRunning,
-      isSubmitting,
-      submittingBlockedReason,
-    ],
+  const composerEditorState = useMemo<ComposerEditorState>(
+    () => ({ layout: composerLayout }),
+    [composerLayout],
   );
   const insertAtCursorForPlugin = useCallback(
     (draft: ComposerDraft, block: boolean) => {
@@ -2876,7 +2852,7 @@ export function PromptBoxInternal({
     },
     [isPointerCoarse, scheduleRevealEditorSelection],
   );
-  const composerEditor = useMemo<ExperimentalComposerEditor>(
+  const composerEditor = useMemo<ComposerEditor>(
     () => ({
       state: composerEditorState,
       insertAtCursor: insertAtCursorForPlugin,
@@ -3031,6 +3007,16 @@ export function PromptBoxInternal({
     submitPrompt();
   }, [pendingCommandSubmit, submitPrompt]);
 
+  const chooseSuggestion = useCallback(
+    (item: TypeaheadSuggestion) => {
+      applyTrigger(item);
+      if (item.kind === "command" && item.submitOnSelect) {
+        setPendingCommandSubmit(true);
+      }
+    },
+    [applyTrigger],
+  );
+
   const submitModifierPrompt = useCallback(() => {
     if (!canModifierSubmit || !onModifierSubmit) return;
     if (editorRef.current) cancelPromptThreadLinkPaste(editorRef.current);
@@ -3095,11 +3081,7 @@ export function PromptBoxInternal({
 
   const handleEditorKeyDown = useCallback(
     (event: KeyboardEvent, isOriginalIPadHardwareEnter = false): boolean => {
-      if (
-        event.isComposing ||
-        event.keyCode === 229 ||
-        postCompositionKeyDownEvents.has(event)
-      ) {
+      if (isImeComposing(event) || postCompositionKeyDownEvents.has(event)) {
         return false;
       }
       if (dispatchAppCommandKey(event) || handleComposerMenuKeyDown(event)) {
@@ -3166,27 +3148,24 @@ export function PromptBoxInternal({
           return true;
         }
         if (
-          (event.key === "Enter" || event.key === "Tab") &&
+          (isNonImeKey(event, "Enter") || event.key === "Tab") &&
           activeSuggestions.length > 0
         ) {
           event.preventDefault();
           const selected =
             activeSuggestions[selectedIndex] ?? activeSuggestions[0];
           if (selected) {
-            applyTrigger(selected);
-            if (
-              event.key === "Enter" &&
-              selected.kind === "command" &&
-              selected.origin === "builtin"
-            ) {
-              setPendingCommandSubmit(true);
+            if (isNonImeKey(event, "Enter")) {
+              chooseSuggestion(selected);
+            } else {
+              applyTrigger(selected);
             }
           }
           return true;
         }
       }
 
-      if (event.key === "Escape") {
+      if (isNonImeKey(event, "Escape")) {
         if (onEscape) {
           onEscape();
           return true;
@@ -3240,14 +3219,15 @@ export function PromptBoxInternal({
         }
       }
 
-      if (isModifierSubmitKeyEvent(event) && onModifierSubmit) {
+      if (isModifierSubmitKeyEvent(event)) {
         event.preventDefault();
-        submitModifierPrompt();
+        if (onModifierSubmit) submitModifierPrompt();
+        else submitPrompt();
         return true;
       }
 
       const isBlockquoteExitKey =
-        event.key === "Enter" &&
+        isNonImeKey(event, "Enter") &&
         event.shiftKey &&
         !event.metaKey &&
         !event.altKey &&
@@ -3263,7 +3243,7 @@ export function PromptBoxInternal({
       }
 
       const isPromptNewlineKey =
-        event.key === "Enter" &&
+        isNonImeKey(event, "Enter") &&
         !event.metaKey &&
         !event.altKey &&
         !event.ctrlKey &&
@@ -3278,7 +3258,7 @@ export function PromptBoxInternal({
       }
 
       if (!canSubmitWithEnterKey) return false;
-      const isSubmitKey = event.key === "Enter" && !event.shiftKey;
+      const isSubmitKey = isNonImeKey(event, "Enter") && !event.shiftKey;
 
       if (!isSubmitKey) return false;
       event.preventDefault();
@@ -3290,6 +3270,7 @@ export function PromptBoxInternal({
       activeSuggestions,
       applyHistoryDraft,
       applyTrigger,
+      chooseSuggestion,
       dispatchAppCommandKey,
       handleComposerMenuKeyDown,
       history,
@@ -3299,7 +3280,6 @@ export function PromptBoxInternal({
       postCompositionKeyDownEvents,
       resetHistorySession,
       selectedIndex,
-      setPendingCommandSubmit,
       showTypeaheadMenu,
       submitModifierPrompt,
       submitPrompt,
@@ -3314,7 +3294,7 @@ export function PromptBoxInternal({
   useEffect(() => {
     if (!showVoiceActionGroup || !voice) return;
     const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (!isNonImeKey(event, "Escape")) return;
       event.preventDefault();
       event.stopPropagation();
       cancelVoiceInput();
@@ -3356,12 +3336,12 @@ export function PromptBoxInternal({
         className="hidden"
         onChange={handleAttachmentInputChange}
       />
-      {handoff ? (
+      {destination ? (
         <div
           inert={showVoiceActionGroup ? true : undefined}
           className="px-3 pt-1.5"
         >
-          {handoff}
+          {destination}
         </div>
       ) : null}
       {voice && voice.failedRecordings.length > 0 ? (
@@ -3393,8 +3373,8 @@ export function PromptBoxInternal({
               attachments={attachments}
               pendingUploads={pendingUploads}
               attachmentProjectId={attachmentProjectId}
-              expandedImageIndex={expandedImageIndex}
-              onExpandedImageIndexChange={setExpandedImageIndex}
+              expandedImagePath={expandedImagePath}
+              onExpandedImagePathChange={setExpandedImagePath}
               onRemoveAttachment={
                 onUpdateAttachments ? removeAttachment : undefined
               }
@@ -3488,7 +3468,7 @@ export function PromptBoxInternal({
                 <MentionMenu
                   state={typeaheadMenuState}
                   selectedIndex={selectedIndex}
-                  onApply={applyTrigger}
+                  onApply={chooseSuggestion}
                   onDismiss={isPointerCoarse ? dismissComposerMenu : undefined}
                 />
               )}
@@ -3505,8 +3485,8 @@ export function PromptBoxInternal({
                   attachments={attachments}
                   pendingUploads={pendingUploads}
                   attachmentProjectId={attachmentProjectId}
-                  expandedImageIndex={expandedImageIndex}
-                  onExpandedImageIndexChange={setExpandedImageIndex}
+                  expandedImagePath={expandedImagePath}
+                  onExpandedImagePathChange={setExpandedImagePath}
                   onRemoveAttachment={
                     onUpdateAttachments ? removeAttachment : undefined
                   }
@@ -3547,7 +3527,7 @@ export function PromptBoxInternal({
                     isCompact={showCompactLayout}
                     state={renderedVoiceActionState}
                     delivery={voice.delivery}
-                    stream={voice.stream}
+                    levels={voice.levels}
                     microphoneWarning={voice.microphoneWarning}
                     submitIcon={submitIcon ?? "CornerDownLeft"}
                     onConfirm={voice.stop}

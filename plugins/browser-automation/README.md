@@ -1,8 +1,8 @@
 # Browser Automation for BB
 
 Thread-owned browser scripts, desktop attachment, and local headless Chrome
-on enrolled hosts. Requires the public
-`bb.sdk.experimental_desktopBrowsers` API (SDK 0.4.48 or newer).
+on enrolled hosts. Reaches the desktop app through `experimental_desktopBrowsers`
+on the `Sdk` service from `@get-bb/plugin/experimental`.
 
 Browser Automation is optional and disabled by default. Enable it in plugin
 settings when you want to use it.
@@ -119,10 +119,10 @@ bb browser-automation close <session-id> --json
 
 Outside a thread, supply `--thread <thread-id>`. Calls from an existing thread
 cannot override its ownership. `--script-file` requires `--script-host <host-id>` naming the source host
-explicitly and is read through `bb.sdk.files`, then transferred as script text to the
+explicitly and is read through the `Files` service, then transferred as script text to the
 browser host. Relative paths use the invoking CLI working directory. Browser
 file reads/writes still occur on the browser's host; scripts are not run in the
-workspace directory.
+thread's folder.
 
 Desktop sessions create a tab in the BB browser's profile, so pages load with
 the user's signed-in cookies, including cookies imported from another browser.
@@ -133,7 +133,11 @@ forward. While controlled, a desktop tab never takes keyboard focus from the
 composer or other apps; press Take over to type into it. Pass
 `--tab <tab-id>` only to take over an existing tab; `close` preserves that tab.
 The plugin records every tab opened under the session's control lease, and
-`close` disposes the plugin-created tab and those pages. `stop` releases
+`close` disposes the plugin-created tab and those pages. A foreground tab that a
+controlled page opens itself, for example with `window.open` and no popup
+features, joins the lease and keeps its opener. A controlled tab closing,
+including a page closing itself, leaves control of the remaining tabs in place;
+control ends when the last one closes. `stop` releases
 control and preserves desktop tabs, including plugin-created ones, until close
 or cleanup.
 
@@ -154,6 +158,8 @@ bounded to 1–120 seconds. Runs are serialized per session.
 
 DevBrowser scripts are trusted code, not a security sandbox. Script output is
 bounded to 512 KB before parsing and 160,000 text characters after parsing.
+A run whose output passes 512 KB is stopped and fails with exit code 1; the
+session stays open.
 Up to four JPEGs fit within a combined 500 KB budget. Image file paths
 must resolve inside that session's capture directory; oversized files and
 escaping symlinks fail. CLI `run` and `screenshot` JSON returns `hostId` plus

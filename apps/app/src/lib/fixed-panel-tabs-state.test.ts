@@ -114,9 +114,9 @@ describe("fixed-panel-tabs-state", () => {
             tabId: "diff",
           },
           {
-            id: "plugin-fixed:core:info",
+            id: "plugin-fixed:bb--core:info",
             kind: "plugin-fixed",
-            pluginId: "core",
+            pluginId: "bb--core",
             tabId: "info",
           },
         ],
@@ -578,6 +578,33 @@ describe("thread-owned file preview fixed panel tabs", () => {
         threadId: null,
       },
     ]);
+  });
+});
+
+describe("keyed plugin panel tabs", () => {
+  it("keeps each key's tab when the saved state is read again", () => {
+    const tabs = ["a:1/ä", "b"].map((key) =>
+      createPluginPanelFixedPanelTab({
+        actionId: "terminal",
+        key,
+        paramsJson: '{"n":1}',
+        pluginId: "demo",
+        title: key,
+      }),
+    );
+    expect(tabs[0]?.id).not.toBe(tabs[1]?.id);
+    const parsed = parseFixedPanelTabsState({
+      initialValue: EMPTY_FIXED_PANEL_TABS_STATE,
+      now: NOW,
+      storedValue: serializeFixedPanelTabsState({
+        state: createEmptyFixedPanelTabsState({
+          secondary: { activeTabId: tabs[1]?.id ?? null, isOpen: true, tabs },
+          lastUsedAt: NOW,
+        }),
+      }),
+    });
+    expect(parsed.secondary.tabs).toEqual(tabs);
+    expect(parsed.secondary.activeTabId).toBe(tabs[1]?.id);
   });
 });
 

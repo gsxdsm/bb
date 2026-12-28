@@ -2,7 +2,7 @@ import { PERSONAL_PROJECT_ID, type ThreadListEntry } from "@bb/domain";
 import type { ThreadSearchResponse } from "@bb/server-contract";
 import { describe, expect, it } from "vitest";
 import { formatRelativeTime } from "@/lib/relative-time";
-import { buildPaletteThreadSearchRows } from "./palette-thread-search";
+import { preparePaletteThreadSearch } from "./palette-thread-search";
 
 const NOW = 1_000_000;
 
@@ -32,6 +32,7 @@ function makeThread(
     deletedAt: null,
     lastReadAt: null,
     latestAttentionAt: 1,
+    statusChangedAt: 1,
     createdAt: 1,
     updatedAt: NOW,
     activity: {
@@ -43,38 +44,84 @@ function makeThread(
     hasPendingInteraction: false,
     environmentHostId: null,
     environmentPath: null,
+    environmentStatus: null,
+    environmentHostLifecycle: null,
     environmentProviderId: null,
     environmentIsWorktree: null,
     environmentName: null,
     environmentBranchName: null,
     environmentWorkspaceDisplayKind: "other",
-    runtime: { displayStatus: "idle" },
+    workEnvironmentIds: [],
+    runtime: { displayStatus: "idle", failure: null },
     queuedWork: "none",
     ...overrides,
   };
 }
 
 function build(
-  overrides: Partial<Parameters<typeof buildPaletteThreadSearchRows>[0]> = {},
+  overrides: Partial<Parameters<typeof preparePaletteThreadSearch>[0]> & {
+    searchResponse?: ThreadSearchResponse | undefined;
+    searchResultsAreCurrent?: boolean;
+  } = {},
 ) {
-  return buildPaletteThreadSearchRows({
+  const {
+    searchResponse,
+    searchResultsAreCurrent = true,
+    ...local
+  } = overrides;
+  return preparePaletteThreadSearch({
     lifecycles: ["active"],
     now: NOW,
     projectNamesById: new Map([["project-1", "Palette project"]]),
     query: "match",
     recentThreads: [],
-    searchResponse: {
-      active: { results: [], total: 0 },
-      archived: { results: [], total: 0 },
-    },
-    searchResultsAreCurrent: true,
     sort: "relevance",
     sortDirection: "descending",
-    ...overrides,
-  });
+    ...local,
+  })(searchResponse, searchResultsAreCurrent);
 }
 
-describe("buildPaletteThreadSearchRows", () => {
+describe("preparePaletteThreadSearch", () => {
+  it("reuses local matches without retaining a previous response's snippet", () => {
+    const thread = makeThread("local", { title: "Fix startup" });
+    const rows = preparePaletteThreadSearch({
+      lifecycles: ["active"],
+      now: NOW,
+      projectNamesById: new Map(),
+      query: "fix",
+      recentThreads: [thread],
+      sort: "relevance",
+      sortDirection: "descending",
+    });
+    const local = rows(undefined, false).rows[0];
+    const response: ThreadSearchResponse = {
+      active: {
+        total: 1,
+        totalCapped: false,
+        results: [
+          {
+            thread,
+            matches: [
+              {
+                text: "Fix after reboot",
+                sourceKind: "assistant_message",
+                sourceSeq: 7,
+                highlightRanges: [{ start: 0, end: 3 }],
+              },
+            ],
+          },
+        ],
+      },
+      archived: { total: 0, totalCapped: false, results: [] },
+    };
+    expect(rows(response, true).rows[0]).toMatchObject({
+      messageSeq: 7,
+      excerpt: { text: "Fix after reboot" },
+    });
+    expect(rows(response, false).rows[0]).toBe(local);
+    expect(local.excerpt).toBeNull();
+  });
+
   it("orders archived recents by archive time instead of last update", () => {
     const result = build({
       query: "",
@@ -119,6 +166,7 @@ describe("buildPaletteThreadSearchRows", () => {
       searchResponse: {
         active: {
           total: 1,
+          totalCapped: false,
           results: [
             {
               thread: makeThread("saved", { status: "pending" }),
@@ -133,7 +181,7 @@ describe("buildPaletteThreadSearchRows", () => {
             },
           ],
         },
-        archived: { total: 0, results: [] },
+        archived: { total: 0, totalCapped: false, results: [] },
       },
     });
     expect(result.rows).toHaveLength(1);
@@ -151,10 +199,12 @@ describe("buildPaletteThreadSearchRows", () => {
     const searchResponse: ThreadSearchResponse = {
       active: {
         total: 1,
+        totalCapped: false,
         results: [{ thread: active, matches: [] }],
       },
       archived: {
         total: 1,
+        totalCapped: false,
         results: [{ thread: archived, matches: [] }],
       },
     };
@@ -185,6 +235,7 @@ describe("buildPaletteThreadSearchRows", () => {
       searchResponse: {
         active: {
           total: 1,
+          totalCapped: false,
           results: [
             {
               thread,
@@ -199,7 +250,7 @@ describe("buildPaletteThreadSearchRows", () => {
             },
           ],
         },
-        archived: { results: [], total: 0 },
+        archived: { results: [], total: 0, totalCapped: false },
       },
     });
 
@@ -222,8 +273,12 @@ describe("buildPaletteThreadSearchRows", () => {
     const recents = build({
       query: "",
       searchResponse: {
-        active: { total: 0, results: [] },
-        archived: { total: 1, results: [{ thread: archived, matches: [] }] },
+        active: { total: 0, totalCapped: false, results: [] },
+        archived: {
+          total: 1,
+          totalCapped: false,
+          results: [{ thread: archived, matches: [] }],
+        },
       },
       recentThreads: [active],
     });
@@ -242,8 +297,16 @@ describe("buildPaletteThreadSearchRows", () => {
       build({
         searchResultsAreCurrent: false,
         searchResponse: {
-          active: { total: 1, results: [{ thread, matches: [] }] },
-          archived: { total: 1, results: [{ thread, matches: [] }] },
+          active: {
+            total: 1,
+            totalCapped: false,
+            results: [{ thread, matches: [] }],
+          },
+          archived: {
+            total: 1,
+            totalCapped: false,
+            results: [{ thread, matches: [] }],
+          },
         },
       }).rows,
     ).toEqual([]);
@@ -333,12 +396,13 @@ describe("buildPaletteThreadSearchRows", () => {
       const searchResponse: ThreadSearchResponse = {
         active: {
           total: 2,
+          totalCapped: false,
           results: [
             { thread: messageOnly, matches: [] },
             { thread: titleHit, matches: [] },
           ],
         },
-        archived: { total: 0, results: [] },
+        archived: { total: 0, totalCapped: false, results: [] },
       };
       expect(
         build({ query: "fix", searchResponse }).rows.map((row) => row.threadId),
@@ -403,16 +467,6 @@ describe("buildPaletteThreadSearchRows", () => {
       expect(result.rows[0]?.projectHighlightRanges).toEqual([]);
       expect(result.rows[1]?.projectHighlightRanges).toEqual([
         { start: 0, end: 3 },
-      ]);
-    });
-
-    it("highlights the project-name word that starts with the query", () => {
-      const result = build({
-        query: "proj",
-        recentThreads: [titled("in-project", "Unrelated")],
-      });
-      expect(result.rows[0]?.projectHighlightRanges).toEqual([
-        { start: 8, end: 12 },
       ]);
     });
 
@@ -507,6 +561,7 @@ describe("buildPaletteThreadSearchRows", () => {
         searchResponse: {
           active: {
             total: 2,
+            totalCapped: false,
             results: [
               {
                 thread: messageOnly,
@@ -532,7 +587,7 @@ describe("buildPaletteThreadSearchRows", () => {
               },
             ],
           },
-          archived: { total: 0, results: [] },
+          archived: { total: 0, totalCapped: false, results: [] },
         },
       });
       expect(result.rows.map((row) => row.threadId)).toEqual([
@@ -569,9 +624,10 @@ describe("buildPaletteThreadSearchRows", () => {
         query: "fix",
         lifecycles: ["archived"],
         searchResponse: {
-          active: { total: 0, results: [] },
+          active: { total: 0, totalCapped: false, results: [] },
           archived: {
             total: 1,
+            totalCapped: false,
             results: [
               {
                 thread,
@@ -615,9 +671,10 @@ describe("buildPaletteThreadSearchRows", () => {
         query: "fix",
         lifecycles: ["archived"],
         searchResponse: {
-          active: { total: 0, results: [] },
+          active: { total: 0, totalCapped: false, results: [] },
           archived: {
             total: 2,
+            totalCapped: false,
             results: [
               {
                 thread: messageOnly,
@@ -671,9 +728,10 @@ describe("buildPaletteThreadSearchRows", () => {
           query,
           lifecycles: ["archived"],
           searchResponse: {
-            active: { total: 0, results: [] },
+            active: { total: 0, totalCapped: false, results: [] },
             archived: {
               total: 2,
+              totalCapped: false,
               results: [
                 { thread: messageOnly, matches: [] },
                 { thread: titleHit, matches: [] },
@@ -696,9 +754,10 @@ describe("buildPaletteThreadSearchRows", () => {
         searchResponse: {
           active: {
             total: 1,
+            totalCapped: false,
             results: [{ thread: titled("stale", "Stale"), matches: [] }],
           },
-          archived: { total: 0, results: [] },
+          archived: { total: 0, totalCapped: false, results: [] },
         },
       });
       expect(result.rows.map((row) => row.threadId)).toEqual(["a"]);

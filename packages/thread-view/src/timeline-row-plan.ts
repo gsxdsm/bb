@@ -24,7 +24,7 @@ function messagePlan(message: EventProjectionMessage): TimelineMessagePlan {
   return { kind: "message", message };
 }
 
-function planTurn(
+export function planTurn(
   turn: EventProjectionTurn,
   completedTurnDisplay: CompletedTurnDisplay,
   rowIdPrefix: string,
@@ -58,9 +58,10 @@ function planTurn(
       sourceSeqEnd = -Infinity;
       createdAt = Infinity;
     }
+    if (item.sourceMessages.length > 0) sourceSeqStart = Infinity;
     for (const message of item.sourceMessages) {
+      sourceSeqStart = Math.min(sourceSeqStart, message.sourceSeqStart);
       if (!useTurnBounds) {
-        sourceSeqStart = Math.min(sourceSeqStart, message.sourceSeqStart);
         sourceSeqEnd = Math.max(sourceSeqEnd, message.sourceSeqEnd);
         createdAt = Math.min(createdAt, message.createdAt);
       }

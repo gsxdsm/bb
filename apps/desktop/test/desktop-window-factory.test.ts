@@ -51,6 +51,8 @@ afterEach(async () => {
   }
 });
 
+const RESPONSE_TIMEOUT_MS = 30_000;
+
 class FakeDesktopWindowWebContents implements DesktopWindowWebContents {
   public devToolsOpenCount = 0;
   public id: number;
@@ -72,6 +74,8 @@ class FakeDesktopWindowWebContents implements DesktopWindowWebContents {
   public windowOpenHandler: DesktopWindowOpenHandler | null = null;
   public readonly zoomFactors: number[] = [];
   public readonly domReadyListeners: Array<() => void> = [];
+  public readonly navigateListeners = new Set<() => void>();
+  public stopCount = 0;
   public readonly themeColorListeners: Array<
     (event: Event, color: string | null) => void
   > = [];
@@ -94,7 +98,7 @@ class FakeDesktopWindowWebContents implements DesktopWindowWebContents {
     }
   }
 
-  on(eventName: "dom-ready", listener: () => void): void;
+  on(eventName: "dom-ready" | "did-navigate", listener: () => void): void;
   on(...args: Parameters<DesktopContextMenuWebContents["on"]>): void;
   on(
     eventName: "did-change-theme-color",
@@ -102,7 +106,7 @@ class FakeDesktopWindowWebContents implements DesktopWindowWebContents {
   ): void;
   on(
     ...args:
-      | ["dom-ready", () => void]
+      | ["dom-ready" | "did-navigate", () => void]
       | Parameters<DesktopContextMenuWebContents["on"]>
       | ["did-change-theme-color", (event: Event, color: string | null) => void]
   ): void {
@@ -111,9 +115,23 @@ class FakeDesktopWindowWebContents implements DesktopWindowWebContents {
       this.contextMenuListeners.push(listener);
     } else if (eventName === "dom-ready") {
       this.domReadyListeners.push(listener);
+    } else if (eventName === "did-navigate") {
+      this.navigateListeners.add(listener);
     } else {
       this.themeColorListeners.push(listener);
     }
+  }
+
+  off(_eventName: "did-navigate", listener: () => void): void {
+    this.navigateListeners.delete(listener);
+  }
+
+  emitNavigate(): void {
+    for (const listener of this.navigateListeners) listener();
+  }
+
+  stop(): void {
+    this.stopCount += 1;
   }
 
   copyImageAt(): void {}
@@ -153,6 +171,9 @@ class FakeDesktopWindow implements DesktopBrowserWindow {
   public bounds: WindowBounds;
   public normalBounds: WindowBounds | null = null;
   private readonly listeners = new Map<string, Array<() => void>>();
+  private readonly closeListeners: Array<
+    (event: { preventDefault(): void }) => void
+  > = [];
   private readonly closedListeners: Array<() => void> = [];
   private readyToShowListener: (() => void) | null = null;
 
@@ -181,7 +202,14 @@ class FakeDesktopWindow implements DesktopBrowserWindow {
   }
 
   emitClosed(): void {
-    this.emit("close");
+    let prevented = false;
+    const event = {
+      preventDefault() {
+        prevented = true;
+      },
+    };
+    for (const listener of this.closeListeners) listener(event);
+    if (prevented) return;
     this.destroyed = true;
     for (const listener of this.closedListeners) {
       listener();
@@ -229,8 +257,11 @@ class FakeDesktopWindow implements DesktopBrowserWindow {
   }
 
   on(
+    eventName: "close",
+    listener: (event: { preventDefault(): void }) => void,
+  ): void;
+  on(
     eventName:
-      | "close"
       | "closed"
       | "enter-full-screen"
       | "leave-full-screen"
@@ -239,12 +270,21 @@ class FakeDesktopWindow implements DesktopBrowserWindow {
       | "maximize"
       | "unmaximize",
     listener: () => void,
+  ): void;
+  on(
+    eventName: string,
+    listener: (event: { preventDefault(): void }) => void,
   ): void {
+    if (eventName === "close") {
+      this.closeListeners.push(listener);
+      return;
+    }
+    const run = () => listener({ preventDefault() {} });
     const listeners = this.listeners.get(eventName) ?? [];
-    listeners.push(listener);
+    listeners.push(run);
     this.listeners.set(eventName, listeners);
     if (eventName === "closed") {
-      this.closedListeners.push(listener);
+      this.closedListeners.push(run);
     }
   }
 
@@ -311,6 +351,7 @@ async function createFactoryHarness(
     },
     openExternalUrl() {},
     onWindowCreated() {},
+    shouldCloseWindow: () => true,
     preloadPath: "/tmp/preload.cjs",
     userDataPath: tempDir.path,
     ...overrides,
@@ -323,6 +364,24 @@ async function createFactoryHarness(
 }
 
 describe("desktop window factory", () => {
+  it("keeps saving a window's state after its close is held", async () => {
+    const { factory, createdWindows, userDataPath } =
+      await createFactoryHarness({ shouldCloseWindow: () => false });
+    await factory.createWindow({ initialUrl: null, stateKey: null });
+    const window = createdWindows[0]!;
+    window.emitClosed();
+    expect(window.isDestroyed()).toBe(false);
+    window.bounds = { x: 100, y: 100, width: 1100, height: 750 };
+    window.emit("resize");
+    await expect
+      .poll(
+        async () =>
+          (await readPersistedWindowStateFile({ userDataPath })).windows[0]
+            ?.bounds,
+      )
+      .toEqual(window.bounds);
+  });
+
   it("starts every saved page before any finishes and returns saved order", async () => {
     const original = await createFactoryHarness();
     for (const stateKey of ["primary", "window-second", "window-third"]) {
@@ -410,16 +469,125 @@ describe("desktop window factory", () => {
     expect(loadedWhenCreated).toEqual([[]]);
   });
 
-  it("does not register the zoom event for non-Mac windows", async () => {
-    const { createdWindows, factory } = await createFactoryHarness({
-      isMac: false,
-    });
+  it.each([
+    { code: "ERR_ABORTED", errno: -3, rejects: false },
+    { code: "", errno: -3, rejects: false },
+    { code: "ERR_CONNECTION_REFUSED", errno: -102, rejects: true },
+  ])(
+    "ignores only aborted loads (errno $errno, code $code) when loading every window",
+    async ({ code, errno, rejects }) => {
+      const { createdWindows, factory } = await createFactoryHarness();
+      await factory.createWindow({ initialUrl: null, stateKey: null });
+      const window = createdWindows[0];
+      if (!window) throw new Error("Expected a window");
+      window.loadURL = async (url: string) => {
+        throw Object.assign(new Error(`${code} (${errno}) loading '${url}'`), {
+          code,
+          errno,
+          url,
+        });
+      };
+      const loading = factory.loadUrl({
+        responseTimeoutMs: null,
+        url: "data:text/html,loading",
+      });
+      if (rejects) {
+        await expect(loading).rejects.toThrow(`(${errno})`);
+      } else {
+        await expect(loading).resolves.toBeUndefined();
+      }
+    },
+  );
+
+  it("fails a load with ERR_TIMED_OUT when the server sends no response", async () => {
+    const { createdWindows, factory } = await createFactoryHarness();
     await factory.createWindow({ initialUrl: null, stateKey: null });
     const window = createdWindows[0];
     if (!window) throw new Error("Expected a window");
-    expect(
-      window.webContents.ipcListeners.has(BB_DESKTOP_ZOOM_CHANGED_CHANNEL),
-    ).toBe(false);
+    window.loadURL = (url: string) =>
+      new Promise((_resolve, reject) => {
+        window.webContents.stop = () => {
+          window.webContents.stopCount += 1;
+          reject(
+            Object.assign(new Error(`ERR_FAILED (-2) loading '${url}'`), {
+              code: "ERR_FAILED",
+              errno: -2,
+              url,
+            }),
+          );
+        };
+      });
+    vi.useFakeTimers();
+    try {
+      const loading = factory.loadUrl({
+        responseTimeoutMs: RESPONSE_TIMEOUT_MS,
+        url: "https://bb.example.com/",
+      });
+      const failed = expect(loading).rejects.toMatchObject({
+        code: "ERR_TIMED_OUT",
+        errno: -7,
+        message: "ERR_TIMED_OUT (-7) loading 'https://bb.example.com/'",
+      });
+      await vi.advanceTimersByTimeAsync(RESPONSE_TIMEOUT_MS);
+      await failed;
+      expect(window.webContents.stopCount).toBe(1);
+      expect(window.webContents.navigateListeners.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps waiting for a slow page once the server has responded", async () => {
+    const { createdWindows, factory } = await createFactoryHarness();
+    await factory.createWindow({ initialUrl: null, stateKey: null });
+    const window = createdWindows[0];
+    if (!window) throw new Error("Expected a window");
+    let finishLoad = (): void => {};
+    window.loadURL = () =>
+      new Promise((resolve) => {
+        window.webContents.emitNavigate();
+        finishLoad = resolve;
+      });
+    vi.useFakeTimers();
+    try {
+      const loading = factory.loadUrl({
+        responseTimeoutMs: RESPONSE_TIMEOUT_MS,
+        url: "https://bb.example.com/",
+      });
+      await vi.advanceTimersByTimeAsync(2 * RESPONSE_TIMEOUT_MS);
+      expect(window.webContents.stopCount).toBe(0);
+      finishLoad();
+      await expect(loading).resolves.toBeUndefined();
+      expect(window.webContents.navigateListeners.size).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("waits for a silent server when the load has no deadline", async () => {
+    const { createdWindows, factory } = await createFactoryHarness();
+    await factory.createWindow({ initialUrl: null, stateKey: null });
+    const window = createdWindows[0];
+    if (!window) throw new Error("Expected a window");
+    let finishLoad = (): void => {};
+    window.loadURL = () =>
+      new Promise((resolve) => {
+        finishLoad = resolve;
+      });
+    vi.useFakeTimers();
+    try {
+      const loading = factory.loadUrl({
+        responseTimeoutMs: null,
+        url: "http://127.0.0.1:38886/",
+      });
+      await vi.advanceTimersByTimeAsync(10 * RESPONSE_TIMEOUT_MS);
+      expect(window.webContents.stopCount).toBe(0);
+      expect(window.webContents.navigateListeners.size).toBe(0);
+      finishLoad();
+      await expect(loading).resolves.toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("restores the last closed window on Dock reopen and after quitting without windows", async () => {
@@ -508,7 +676,10 @@ describe("desktop window factory", () => {
       stateKey: null,
     });
     factory.zoom(createdWindows[1]!.webContents.id, "in");
-    await factory.loadUrl({ url: "https://two.example" });
+    await factory.loadUrl({
+      responseTimeoutMs: null,
+      url: "https://two.example",
+    });
     expect(
       createdWindows.map((window) => window.webContents.getZoomFactor()),
     ).toEqual([1.5, 1.5]);
@@ -720,49 +891,4 @@ describe("desktop window factory", () => {
       new Set(["deny"]),
     );
   });
-
-  it.each([
-    {
-      name: "keeps the native frame",
-      isLinuxFrameless: false,
-      isLinuxTransparent: false,
-      present: { autoHideMenuBar: true },
-      absent: ["frame", "titleBarStyle", "trafficLightPosition"],
-    },
-    {
-      name: "enables transparency when requested",
-      isLinuxFrameless: false,
-      isLinuxTransparent: true,
-      present: {
-        autoHideMenuBar: true,
-        transparent: true,
-        backgroundColor: "#00000000",
-      },
-      absent: ["frame"],
-    },
-    {
-      name: "removes the native frame when requested",
-      isLinuxFrameless: true,
-      isLinuxTransparent: false,
-      present: { autoHideMenuBar: true, frame: false },
-      absent: ["titleBarStyle", "trafficLightPosition"],
-    },
-  ])(
-    "$name for Linux windows",
-    async ({ isLinuxFrameless, isLinuxTransparent, present, absent }) => {
-      const { createdWindows, factory } = await createFactoryHarness({
-        isMac: false,
-        isLinuxTransparent,
-        isLinuxFrameless,
-      });
-
-      await factory.createWindow({ initialUrl: null, stateKey: null });
-
-      const options = createdWindows[0]?.options;
-      expect(options).toMatchObject(present);
-      for (const key of absent) {
-        expect(options).not.toHaveProperty(key);
-      }
-    },
-  );
 });

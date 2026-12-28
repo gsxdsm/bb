@@ -16,8 +16,9 @@ import { withTestHarness, type TestAppHarness } from "../helpers/test-app.js";
 const INSTALLED_ONLY_PROVIDER_IDS = new Set([
   "acp-opencode",
   "acp-omp",
-  "acp-grok",
   "acp-hermes-agent",
+  "acp-antigravity",
+  "acp-fx",
 ]);
 
 function health(providerId: string): ProviderHealth {
@@ -95,7 +96,7 @@ describe("setup guide agent checks", () => {
         "codex",
         "claude-code",
         "pi",
-        "acp-cursor",
+        "acp-grok",
         "acp-hermes-agent",
       ]);
       expect(
@@ -140,6 +141,40 @@ describe("setup guide agent checks", () => {
       claude.resolve(healthAnswer("claude-code"));
       await checks;
       expect(countById(checkedProviderIds())["claude-code"]).toBe(1);
+    });
+  });
+
+  it("rechecks one agent instead of repeating its failed connect-time check", async () => {
+    await withTestHarness(async (harness) => {
+      let claudeAttempts = 0;
+      const { hostId, checkedProviderIds } = connectHost(
+        harness,
+        (providerId) => {
+          if (providerId !== "claude-code") return healthAnswer(providerId);
+          claudeAttempts += 1;
+          return claudeAttempts === 1
+            ? {
+                ok: false,
+                errorCode: "command_failed",
+                errorMessage: "health check failed",
+              }
+            : healthAnswer(providerId);
+        },
+      );
+
+      await runSetupGuideAgentChecks(harness.deps, hostId);
+      const checkedBefore = checkedProviderIds().length;
+      const result = await getProviderStates(harness.deps, {
+        hostId,
+        providerId: "claude-code",
+      });
+
+      expect(result.providers).toEqual([
+        expect.objectContaining({ providerId: "claude-code", status: "ready" }),
+      ]);
+      expect(checkedProviderIds().slice(checkedBefore)).toEqual([
+        "claude-code",
+      ]);
     });
   });
 

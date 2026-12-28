@@ -8,6 +8,7 @@ export interface BundledPluginDefinition {
   pluginId: string;
   autoInstall: boolean;
   defaultEnabled: boolean;
+  buildsFromSource?: boolean;
 }
 
 export interface BundledPluginRegistration extends BundledPluginDefinition {
@@ -76,11 +77,6 @@ export const BUILTIN_PLUGINS = [
     defaultEnabled: true,
   },
   {
-    name: "connect-next",
-    pluginId: "bb--connect-next",
-    defaultEnabled: false,
-  },
-  {
     name: "environment-project-checkout",
     pluginId: "environment-project-checkout",
     defaultEnabled: true,
@@ -136,6 +132,12 @@ export const BUILTIN_PLUGINS = [
     defaultEnabled: true,
   },
   {
+    name: "bb-harness",
+    pluginId: "bb--harness",
+    defaultEnabled: true,
+    buildsFromSource: true,
+  },
+  {
     name: "provider-usage",
     pluginId: "bb--provider-usage",
     defaultEnabled: true,
@@ -166,6 +168,11 @@ export const BUILTIN_PLUGINS = [
     defaultEnabled: true,
   },
   {
+    name: "ai-services",
+    pluginId: "bb--ai-services",
+    defaultEnabled: true,
+  },
+  {
     name: "git",
     pluginId: "bb--git",
     defaultEnabled: true,
@@ -191,14 +198,34 @@ export const BUILTIN_PLUGINS = [
     defaultEnabled: true,
   },
   {
+    name: "skills",
+    pluginId: "bb--skills",
+    defaultEnabled: true,
+  },
+  {
+    name: "skills-marketplace",
+    pluginId: "bb--skills-marketplace",
+    defaultEnabled: true,
+  },
+  {
     name: "navigation",
     pluginId: "navigation",
+    defaultEnabled: true,
+  },
+  {
+    name: "prompt-history",
+    pluginId: "bb--prompt-history",
     defaultEnabled: true,
   },
   {
     name: "prompt-library",
     pluginId: "bb--prompt-library",
     defaultEnabled: false,
+  },
+  {
+    name: "mcp-gateway",
+    pluginId: "bb--mcp-gateway",
+    defaultEnabled: true,
   },
   {
     name: "mcp",
@@ -208,6 +235,11 @@ export const BUILTIN_PLUGINS = [
   {
     name: "scheduled-send",
     pluginId: "scheduled-send",
+    defaultEnabled: true,
+  },
+  {
+    name: "bulk-reply",
+    pluginId: "bulk-reply",
     defaultEnabled: true,
   },
   {
@@ -236,9 +268,24 @@ export const BUILTIN_PLUGINS = [
     defaultEnabled: true,
   },
   {
+    name: "local-network",
+    pluginId: "bb--local-network",
+    defaultEnabled: true,
+  },
+  {
+    name: "terminals",
+    pluginId: "bb--terminals",
+    defaultEnabled: true,
+  },
+  {
     name: "github-star",
     pluginId: "bb--github-star",
     defaultEnabled: true,
+  },
+  {
+    name: "server-switcher",
+    pluginId: "bb--server-switcher",
+    defaultEnabled: false,
   },
 ].map((plugin): BundledPluginDefinition => ({
   ...plugin,
@@ -277,8 +324,18 @@ export const OFFICIAL_PLUGINS = [
     defaultEnabled: true,
   },
   {
+    name: "task-dependencies",
+    pluginId: "bb--task-dependencies",
+    defaultEnabled: false,
+  },
+  {
     name: "theme-preview",
     pluginId: "theme-preview",
+    defaultEnabled: true,
+  },
+  {
+    name: "tailscale",
+    pluginId: "bb--tailscale",
     defaultEnabled: true,
   },
 ].map((plugin): BundledPluginDefinition => ({

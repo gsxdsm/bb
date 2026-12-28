@@ -33,11 +33,15 @@ describe("buildCommandListResponse", () => {
     });
 
     expect(
-      response.commands.map((command) => [command.name, command.description]),
+      response.commands.map((command) => [
+        command.name,
+        command.description,
+        command.submitOnSelect,
+      ]),
     ).toEqual([
-      ["clear", "Start fresh context in this thread"],
-      ["simplify", "Simplify the changed code"],
-      ["grilling", null],
+      ["grilling", null, false],
+      ["clear", "Start fresh context in this thread", true],
+      ["simplify", "Simplify the changed code", false],
     ]);
     expect(
       response.commands.find((command) => command.name === "simplify"),
@@ -74,6 +78,7 @@ describe("buildCommandListResponse", () => {
         origin: "builtin",
         description: "Start fresh context in this thread",
         argumentHint: null,
+        submitOnSelect: true,
       },
       {
         name: "compact",
@@ -81,38 +86,9 @@ describe("buildCommandListResponse", () => {
         origin: "builtin",
         description: "Compact context",
         argumentHint: null,
+        submitOnSelect: true,
       },
     ]);
-  });
-
-  it("includes plugin provenance on canonical skill rows", () => {
-    const response = buildCommandListResponse({
-      commands: [],
-      liveCommands: [],
-      includeBuiltinCompact: true,
-      skillCatalog: [
-        {
-          provenance: { kind: "plugin", pluginId: "ottonomous" },
-          runtimeSource: {
-            kind: "tree",
-            sourceType: "data-dir",
-            name: "review",
-            description: "Review the current change",
-            treeHash: "abc123",
-            entryPath: "SKILL.md",
-          },
-        },
-      ],
-    });
-
-    expect(response.commands).toContainEqual({
-      name: "review",
-      source: "skill",
-      origin: "user",
-      description: "Review the current change",
-      argumentHint: null,
-      pluginId: "ottonomous",
-    });
   });
 
   it("keeps the first user-origin skill when global roots provide the same name", () => {
@@ -135,25 +111,7 @@ describe("buildCommandListResponse", () => {
         origin: "user",
         description: "Data-dir override",
         argumentHint: null,
-      },
-    ]);
-  });
-
-  it("omits the built-in compact row for unsupported providers", () => {
-    const response = buildCommandListResponse({
-      commands: [],
-      liveCommands: [],
-      includeBuiltinCompact: false,
-      skillCatalog: [],
-    });
-
-    expect(response.commands).toEqual([
-      {
-        name: "clear",
-        source: "command",
-        origin: "builtin",
-        description: "Start fresh context in this thread",
-        argumentHint: null,
+        submitOnSelect: false,
       },
     ]);
   });

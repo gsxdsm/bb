@@ -50,6 +50,11 @@
     "icon": "EditFile"
   },
   {
+    "id": "bulk-reply",
+    "name": "Bulk reply",
+    "icon": "ArrowTurnBackward"
+  },
+  {
     "id": "monaco-editor",
     "name": "File Editor",
     "icon": "Code"
@@ -85,9 +90,29 @@
     "icon": "Star"
   },
   {
+    "id": "bb--server-switcher",
+    "name": "Server switcher",
+    "icon": "ComputerCloud"
+  },
+  {
     "id": "memory",
     "name": "Memory",
     "icon": "Brain"
+  },
+  {
+    "id": "bb--skills",
+    "name": "Skills",
+    "icon": "Zap"
+  },
+  {
+    "id": "bb--prompt-history",
+    "name": "Prompt history",
+    "icon": "ArrowTurnBackward"
+  },
+  {
+    "id": "bb--skills-marketplace",
+    "name": "Skills marketplace",
+    "icon": "Search"
   },
   {
     "id": "navigation",
@@ -101,7 +126,7 @@
   },
   {
     "id": "environment-personal-workspace",
-    "name": "Personal workspace",
+    "name": "Personal folder",
     "icon": "Folder"
   },
   {
@@ -213,5 +238,15 @@
     "id": "thread-list",
     "name": "Thread list",
     "icon": "ListView"
+  },
+  {
+    "id": "bb--local-network",
+    "name": "Local network",
+    "icon": "ComputerCloud"
+  },
+  {
+    "id": "bb--terminals",
+    "name": "Terminals",
+    "icon": "Terminal"
   }
 ]

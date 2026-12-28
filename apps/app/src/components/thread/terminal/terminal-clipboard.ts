@@ -1,3 +1,6 @@
+import { isMacKeyboardPlatform, matchesAppShortcutKey } from "@bb/domain";
+import { browserPlatform } from "@/lib/app-keybindings";
+import { isImeComposing } from "@bb/shared-ui/lib/ime-keyboard";
 import type { Terminal } from "@xterm/xterm";
 
 export function createTerminalClipboardKeyHandler({
@@ -11,7 +14,7 @@ export function createTerminalClipboardKeyHandler({
 }): (event: KeyboardEvent) => boolean {
   return (event) => {
     if (
-      event.isComposing ||
+      isImeComposing(event) ||
       event.altKey ||
       (event.ctrlKey && event.metaKey) ||
       (!event.ctrlKey && !event.metaKey)
@@ -19,14 +22,13 @@ export function createTerminalClipboardKeyHandler({
       return true;
     }
 
-    const key = /^[a-z]$/iu.test(event.key)
-      ? event.key.toLowerCase()
-      : event.code === "KeyC"
-        ? "c"
-        : event.code === "KeyV"
-          ? "v"
-          : event.key;
-    if (key !== "c" && key !== "v") {
+    const isMac = isMacKeyboardPlatform(browserPlatform());
+    const key = matchesAppShortcutKey(event, "c", isMac)
+      ? "c"
+      : matchesAppShortcutKey(event, "v", isMac)
+        ? "v"
+        : null;
+    if (key === null) {
       return true;
     }
 

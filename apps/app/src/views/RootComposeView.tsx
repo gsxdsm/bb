@@ -1,6 +1,7 @@
+import { useCompactSidebarPages } from "@/hooks/queries/compact-sidebar-pages";
 import { AppPanelTabsPublisher } from "@/lib/app-panel-tabs";
-import { appendQuoteAndAttachmentsToDraft } from "@bb/client-core";
-import type { ComposerAttachment } from "@get-bb/plugin-sdk";
+import { appendQuoteAndAttachmentsToDraft } from "@get-bb/plugin-sdk/internal/composer-handle";
+import type { ComposerAttachment, NewThreadRequest } from "@get-bb/plugin-sdk";
 import { createCoreComposerActions } from "@/lib/plugin-composer-handle";
 
 import {
@@ -8,12 +9,18 @@ import {
   DEFAULT_THREAD_CREATION_PLACEMENT,
 } from "@/lib/thread-creation-placement";
 import { useRootComposePlacement } from "@/lib/root-compose-selection";
-import { useInitialPromptDraft } from "@/components/promptbox/mentions/initial-prompt-draft";
+import {
+  initialPromptSeedSchema,
+  useInitialPromptDraft,
+  type InitialPromptSeed,
+} from "@/components/promptbox/mentions/initial-prompt-draft";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
-import { useSystemProviders } from "@/hooks/queries/system-queries";
+import { useImmediateRouteNavigate } from "@/components/ui/app-route-anchor";
+import { useProviderDirectory } from "@/hooks/queries/system-queries";
 import {
   findLocalPathProjectSourceForHost,
+  isAbsoluteHostPath,
   type EnvironmentStatus,
   type Host,
   type ProviderInfo,
@@ -26,12 +33,15 @@ import type {
 import {
   NewThreadComposer,
   type NewThreadComposerState,
-  type NewThreadComposerSubmission,
 } from "@/components/promptbox/NewThreadComposer";
 import {
   ProviderCliBanner,
   providerCliBlockedReason,
 } from "@/components/promptbox/banner/ProviderCliBanner";
+import { MobileAppUpdateBanner } from "@/components/promptbox/banner/MobileAppUpdateBanner";
+import { getNativeShell } from "@/lib/native-shell";
+import { mobileAppInstall } from "@/lib/native-shell/mobile-app-update";
+import { useSystemConfig } from "@/hooks/queries/system-queries";
 import {
   buildProviderCliIssue,
   hasProviderCliAction,
@@ -63,7 +73,6 @@ import {
   LazyBrowserTabDeck,
   preloadThreadSecondaryPanel,
 } from "@/components/secondary-panel/lazySecondaryPanelComponents";
-import { EmptyStatePanel } from "@bb/shared-ui/empty-state";
 import { Icon } from "@bb/shared-ui/icon";
 import { cn } from "@bb/shared-ui/lib/utils";
 import { PageShell } from "@/components/ui/page-shell.js";
@@ -73,19 +82,33 @@ import { usePointerCoarse } from "@bb/shared-ui/hooks/use-pointer-coarse";
 import {
   createPanelActionDestination,
   usePluginNewThreadPanelActions,
+  usePluginTabActions,
 } from "@/components/plugin/PluginPanelActions";
-import { usePluginSlots } from "@/lib/plugin-slots";
+import { usePluginSlotKind } from "@/lib/plugin-slots";
 import { useCreateThread } from "@/hooks/mutations/thread-runtime-mutations";
 import {
   useEnvironmentTerminals,
   useTerminals,
 } from "@/hooks/queries/thread-terminal-queries";
-import { usePanelTabPresenter } from "@/components/secondary-panel/usePanelTabPresenter";
+import {
+  NO_WORKSPACE_TAGS,
+  usePanelTabPresenter,
+} from "@/components/secondary-panel/usePanelTabPresenter";
+import { usePluginTabPresentations } from "@/components/plugin/PluginTabPresentations";
+import {
+  usePluginTabs,
+  type PluginActionTabSlot,
+  type PluginTabContext,
+} from "@/components/plugin/PluginTabs";
 import { usePanelBrowser } from "@/components/secondary-panel/usePanelBrowser";
-import { usePanelFiles } from "@/components/secondary-panel/usePanelFiles";
+import {
+  NO_PANEL_FILE_WORKTREES,
+  usePanelFiles,
+} from "@/components/secondary-panel/usePanelFiles";
 import { usePanelTerminals } from "@/components/secondary-panel/usePanelTerminals";
 import { useEnvironment } from "@/hooks/queries/environment-queries";
 import { useHostProviderCliStatus } from "@/hooks/queries/system-queries";
+import { useProviderCliStatusRecheckOnFocus } from "@/hooks/useProviderCliStatusRecheckOnFocus";
 import {
   requestComposerFocus,
   subscribeComposerFocusRequests,
@@ -103,7 +126,6 @@ import {
   stripInitialPromptFromSearch,
 } from "./root-compose-initial-prompt";
 import {
-  getThreadRoutePath,
   getProjectComposeRoutePath,
   getRootComposeRoutePath,
 } from "@/lib/route-paths";
@@ -116,7 +138,11 @@ import {
 } from "@/lib/fixed-panel-tabs";
 import type { MarkdownPreviewLinkHandler } from "@/components/ui/markdown-link";
 import { UrlOpenRoutingProvider } from "@/lib/url-open-routing";
-import { AppNavigationHostProvider } from "@/lib/app-navigation-host";
+import {
+  AppNavigationHostCapture,
+  AppNavigationSurfaceProvider,
+  useAppNavigationHostRef,
+} from "@/lib/app-navigation-host";
 import { useAppPanelController } from "@/lib/app-fixed-tab-navigation";
 import { useRootComposeProjectId } from "@/lib/root-compose-selection";
 import {
@@ -161,6 +187,7 @@ import {
   RootComposePanelTabContent,
   type RootComposeTerminalTarget,
 } from "./RootComposePanelTabContent";
+import { openThread } from "@/lib/split-layout/openThread";
 
 const ROOT_COMPOSE_SIDEBAR_ACTION_ALIGNED_TOP_PADDING_CLASS = "pt-14";
 
@@ -182,6 +209,7 @@ type RootComposeSectionTarget =
   | { sectionId: string; kind: "set" };
 
 const THREAD_TAB_CONTEXT = { kind: "thread" } as const;
+const NO_AWAITED_PLUGINS: readonly string[] = [];
 const NO_FIXED_TABS: readonly SecondaryPanelFixedTab[] = [];
 
 export function readRootComposeSectionTargetFromLocationState(
@@ -308,11 +336,12 @@ export function hasSingleUseRootComposeTargetState(state: unknown): boolean {
 
 export function readInitialPromptFromLocationState(
   state: unknown,
-): string | null {
-  if (!state || typeof state !== "object") return null;
-  const candidate = (state as { initialPrompt?: unknown }).initialPrompt;
-  if (typeof candidate === "string" && candidate.length > 0) return candidate;
-  return null;
+): InitialPromptSeed | null {
+  if (!state || typeof state !== "object" || !("initialPrompt" in state)) {
+    return null;
+  }
+  const parsed = initialPromptSeedSchema.safeParse(state.initialPrompt);
+  return parsed.success ? parsed.data : null;
 }
 
 export function shouldReplaceInitialPromptFromLocationState(
@@ -406,7 +435,7 @@ export function RootComposeView() {
     useNavigateToThreadAfterCreatePreference();
 
   const handleSubmit = useCallback(
-    async (request: NewThreadComposerSubmission) => {
+    async (request: NewThreadRequest) => {
       const { sendAt, ...requestFields } = request;
       const thread = await createThread.mutateAsync({
         ...requestFields,
@@ -466,6 +495,7 @@ function RootComposeSurface({
   const isFocusedPane = paneContext?.isFocused ?? true;
   const location = useLocation();
   const navigate = useNavigate();
+  const navigateRoute = useImmediateRouteNavigate();
   const [, setPlacement] = useRootComposePlacement();
   const isPointerCoarse = usePointerCoarse();
   const quickCreateProject = useQuickCreateProjectController();
@@ -498,6 +528,7 @@ function RootComposeSurface({
     parsedEnvironment?.type === "reuse"
       ? parsedEnvironment.environmentId
       : null;
+  const surfaceProjectId = isProjectless ? null : projectId;
   const pluginComposerHost = useMemo(
     () => ({
       ...sharedPluginComposerHost,
@@ -532,11 +563,14 @@ function RootComposeSurface({
   );
 
   const searchInitialPrompt = readInitialPromptFromSearch(location.search);
-  const stateInitialPrompt = readInitialPromptFromLocationState(location.state);
+  const stateInitialPrompt = useMemo(
+    () => readInitialPromptFromLocationState(location.state),
+    [location.state],
+  );
   const searchInitialDraft = useInitialPromptDraft(searchInitialPrompt);
   const stateInitialDraft = useInitialPromptDraft(stateInitialPrompt);
   const setPromptDraft = composerActions.restoreDraft;
-  const restorePromptDraftIfEmpty = promptDraft.restoreIfEmpty;
+  const seedPromptDraftIfEmpty = promptDraft.seedIfEmpty;
 
   useEffect(() => {
     const initialPrompt = readInitialPromptFromSearch(location.search);
@@ -605,13 +639,12 @@ function RootComposeSurface({
     stateInitialDraft,
   ]);
   useEffect(() => {
-    const initialPrompt = readInitialPromptFromLocationState(location.state);
-    if (initialPrompt === null || stateInitialDraft === undefined) return;
+    if (stateInitialPrompt === null || stateInitialDraft === undefined) return;
     const nextDraft = stateInitialDraft;
     if (shouldReplaceInitialPromptFromLocationState(location.state)) {
       setPromptDraft(nextDraft);
     } else {
-      restorePromptDraftIfEmpty(nextDraft);
+      seedPromptDraftIfEmpty(nextDraft);
     }
     void navigate(getRootComposeRoutePath() + location.search, {
       replace: true,
@@ -621,9 +654,10 @@ function RootComposeSurface({
     location.search,
     location.state,
     navigate,
-    restorePromptDraftIfEmpty,
+    seedPromptDraftIfEmpty,
     setPromptDraft,
     stateInitialDraft,
+    stateInitialPrompt,
   ]);
   const shouldFocusPrompt =
     typeof location.state === "object" &&
@@ -636,11 +670,13 @@ function RootComposeSurface({
     return () => window.cancelAnimationFrame(handle);
   }, [focusPromptBox, isPointerCoarse, location.key, shouldFocusPrompt]);
 
+  const { data: recentsNavigation, ...recentsPage } =
+    useCompactSidebarPages(sidebarNavigation);
   const mobileRecentThreads = useMemo(
-    () => buildMobileRecentThreads({ sidebarNavigation }),
-    [sidebarNavigation],
+    () => buildMobileRecentThreads({ sidebarNavigation: recentsNavigation }),
+    [recentsNavigation],
   );
-  const systemProviders = useSystemProviders().data;
+  const systemProviders = useProviderDirectory().data;
   const mobileRecentProvidersById = useMemo(() => {
     const byId = new Map<string, ProviderInfo>();
     for (const provider of systemProviders ?? []) {
@@ -676,6 +712,10 @@ function RootComposeSurface({
       ? selectedProviderCliStatus
       : null;
   const isProviderCliBlocked = blockingProviderCliStatus !== null;
+  useProviderCliStatusRecheckOnFocus({
+    hostId: rootProjectHostId,
+    blocked: isProviderCliBlocked,
+  });
   const selectedProviderCliIssue = useMemo(() => {
     if (blockingProviderCliStatus === null) {
       return null;
@@ -821,8 +861,40 @@ function RootComposeSurface({
     () => setShouldAutoFocusNewTab(false),
     [],
   );
-  const { newThreadPanelActions: rootPanelNewThreadPanelActions } =
-    usePluginSlots();
+  const rootPanelNewThreadPanelActions = usePluginSlotKind(
+    "newThreadPanelActions",
+  );
+  const pluginTabContext = useMemo<PluginTabContext>(
+    () => ({
+      kind: "new-thread",
+      projectId: surfaceProjectId,
+      location:
+        rootPanelTerminalTarget?.kind === "host_path"
+          ? {
+              kind: "host",
+              hostId: rootPanelTerminalTarget.hostId,
+              path: rootPanelTerminalTarget.cwd,
+            }
+          : rootPanelTerminalTarget,
+    }),
+    [rootPanelTerminalTarget, surfaceProjectId],
+  );
+  const registeredTabs = usePluginTabs(pluginTabContext, NO_AWAITED_PLUGINS);
+  const visiblePluginTabs = useMemo(
+    () =>
+      registeredTabs.slots.filter(
+        (slot): slot is PluginActionTabSlot => slot.availability === "action",
+      ),
+    [registeredTabs.slots],
+  );
+  const pluginTabSlots = usePluginSlotKind("tabs");
+  const presentedPluginActions = useMemo(
+    () => [
+      ...pluginTabSlots.filter((slot) => slot.context.kind === "panel"),
+      ...rootPanelNewThreadPanelActions,
+    ],
+    [pluginTabSlots, rootPanelNewThreadPanelActions],
+  );
   const {
     browserTabs,
     activateTab,
@@ -831,6 +903,7 @@ function RootComposeSurface({
     openPluginPanel,
     openTab,
     orderedSecondaryFileTabs,
+    renamePluginDetailTab,
     reopenClosedTab,
     reorderTab,
     selectFileSearchResult,
@@ -843,9 +916,10 @@ function RootComposeSurface({
     onCloseLastTab: secondaryPanelDrawerVisibility.closeDrawer,
     preserveWorkspaceTabsAcrossContexts: true,
     projectHostId: rootProjectHostId,
-    projectId: isProjectless ? null : projectId,
+    projectId: surfaceProjectId,
     storageFiles: rootThreadStorageFiles,
     terminalSessions: loadedTerminalSessions,
+    pluginTabContext,
   });
   const panelBrowser = usePanelBrowser({
     available: isDesktopBrowserAvailable(),
@@ -868,10 +942,17 @@ function RootComposeSurface({
           }),
     [loadedTerminalSessions, orderedSecondaryFileTabs, pendingTerminalIds],
   );
+  const pluginTabPresentations = usePluginTabPresentations(
+    syncedOrderedSecondaryFileTabs,
+    pluginTabContext,
+  );
   const presentPanelTab = usePanelTabPresenter({
     tabs: syncedOrderedSecondaryFileTabs,
     terminalsById,
-    pluginActions: rootPanelNewThreadPanelActions,
+    pluginActions: presentedPluginActions,
+    pluginPresentations: pluginTabPresentations.byTabId,
+    workspaceTags: NO_WORKSPACE_TAGS,
+    onPluginDetailTitleResolved: renamePluginDetailTab,
   });
   useEffect(() => {
     if (!terminalsListLoaded) {
@@ -904,6 +985,7 @@ function RootComposeSurface({
       threadId: rootPanelThreadId,
       environmentId: rootPanelEnvironmentId,
       hostId: rootPanelEnvironment?.hostId ?? null,
+      worktrees: NO_PANEL_FILE_WORKTREES,
     },
   });
   const openLiveFilePreview = panelFiles.openFilePreview;
@@ -941,7 +1023,7 @@ function RootComposeSurface({
   usePluginDetailTabOpener(openPluginDetailTab, isFocusedPane);
   const panelDestinations = useMemo(
     () =>
-      rootPanelNewThreadPanelActions.map((action) =>
+      [...visiblePluginTabs, ...rootPanelNewThreadPanelActions].map((action) =>
         createPanelActionDestination({
           action,
           openPluginPanel: (args) => {
@@ -950,18 +1032,32 @@ function RootComposeSurface({
           },
         }),
       ),
-    [openCompactDrawer, openPluginPanel, rootPanelNewThreadPanelActions],
+    [
+      openCompactDrawer,
+      openPluginPanel,
+      rootPanelNewThreadPanelActions,
+      visiblePluginTabs,
+    ],
   );
   const panel = useAppPanelController({
     activeTabId: isSecondaryPanelOpen ? activeFixedSecondaryTabId : null,
     close: closeWorkspacePanel,
     destinations: panelDestinations,
-    isFocused: isFocusedPane,
   });
-  const rootPluginPanelActions = usePluginNewThreadPanelActions({
-    panel,
-    projectId: isProjectless ? null : projectId,
+  const surfaceHost = useAppNavigationHostRef();
+  const pluginTabActions = usePluginTabActions({
+    hostRef: surfaceHost,
+    context: pluginTabContext,
+    actions: visiblePluginTabs,
   });
+  const newThreadPanelActionEntries = usePluginNewThreadPanelActions({
+    hostRef: surfaceHost,
+    projectId: surfaceProjectId,
+  });
+  const rootPluginPanelActions = useMemo(
+    () => [...pluginTabActions, ...newThreadPanelActionEntries],
+    [newThreadPanelActionEntries, pluginTabActions],
+  );
   const openAttachment = useCallback(
     (attachment: OpenAttachmentRequest) => {
       openTab({ kind: "attachment-file-preview", ...attachment });
@@ -973,12 +1069,11 @@ function RootComposeSurface({
     (resource) => {
       if (resource.kind === "thread") {
         return () =>
-          void navigate(
-            getThreadRoutePath({
-              projectId: resource.projectId ?? projectId,
-              threadId: resource.threadId,
-            }),
-          );
+          openThread({
+            navigate: navigateRoute,
+            projectId: resource.projectId ?? projectId,
+            threadId: resource.threadId,
+          });
       }
       if (resource.kind === "project") {
         return () =>
@@ -1005,6 +1100,17 @@ function RootComposeSurface({
       if (isProjectless) {
         return null;
       }
+      if (isAbsoluteHostPath(resource.path)) {
+        const hostId =
+          rootPanelEnvironmentQuery.data?.hostId ?? rootProjectHostId;
+        if (hostId === null) return null;
+        return () => {
+          openLiveFilePreview({
+            target: { kind: "host", hostId, path: resource.path },
+            location: null,
+          });
+        };
+      }
       if (rootPanelEnvironmentId === null) return null;
       return () => {
         openLiveFilePreview({
@@ -1018,9 +1124,12 @@ function RootComposeSurface({
       };
     },
     [
+      rootPanelEnvironmentQuery.data?.hostId,
+      rootProjectHostId,
       isProjectless,
       openLiveFilePreview,
       navigate,
+      navigateRoute,
       projectId,
       rootPanelEnvironmentId,
       rootPanelThreadId,
@@ -1066,7 +1175,7 @@ function RootComposeSurface({
   );
   const handleSelectFileSearchResult = useCallback(
     (selection: FileSearchSelection) => {
-      selectFileSearchResult(selection);
+      selectFileSearchResult(selection, null);
       openCompactDrawer();
     },
     [openCompactDrawer, selectFileSearchResult],
@@ -1186,6 +1295,7 @@ function RootComposeSurface({
         pane={pane}
         primaryHostId={primaryHostId}
         pluginActions={rootPluginPanelActions}
+        pluginTabContext={pluginTabContext}
         projectSources={projectSources}
         projects={projects}
         rootPanelEnvironmentId={rootPanelEnvironmentId}
@@ -1217,6 +1327,7 @@ function RootComposeSurface({
       rootPanelThreadId,
       rootPanelTerminalTarget,
       rootPluginPanelActions,
+      pluginTabContext,
       rootProjectHostId,
       shouldAutoFocusNewTab,
       terminals.autoFocusTerminalId,
@@ -1252,16 +1363,6 @@ function RootComposeSurface({
       syncedOrderedSecondaryFileTabs,
       terminals,
     ],
-  );
-  const rootPanelMetadataContent = useMemo(
-    () => (
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-4 pt-1">
-        <EmptyStatePanel className="rounded-lg">
-          No thread details available.
-        </EmptyStatePanel>
-      </div>
-    ),
-    [],
   );
   const handleOpenFilePreview = useCallback(
     (relativePath: string) => {
@@ -1327,9 +1428,20 @@ function RootComposeSurface({
     },
     [parsedEnvironment, setEnvironmentSelectionValue],
   );
+  const [nativeShellHandshake] = useState(
+    () => getNativeShell()?.handshake ?? null,
+  );
+  const deviceSignInAvailable =
+    useSystemConfig().data?.experiments.serverRoutes === true;
+  const mobileApp = useMemo(
+    () => mobileAppInstall(nativeShellHandshake, deviceSignInAvailable),
+    [nativeShellHandshake, deviceSignInAvailable],
+  );
   const promptBanner = useMemo(() => {
     if (blockingProviderCliStatus === null) {
-      return null;
+      return mobileApp?.updateNeeded === true ? (
+        <MobileAppUpdateBanner install={mobileApp} />
+      ) : null;
     }
     return (
       <ProviderCliBanner
@@ -1353,6 +1465,7 @@ function RootComposeSurface({
     );
   }, [
     blockingProviderCliStatus,
+    mobileApp,
     rootProjectHostId,
     handleRunProviderCliAction,
     queuedJobKeys,
@@ -1421,7 +1534,11 @@ function RootComposeSurface({
       <PluginComposerHostProvider value={pluginComposerHost}>
         <AttachmentOpenerContext.Provider value={openAttachment}>
           <UrlOpenRoutingProvider openInAppBrowser={openBrowser}>
-            <AppNavigationHostProvider capabilities={appNavigationCapabilities}>
+            <AppNavigationSurfaceProvider
+              capabilities={appNavigationCapabilities}
+              isFocused={isFocusedPane}
+            >
+              <AppNavigationHostCapture hostRef={surfaceHost} />
               <AppPanelTabsPublisher
                 publish={panel.publishTabs}
                 activeTabId={activeFixedSecondaryTabId}
@@ -1430,6 +1547,8 @@ function RootComposeSurface({
                 isOpen={isSecondaryPanelOpen}
                 tabs={panelTabs}
               />
+              {registeredTabs.observers}
+              {pluginTabPresentations.observers}
               <RootComposeSecondaryContent
                 contentClassName={
                   ROOT_COMPOSE_SIDEBAR_ACTION_ALIGNED_TOP_PADDING_CLASS
@@ -1438,6 +1557,7 @@ function RootComposeSurface({
                 compactScrollContent={
                   <RootComposeMobileRecents
                     highlightedThreadId={lastCreatedThreadId}
+                    page={recentsPage}
                     projectNamesById={mobileRecentProjectNamesById}
                     providersById={mobileRecentProvidersById}
                     showCreatingRow={isSubmitting}
@@ -1446,10 +1566,10 @@ function RootComposeSurface({
                 }
                 isSecondaryPanelOpen={isSecondaryPanelOpen}
                 onToggleSecondaryPanel={handleToggleSecondaryPanel}
+                projectId={surfaceProjectId}
                 secondaryPanel={{
                   activeTab: activeFixedSecondaryTab,
                   environmentId: rootPanelEnvironmentId ?? undefined,
-                  metadataContent: rootPanelMetadataContent,
                   workspaceRootPath:
                     rootPanelEnvironment?.path ??
                     (rootPanelTerminalTarget?.kind === "host_path"
@@ -1472,7 +1592,7 @@ function RootComposeSurface({
               >
                 {promptBox}
               </RootComposeSecondaryContent>
-            </AppNavigationHostProvider>
+            </AppNavigationSurfaceProvider>
           </UrlOpenRoutingProvider>
         </AttachmentOpenerContext.Provider>
       </PluginComposerHostProvider>

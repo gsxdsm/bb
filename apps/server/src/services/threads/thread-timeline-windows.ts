@@ -1,5 +1,6 @@
 import { performance } from "node:perf_hooks";
 import {
+  MAX_INLINE_OUTPUT_CHARS,
   getAppSettings,
   getLatestThreadSequence,
   getThread,
@@ -24,6 +25,8 @@ import type { ThreadTimelineSubscriber } from "../../ws/hub.js";
 import { observeTimelinePushTrace } from "../system/turn-trace.js";
 import {
   buildThreadTimelineWithProfile,
+  type BuildThreadTimelineOptions,
+  type ThreadTimelineWindow,
   resolveThreadTimelineSurface,
   THREAD_TIMELINE_DEFAULT_SEGMENT_LIMIT,
   THREAD_TIMELINE_SEGMENT_LIMIT_MAX,
@@ -32,24 +35,21 @@ import { createSlowThreadTimelineBuildLogger } from "./timeline-build-log.js";
 import {
   buildThreadTimelineCacheKey,
   buildThreadTimelineCacheRevision,
-  createThreadTimelineCache,
+  createThreadTimelineWindowCache,
 } from "./timeline-cache.js";
 import { forgetTimelineGroupingContexts } from "./timeline-context-order.js";
 import { forgetTimelineProjectionFolds } from "./timeline-projection-fold.js";
 import { forgetLatestTimelineSelections } from "./timeline-selection-memo.js";
+import { readKeptTimelinePage } from "./stored-timeline-pages.js";
 import { createTimelineServedWindowsCache } from "./timeline-served-windows-cache.js";
 import { timelineRowHash, timelineWindowTag } from "./timeline-window-tag.js";
 import { resolveThreadHeadStateOptions } from "./thread-head-state.js";
 import { reuseUnchangedTimelineWindowParts } from "./timeline-window-reuse.js";
-import {
-  DEFAULT_MAX_INLINE_OUTPUT_CHARS,
-  shortenTimelineResponseOutputs,
-} from "./timeline-output-shortening.js";
 import type { ThreadTimelinePageRequest } from "./timeline-pagination.js";
 
 type ThreadTimelineWindowDeps = Pick<
   AppDeps,
-  "config" | "db" | "hub" | "logger" | "providerRegistry"
+  "config" | "db" | "hub" | "logger" | "providerRegistry" | "storedTimelines"
 >;
 
 export interface ThreadTimelineWindowRequest {
@@ -59,6 +59,11 @@ export interface ThreadTimelineWindowRequest {
 }
 
 const MAX_PUSH_PAUSE_MS = 1_000;
+
+interface BuiltThreadTimelinePage {
+  expiresAt: number | null;
+  response: ThreadTimelineWindow;
+}
 
 interface TimelinePush {
   signal: ThreadTimelineSignal;
@@ -115,7 +120,7 @@ function latestWindowKey(
 export function createThreadTimelineWindows(
   deps: ThreadTimelineWindowDeps,
 ): ThreadTimelineWindows {
-  const timelineCache = createThreadTimelineCache();
+  const timelineCache = createThreadTimelineWindowCache();
   const servedWindows = createTimelineServedWindowsCache({
     subscriberTags: (threadId) => deps.hub.listThreadTimelineTags(threadId),
   });
@@ -152,19 +157,19 @@ export function createThreadTimelineWindows(
       includeClearedContextHistory,
       includeDiagnosticOperations,
       includeNestedRows: request.includeNestedRows,
-      maxInlineOutputChars: DEFAULT_MAX_INLINE_OUTPUT_CHARS,
+      maxInlineOutputChars: MAX_INLINE_OUTPUT_CHARS,
       providerDisplayName,
       summarizeShellCommands: settings.summarizeShellCommands,
     };
-    return timelineCache.getOrBuild(
-      thread.id,
-      buildThreadTimelineCacheKey({
+    return timelineCache.getOrBuild({
+      threadId: thread.id,
+      slot: buildThreadTimelineCacheKey({
         threadId: thread.id,
         page: request.page,
         deferContent: request.deferContent,
         includeNestedRows: request.includeNestedRows,
       }),
-      buildThreadTimelineCacheRevision({
+      revision: buildThreadTimelineCacheRevision({
         maxSeq,
         page: request.page,
         rewriteGeneration: getThreadEventRewriteGeneration(thread.id),
@@ -172,32 +177,44 @@ export function createThreadTimelineWindows(
         surface: resolveThreadTimelineSurface(deps.db, thread, surfaceOptions)
           .cacheKey,
       }),
-      (previous) => {
-        const {
-          cost,
-          expiresAt,
-          profile,
-          response: built,
-        } = buildThreadTimelineWithProfile(deps.db, thread, {
+      build: (previous) => {
+        const options = {
           ...surfaceOptions,
           eventBudget: deps.config.featureFlags.timelineWindowEventBudget,
           maxSeq,
           page: request.page,
-        });
-        slowTimelineBuildLogger.log({ cost, profile, threadId: thread.id });
-        const window = reuseUnchangedTimelineWindowParts(
-          shortenTimelineResponseOutputs(built, {
-            maxInlineOutputChars: DEFAULT_MAX_INLINE_OUTPUT_CHARS,
-            preview: !request.includeNestedRows,
-          }),
-          previous,
-        );
+        };
+        const { expiresAt, response } =
+          readKeptPage(thread, request, options) ?? buildPage(thread, options);
+        const window = reuseUnchangedTimelineWindowParts(response, previous);
         return {
           expiresAt,
-          response: { ...window, tag: timelineWindowTag(window) },
+          value: { ...window, tag: timelineWindowTag(window) },
         };
       },
-    );
+    });
+  }
+
+  function readKeptPage(
+    thread: Thread,
+    request: ThreadTimelineWindowRequest,
+    options: BuildThreadTimelineOptions,
+  ): BuiltThreadTimelinePage | null {
+    return request.deferContent && !request.includeNestedRows
+      ? deps.storedTimelines.answer(thread, (source) =>
+          readKeptTimelinePage(deps.db, thread, options, source),
+        )
+      : null;
+  }
+
+  function buildPage(
+    thread: Thread,
+    options: BuildThreadTimelineOptions,
+  ): BuiltThreadTimelinePage {
+    const { cost, expiresAt, profile, response } =
+      buildThreadTimelineWithProfile(deps.db, thread, options);
+    slowTimelineBuildLogger.log({ cost, profile, threadId: thread.id });
+    return { expiresAt, response };
   }
 
   function pushTarget(

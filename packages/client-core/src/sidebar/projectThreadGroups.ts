@@ -1,4 +1,5 @@
 import type { ThreadListEntry } from "@bb/domain";
+import { isSidebarProjectThread } from "./sidebar-project-thread.js";
 
 export interface ProjectThreadNode {
   thread: ThreadListEntry;
@@ -12,20 +13,6 @@ export type ThreadComparator = (
   left: ThreadListEntry,
   right: ThreadListEntry,
 ) => number;
-
-type SidebarProjectThreadShape = Pick<
-  ThreadListEntry,
-  "originKind" | "visibility"
->;
-
-interface BuildThreadNodeArgs {
-  ancestorThreadIds: ReadonlySet<string>;
-  childrenByParentId: ReadonlyMap<string, readonly ThreadListEntry[]>;
-  compareThreads: ThreadComparator;
-  depth: number;
-  thread: ThreadListEntry;
-  visitedThreadIds: Set<string>;
-}
 
 function getNodeAndDescendantThreads(
   node: ProjectThreadNode,
@@ -49,39 +36,6 @@ function buildSortedItems(
 ): ProjectThreadItem[] {
   nodes.sort((left, right) => compareThreads(left.thread, right.thread));
   return nodes.map(buildThreadItem);
-}
-
-function buildThreadNode({
-  ancestorThreadIds,
-  childrenByParentId,
-  compareThreads,
-  depth,
-  thread,
-  visitedThreadIds,
-}: BuildThreadNodeArgs): ProjectThreadNode {
-  visitedThreadIds.add(thread.id);
-  const nextAncestorThreadIds = new Set(ancestorThreadIds);
-  nextAncestorThreadIds.add(thread.id);
-  const childNodes: ProjectThreadNode[] = [];
-
-  for (const childThread of childrenByParentId.get(thread.id) ?? []) {
-    if (nextAncestorThreadIds.has(childThread.id)) continue;
-    if (visitedThreadIds.has(childThread.id)) continue;
-
-    childNodes.push(
-      buildThreadNode({
-        ancestorThreadIds: nextAncestorThreadIds,
-        childrenByParentId,
-        compareThreads,
-        depth: depth + 1,
-        thread: childThread,
-        visitedThreadIds,
-      }),
-    );
-  }
-
-  const children = buildSortedItems(childNodes, compareThreads);
-  return { thread, children, depth };
 }
 
 function isRootThread(
@@ -115,44 +69,35 @@ export function buildChronologicalThreadList(
   }
 
   const visitedThreadIds = new Set<string>();
-  const rootNodes: ProjectThreadNode[] = [];
 
+  function buildThreadNode(
+    thread: ThreadListEntry,
+    depth: number,
+  ): ProjectThreadNode {
+    visitedThreadIds.add(thread.id);
+    const childNodes: ProjectThreadNode[] = [];
+    for (const child of childrenByParentId.get(thread.id) ?? []) {
+      if (visitedThreadIds.has(child.id)) continue;
+      childNodes.push(buildThreadNode(child, depth + 1));
+    }
+    return {
+      thread,
+      children: buildSortedItems(childNodes, compareThreads),
+      depth,
+    };
+  }
+
+  const rootNodes: ProjectThreadNode[] = [];
   for (const thread of projectThreads) {
     if (!isRootThread(thread, projectThreadIds)) continue;
     if (visitedThreadIds.has(thread.id)) continue;
-
-    rootNodes.push(
-      buildThreadNode({
-        ancestorThreadIds: new Set(),
-        childrenByParentId,
-        compareThreads,
-        depth: 0,
-        thread,
-        visitedThreadIds,
-      }),
-    );
+    rootNodes.push(buildThreadNode(thread, 0));
   }
 
   for (const thread of projectThreads) {
     if (visitedThreadIds.has(thread.id)) continue;
-
-    rootNodes.push(
-      buildThreadNode({
-        ancestorThreadIds: new Set(),
-        childrenByParentId,
-        compareThreads,
-        depth: 0,
-        thread,
-        visitedThreadIds,
-      }),
-    );
+    rootNodes.push(buildThreadNode(thread, 0));
   }
 
   return buildSortedItems(rootNodes, compareThreads);
-}
-
-export function isSidebarProjectThread(
-  thread: SidebarProjectThreadShape,
-): boolean {
-  return thread.visibility !== "hidden";
 }

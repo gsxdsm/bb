@@ -7,8 +7,6 @@ import {
 } from "@bb/domain";
 import {
   appShortcutMatchesQuery,
-  formatAppShortcut,
-  formatAppShortcutAria,
   matchesAppCommandContext,
 } from "./app-keybindings";
 
@@ -40,6 +38,8 @@ const CONTEXT: AppCommandContext = {
   questionOpen: false,
   questionFocus: false,
   promptAvailable: false,
+  pluginPage: false,
+  settingsPage: false,
   splitActive: false,
   webSurface: false,
   macPlatform: false,
@@ -228,24 +228,51 @@ describe("app keybindings", () => {
         none: ["editableFocus", "terminalFocus"],
       },
     };
-    expect(matchesAppCommandContext(binding, CONTEXT)).toBe(true);
+    expect(matchesAppCommandContext(binding, CONTEXT, null)).toBe(true);
     expect(
-      matchesAppCommandContext(binding, { ...CONTEXT, editableFocus: true }),
+      matchesAppCommandContext(
+        binding,
+        { ...CONTEXT, editableFocus: true },
+        null,
+      ),
     ).toBe(false);
     expect(
-      matchesAppCommandContext(binding, { ...CONTEXT, mainSurface: false }),
+      matchesAppCommandContext(
+        binding,
+        { ...CONTEXT, mainSurface: false },
+        null,
+      ),
     ).toBe(false);
   });
 
-  it("formats platform-specific shortcut labels", () => {
-    expect(formatAppShortcut(MOD_N, "MacIntel")).toBe("⌘ N");
-    expect(formatAppShortcut(MOD_N, "Win32")).toBe("Ctrl + N");
-    expect(formatAppShortcutAria(MOD_N, "MacIntel")).toBe("Meta+N");
-    expect(formatAppShortcutAria(MOD_N, "Win32")).toBe("Control+N");
-
-    expect(formatAppShortcut(ALT_P, "MacIntel")).toBe("⌥ P");
-    expect(formatAppShortcut(ALT_P, "Win32")).toBe("Alt + P");
-    expect(formatAppShortcutAria(ALT_P, "MacIntel")).toBe("Alt+P");
+  it("scopes a plugin page binding to the focused page of the command's own plugin", () => {
+    const binding: AppKeybinding = {
+      command: "plugin:tasks/new-task",
+      desktopOnly: false,
+      shortcut: { ...MOD_N, key: "c", mod: false },
+      when: {
+        all: ["mainSurface", "pluginPage"],
+        none: ["modalOpen", "editableFocus"],
+      },
+    };
+    expect(matchesAppCommandContext(binding, CONTEXT, "tasks")).toBe(true);
+    expect(matchesAppCommandContext(binding, CONTEXT, null)).toBe(false);
+    expect(matchesAppCommandContext(binding, CONTEXT, "docs")).toBe(false);
+    expect(matchesAppCommandContext(binding, CONTEXT, "task")).toBe(false);
+    expect(
+      matchesAppCommandContext(
+        binding,
+        { ...CONTEXT, editableFocus: true },
+        "tasks",
+      ),
+    ).toBe(false);
+    expect(
+      matchesAppCommandContext(
+        binding,
+        { ...CONTEXT, modalOpen: true },
+        "tasks",
+      ),
+    ).toBe(false);
   });
 
   it("matches search queries against shortcut keys and modifiers", () => {
@@ -283,22 +310,6 @@ describe("app keybindings", () => {
     expect(appShortcutMatchesQuery(modShiftO, "Win32", "ctrl o")).toBe(true);
     expect(appShortcutMatchesQuery(modShiftO, "Win32", "ctrl+shift+p")).toBe(
       false,
-    );
-  });
-
-  it("formats arrow keys as arrow glyphs", () => {
-    const shortcut: AppShortcut = {
-      key: "ArrowLeft",
-      mod: true,
-      meta: false,
-      control: true,
-      alt: false,
-      shift: false,
-    };
-    expect(formatAppShortcut(shortcut, "MacIntel")).toBe("⌃ ⌘ ←");
-    expect(formatAppShortcut(shortcut, "Win32")).toBe("Ctrl + ←");
-    expect(formatAppShortcutAria(shortcut, "MacIntel")).toBe(
-      "Control+Meta+ArrowLeft",
     );
   });
 });

@@ -1,9 +1,8 @@
 // @vitest-environment jsdom
-import { makePanelController } from "../fixtures.js";
+
 import { useEffect, useState } from "react";
-import { cleanup, fireEvent, render, within } from "@testing-library/react";
+import { cleanup, fireEvent, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { z } from "zod";
 import type {
   PluginAppSlots,
   PluginComposerApi,
@@ -18,15 +17,12 @@ import {
   mountPluginContentScripts,
   renderSlot,
 } from "../app.js";
-import { defineRpcContract } from "../../rpc-contract.js";
 
 installTestPluginRuntime();
 const {
   definePluginApp,
   experimental_FileLink: FileLink,
   UrlLink: UrlLink,
-  experimental_ProviderModelPicker: ProviderModelPicker,
-  experimental_PermissionModePicker: PermissionModePicker,
   experimental_useAppPanel,
   experimental_useFixedTabTarget,
   ThreadChat,
@@ -37,58 +33,8 @@ const {
   useRealtime,
   useRealtimeConnectionState,
   useRpc,
-  useSdk,
   experimental_copyToClipboard,
-  experimental_useSidebarNavigation,
-  experimental_useSidebarNavigationSplit,
-  experimental_SidebarNavigationIcon: SidebarNavigationIcon,
 } = await import("../../app.js");
-
-function SdkProbe() {
-  const sdk = useSdk();
-  const [sectionId, setSectionId] = useState<string | null>(null);
-  const [queuedId, setQueuedId] = useState<string | null>(null);
-  const [failure, setFailure] = useState<string | null>(null);
-  return (
-    <div>
-      <button
-        onClick={() => {
-          void sdk.threadSections
-            .create({ name: "Later" })
-            .then((section) => setSectionId(section.id));
-        }}
-      >
-        Create section
-      </button>
-      <button
-        onClick={() => {
-          try {
-            void sdk.threads.pin({ threadId: "thr_1" });
-          } catch (error) {
-            setFailure(error instanceof Error ? error.message : String(error));
-          }
-        }}
-      >
-        Pin without a fake
-      </button>
-      <button
-        onClick={() => {
-          void sdk.threads.queuedMessages
-            .create({
-              threadId: "thr_1",
-              input: [{ type: "text", text: "hi", mentions: [] }],
-            })
-            .then((queued) => setQueuedId(queued.id));
-        }}
-      >
-        Queue nested
-      </button>
-      {sectionId ? <output>created {sectionId}</output> : null}
-      {queuedId ? <output>queued {queuedId}</output> : null}
-      {failure ? <output>{failure}</output> : null}
-    </div>
-  );
-}
 
 type TestTaskTarget = {
   kind: "task";
@@ -148,116 +94,9 @@ function FixedTabProbe() {
   );
 }
 
-const typedRpcContract = defineRpcContract({
-  getItem: {
-    input: z.object({ id: z.string() }),
-    output: z.object({ title: z.string() }),
-  },
-});
-
-function TypedRpcPanel() {
-  const rpc = useRpc<typeof typedRpcContract>();
-  const [title, setTitle] = useState("Loading typed RPC…");
-  useEffect(() => {
-    void rpc.call("getItem", { id: "item-1" }).then((result) => {
-      const exactTitle: string = result.title;
-      setTitle(exactTitle);
-    });
-  }, [rpc]);
-  return <div>{title}</div>;
-}
-
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
-});
-
-describe("experimental_ProviderModelPicker test runtime", () => {
-  it("applies all execution edits as one controlled value", () => {
-    const onChange = vi.fn();
-    const view = () => (
-      <ProviderModelPicker
-        value={{
-          providerId: "codex",
-          model: "gpt-5.5",
-          reasoningLevel: "medium",
-          serviceTier: "default",
-        }}
-        onChange={onChange}
-        routing={{ kind: "host", hostId: "host-test" }}
-        align="end"
-      />
-    );
-    const picker = render(view());
-
-    fireEvent.change(picker.getByRole("textbox", { name: "Provider ID" }), {
-      target: { value: "claude-code" },
-    });
-    picker.rerender(view());
-    fireEvent.change(picker.getByRole("textbox", { name: "Model" }), {
-      target: { value: "claude-opus-4-7" },
-    });
-    fireEvent.change(picker.getByRole("textbox", { name: "Reasoning level" }), {
-      target: { value: "xhigh" },
-    });
-    fireEvent.change(picker.getByRole("combobox", { name: "Service tier" }), {
-      target: { value: "fast" },
-    });
-    expect(onChange).not.toHaveBeenCalled();
-
-    fireEvent.click(
-      picker.getByRole("button", { name: "Apply execution selection" }),
-    );
-    expect(onChange).toHaveBeenCalledWith({
-      providerId: "claude-code",
-      model: "claude-opus-4-7",
-      reasoningLevel: "xhigh",
-      serviceTier: "fast",
-    });
-    expect(
-      picker.getByTestId("bb-provider-model-picker").dataset.routingKind,
-    ).toBe("host");
-    expect(
-      picker.getByTestId("bb-provider-model-picker").dataset.routingId,
-    ).toBe("host-test");
-    expect(picker.getByTestId("bb-provider-model-picker").dataset.align).toBe(
-      "end",
-    );
-  });
-});
-
-describe("experimental_PermissionModePicker test runtime", () => {
-  it("exposes the controlled mode, provider, and routing", () => {
-    const onChange = vi.fn();
-    const picker = render(
-      <PermissionModePicker
-        providerId="codex"
-        value="auto"
-        onChange={onChange}
-        routing={{ kind: "environment", environmentId: "env-test" }}
-        align="start"
-      />,
-    );
-
-    fireEvent.change(
-      picker.getByRole("combobox", { name: "Permission mode" }),
-      { target: { value: "full" } },
-    );
-
-    expect(onChange).toHaveBeenCalledWith("full");
-    expect(
-      picker.getByTestId("bb-permission-mode-picker").dataset.providerId,
-    ).toBe("codex");
-    expect(
-      picker.getByTestId("bb-permission-mode-picker").dataset.routingKind,
-    ).toBe("environment");
-    expect(
-      picker.getByTestId("bb-permission-mode-picker").dataset.routingId,
-    ).toBe("env-test");
-    expect(picker.getByTestId("bb-permission-mode-picker").dataset.align).toBe(
-      "start",
-    );
-  });
 });
 
 function Panel({ subPath }: PluginNavPanelProps) {
@@ -307,30 +146,6 @@ function UrlNavigationProbe() {
         onClick={() => navigate.openUrl("https://example.com/imperative")}
       >
         Open imperatively
-      </button>
-    </div>
-  );
-}
-
-const fileIntent = {
-  target: {
-    kind: "workspace" as const,
-    environmentId: "env_42",
-    path: "src/example.ts",
-  },
-  location: { kind: "line" as const, line: 12, column: 4 },
-};
-
-function FileNavigationProbe() {
-  const navigate = useBbNavigate();
-  return (
-    <div>
-      <FileLink {...fileIntent}>Open file</FileLink>
-      <button
-        type="button"
-        onClick={() => navigate.experimental_openFileExternally(fileIntent)}
-      >
-        Open file externally
       </button>
     </div>
   );
@@ -474,15 +289,17 @@ function ThreadChatPage({ subPath }: PluginNavPanelProps) {
       focusRequest={2}
       className="demo-chat"
       leadingContent={<div>Replying to something earlier</div>}
-      messageActions={[
+      experimental_messageActions={[
         {
           id: "send-to-main",
           title: "Send to main thread",
           icon: "ArrowTurnBackward",
-          roles: ["assistant"],
-          run: (message) => {
-            messageActionRuns.push(message);
-          },
+          experimental_item: ({ message }) => ({
+            label: "Send to main thread",
+            run: () => {
+              messageActionRuns.push(message);
+            },
+          }),
         },
       ]}
     />
@@ -850,28 +667,6 @@ describe("loadPluginApp", () => {
     warn.mockRestore();
   });
 
-  it("can omit the experimental thread-row status API for compatibility tests", async () => {
-    let setterWasAvailable = true;
-    const captured = await loadPluginApp(
-      definePluginApp((builder) => {
-        builder.contentScripts.register({
-          id: "compatibility",
-          mount({ experimental_setThreadRowStatus }) {
-            setterWasAvailable = experimental_setThreadRowStatus !== undefined;
-          },
-        });
-      }),
-    );
-
-    const mounted = await mountPluginContentScripts(captured, {
-      pluginId: "prompt-shaper",
-      omitExperimentalThreadRowStatus: true,
-    });
-    expect(setterWasAvailable).toBe(false);
-    expect(mounted.inspection.threadRowStatusCalls).toEqual([]);
-    await mounted.lifecycle.dispose();
-  });
-
   it("rolls back earlier content scripts when a later mount rejects", async () => {
     const events: string[] = [];
     const captured = await loadPluginApp(
@@ -1002,86 +797,81 @@ describe("loadPluginApp", () => {
     );
   });
 
-  it("captures a nav panel experimental badge hook", async () => {
-    function useBadge() {
-      return { count: 12, label: "12 open tasks" };
-    }
-    const captured = await loadPluginApp(
-      definePluginApp((builder) => {
-        (
-          Reflect.get(builder.slots, "navPanel") as (
-            registration: unknown,
-          ) => void
-        )({
-          id: "tasks",
-          title: "Tasks",
-          icon: "ListTodo",
-          path: "tasks",
-          component: Panel,
-          experimental_useBadge: useBadge,
-        });
-      }),
-    );
-
-    expect(captured.navPanels[0]?.experimental_useBadge).toBe(useBadge);
+  it.each([
+    ["fixed", { onClose: () => undefined }, "onClose requires action"],
+    ["action", { usePresentation: "Title" }, "usePresentation must be"],
+    ["fixed", { launcher: {} }, "launcher requires action"],
+    ["action", { launcher: { command: "Not an id" } }, "must match"],
+    ["fixed", { context: { kind: "panel" } }, "a panel tab requires action"],
+  ])("rejects a %s tab with %o", async (availability, members, message) => {
+    await expect(
+      loadPluginApp(
+        definePluginApp((builder) => {
+          builder.slots.experimental_tab({
+            id: "details",
+            title: "Details",
+            icon: "Info",
+            context: { kind: "thread" },
+            availability,
+            component: Panel,
+            ...members,
+          } as never);
+        }),
+      ),
+    ).rejects.toThrow(message);
   });
 
-  it("validates and captures nav panel fixed tabs", async () => {
-    function Navigation({ subPath }: PluginNavPanelProps) {
-      return <span>{subPath}</span>;
-    }
-    const targetContract = {
-      validate(
-        value: import("../../json-value.js").JsonValue,
-      ): value is TestTaskTarget {
-        return (
-          typeof value === "object" &&
-          value !== null &&
-          !Array.isArray(value) &&
-          value.kind === "task" &&
-          typeof value.taskId === "string"
-        );
-      },
-    };
-    const captured = await loadPluginApp(
-      definePluginApp((builder) => {
-        (
-          Reflect.get(builder.slots, "navPanel") as (
-            registration: unknown,
-          ) => void
-        )({
-          id: "tasks",
-          title: "Tasks",
-          icon: "ListTodo",
-          path: "tasks",
-          component: Panel,
-          fixedTabs: [
-            {
-              panelId: "tasks",
-              id: "navigation",
-              title: "Navigation",
-              icon: "PanelRight",
-              component: Navigation,
-              layout: "flush",
-              experimental_target: targetContract,
-            },
-          ],
-        });
-      }),
-    );
-
-    expect(captured.navPanels[0]?.fixedTabs).toEqual([
-      {
-        panelId: "tasks",
-        id: "navigation",
-        title: "Navigation",
-        icon: "PanelRight",
-        component: Navigation,
-        layout: "flush",
-        experimental_target: targetContract,
-      },
-    ]);
+  it("rejects a thread tab with the id of a tab for every side panel", async () => {
+    const tab = {
+      id: "details",
+      title: "Details",
+      icon: "Info",
+      availability: "action",
+      component: () => null,
+    } as const;
+    await expect(
+      loadPluginApp(
+        definePluginApp((builder) => {
+          builder.slots.experimental_tab({
+            ...tab,
+            context: { kind: "panel" },
+          });
+          builder.slots.experimental_tab({
+            ...tab,
+            context: { kind: "thread" },
+          });
+        }),
+      ),
+    ).rejects.toThrow('"details" is already the id of an action tab');
   });
+
+  it.each([true, false])(
+    "rejects a New thread action with the id of a tab for every side panel (tab first: %s)",
+    async (tabFirst) => {
+      const common = {
+        id: "details",
+        title: "Details",
+        icon: "Info",
+        component: () => null,
+      } as const;
+      await expect(
+        loadPluginApp(
+          definePluginApp((builder) => {
+            const add = [
+              () =>
+                builder.slots.experimental_tab({
+                  ...common,
+                  context: { kind: "panel" },
+                  availability: "action",
+                }),
+              () => builder.slots.experimental_newThreadPanelAction(common),
+            ];
+            for (const run of tabFirst ? add : add.reverse()) run();
+          }),
+        ),
+      ).rejects.toThrow('"details" is already the id of an action tab');
+    },
+  );
 
   it.each([
     ["missing owner", {}, 1],
@@ -1124,22 +914,6 @@ describe("loadPluginApp", () => {
         });
     },
   );
-
-  it("captures messageDirective registrations", () => {
-    expect(app.messageDirectives).toEqual([
-      { id: "inline-vis", component: InlineVis },
-    ]);
-  });
-
-  it("captures composer customizations", () => {
-    expect(app.composerCustomizations).toEqual([
-      {
-        id: "improve-prompt",
-        scopes: ["thread", "new-thread"],
-        actions: [{ id: "improve", component: ComposerProbe }],
-      },
-    ]);
-  });
 
   it("mirrors host isolation for malformed composer regions and duplicate entries", async () => {
     const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -1349,15 +1123,12 @@ describe("loadPluginApp", () => {
     await expect(
       loadPluginApp(
         definePluginApp((builder) => {
-          builder.slots.messageAction({
-            id: "no-run",
-            title: "No run",
-            // @ts-expect-error deliberately invalid: run is required
-            run: undefined,
-          });
+          builder.slots.messageAction({ id: "no-run", title: "No run" });
         }),
       ),
-    ).rejects.toThrow('slots.messageAction: "run" must be a function');
+    ).rejects.toThrow(
+      'slots.messageAction: needs "experimental_item" and/or "experimental_selectionItem", or "run" alone',
+    );
     await expect(
       loadPluginApp(
         definePluginApp((builder) => {
@@ -1471,13 +1242,13 @@ describe("loadPluginApp", () => {
       definePluginApp((builder) => {
         builder.slots.experimental_providerIcon({
           providerKind: "agent",
-          providerId: "acp-cursor",
+          providerId: "acp-grok",
           icon: () => null,
         });
       }),
     );
     expect(captured.providerIcons).toHaveLength(1);
-    expect(captured.providerIcons[0]?.providerId).toBe("acp-cursor");
+    expect(captured.providerIcons[0]?.providerId).toBe("acp-grok");
     await expect(
       loadPluginApp(
         definePluginApp((builder) => {
@@ -1510,135 +1281,9 @@ describe("loadPluginApp", () => {
       'slots.experimental_providerIcon: duplicate id "agent:codex"',
     );
   });
-
-  it("invokes a captured messageAction run with a plugin-authored context", async () => {
-    const experimental_panel = makePanelController({
-      openTab: () => true,
-      toggleTab: () => true,
-      close: () => true,
-    });
-    await app.messageActions[0]!.run({
-      threadId: "thr_main",
-      message: {
-        id: "msg_1",
-        threadId: "thr_main",
-        role: "assistant",
-        text: "An answer.",
-        sourceSeqEnd: 12,
-        experimental_messageSeq: 12,
-      },
-      selectedText: "answer",
-      experimental_panel,
-      composer: null,
-    });
-    expect(messageActionRuns).toHaveLength(1);
-    expect(messageActionRuns[0]).toMatchObject({
-      threadId: "thr_main",
-      selectedText: "answer",
-    });
-  });
-
-  it("renders the ThreadChat stub with recorded props inside a slot", () => {
-    const chatPanel = app.navPanels.find((panel) => panel.id === "chat")!;
-    const slot = renderSlot(chatPanel, { subPath: "thr_42" });
-    const stub = slot.getByTestId("bb-thread-chat");
-    expect(stub.getAttribute("data-thread-id")).toBe("thr_42");
-    expect(stub.getAttribute("data-variant")).toBe("compact");
-    expect(stub.getAttribute("data-layout")).toBe("document");
-    expect(stub.getAttribute("data-focus-request")).toBe("2");
-    expect(stub.getAttribute("data-message-actions")).toBe("send-to-main");
-    expect(stub.className).toBe("demo-chat");
-  });
-
-  it("renders leadingContent and drives messageActions through the stub", () => {
-    const chatPanel = app.navPanels.find((panel) => panel.id === "chat")!;
-    const slot = renderSlot(chatPanel, { subPath: "thr_42" });
-    expect(
-      slot.getByTestId("bb-thread-chat-leading-content").textContent,
-    ).toContain("Replying to something earlier");
-
-    const action = slot.getByTestId("bb-thread-chat-action-send-to-main");
-    expect(action.getAttribute("data-roles")).toBe("assistant");
-    fireEvent.click(action);
-    expect(messageActionRuns).toEqual([
-      {
-        id: "test-message",
-        threadId: "thr_42",
-        role: "assistant",
-        text: "test message text",
-        sourceSeqEnd: 1,
-        experimental_messageSeq: 1,
-      },
-    ]);
-  });
-});
-
-describe("typed rpc test runtime", () => {
-  it("preserves contract method, input, and result types while recording calls", async () => {
-    const slot = renderSlot<PluginNavPanelProps, typeof typedRpcContract>(
-      { component: TypedRpcPanel },
-      { subPath: "" },
-      {
-        rpc: {
-          getItem(input) {
-            return { title: `Item ${input.id}` };
-          },
-        },
-      },
-    );
-    await slot.findByText("Item item-1");
-    expect(slot.rpcCalls).toEqual([
-      { method: "getItem", input: { id: "item-1" } },
-    ]);
-  });
 });
 
 describe("renderSlot", () => {
-  it("serves useSdk() from per-area fakes, records calls, and throws for a missing method", async () => {
-    const slot = renderSlot(
-      { component: SdkProbe },
-      {},
-      {
-        sdk: {
-          threadSections: {
-            create: async ({ name }) => ({
-              id: "sec_1",
-              name,
-              createdAt: 1,
-              updatedAt: 1,
-            }),
-          },
-          threads: {
-            queuedMessages: {
-              create: async () => ({ id: "qm_9" }) as never,
-            },
-          },
-        },
-      },
-    );
-    fireEvent.click(slot.getByRole("button", { name: "Create section" }));
-    await slot.findByText("created sec_1");
-    fireEvent.click(slot.getByRole("button", { name: "Pin without a fake" }));
-    await slot.findByText(
-      'no sdk fake for "threads.pin" — add it to renderSlot options.sdk',
-    );
-    fireEvent.click(slot.getByRole("button", { name: "Queue nested" }));
-    await slot.findByText("queued qm_9");
-    expect(slot.inspection.sdkCalls).toEqual([
-      { method: "threadSections.create", args: [{ name: "Later" }] },
-      { method: "threads.pin", args: [{ threadId: "thr_1" }] },
-      {
-        method: "threads.queuedMessages.create",
-        args: [
-          {
-            threadId: "thr_1",
-            input: [{ type: "text", text: "hi", mentions: [] }],
-          },
-        ],
-      },
-    ]);
-  });
-
   it("records URL intents from links and imperative navigation through one host boundary", () => {
     const slot = renderSlot(
       { component: UrlNavigationProbe },
@@ -1718,20 +1363,51 @@ describe("renderSlot", () => {
     expect(slot.inspection.navigateCalls).toEqual([]);
   });
 
-  it("records file-link preview and imperative external intents through one host boundary", () => {
+  it("records only valid message, plugin management and settings opens", () => {
+    let navigate: ReturnType<typeof useBbNavigate> | null = null;
     const slot = renderSlot(
-      { component: FileNavigationProbe },
-      {},
       {
-        openFilePreview: () => true,
-        openFileExternally: () => true,
+        component: () => {
+          navigate = useBbNavigate();
+          return null;
+        },
       },
+      {},
     );
-    fireEvent.click(slot.getByRole("link", { name: "Open file" }));
-    fireEvent.click(slot.getByRole("button", { name: "Open file externally" }));
+    const nav = (): ReturnType<typeof useBbNavigate> => {
+      if (navigate === null) throw new Error("navigate probe did not render");
+      return navigate;
+    };
+    const section = JSON.parse('"billing"') as "general";
+    expect(() => nav().toThread("thr_1", { messageSeq: -1 })).toThrow(
+      RangeError,
+    );
+    expect(() =>
+      nav().experimental_threadHref("thr_1", { messageSeq: 1.5 }),
+    ).toThrow(RangeError);
+    expect(() => nav().experimental_toSettings({ section })).toThrow(
+      RangeError,
+    );
+    expect(() => nav().experimental_settingsHref({ section })).toThrow(
+      RangeError,
+    );
+    expect(() =>
+      nav().experimental_toPluginManagement("marketplace/listing"),
+    ).toThrow();
+    nav().experimental_toPluginManagement("bb--skills");
+    nav().toThread("thr_1", { messageSeq: 3 });
+    nav().experimental_toSettings({ section: "appearance" });
+    expect(nav().experimental_threadHref("thr_1", { messageSeq: 3 })).toBe(
+      "/threads/thr_1#msg=3",
+    );
     expect(slot.inspection.navigateCalls).toEqual([
-      { method: "experimental_openFilePreview", options: fileIntent },
-      { method: "experimental_openFileExternally", options: fileIntent },
+      { method: "experimental_toPluginManagement", pluginId: "bb--skills" },
+      {
+        method: "toThread",
+        threadId: "thr_1",
+        options: { messageSeq: 3 },
+      },
+      { method: "experimental_toSettings", target: { section: "appearance" } },
     ]);
   });
 
@@ -1826,21 +1502,6 @@ describe("renderSlot", () => {
     ).toEqual(["openTab", "openTab"]);
   });
 
-  it("drives the shared realtime connection lifecycle", async () => {
-    const slot = renderSlot(
-      app.homepageSections[0]!,
-      { projectId: null },
-      { realtimeConnectionState: "connecting" },
-    );
-    await slot.findByText("Realtime: connecting");
-
-    await slot.behavior.setRealtimeConnectionState("connected");
-    await slot.findByText("Realtime: connected");
-
-    await slot.behavior.setRealtimeConnectionState("reconnecting");
-    await slot.findByText("Realtime: reconnecting");
-  });
-
   it("refreshes rendered RPC data after a realtime event", async () => {
     let listing = ["a.md"];
     const slot = renderSlot(
@@ -1860,35 +1521,6 @@ describe("renderSlot", () => {
     await slot.findByText("b.md");
     slot.lifecycle.unmount();
     expect(slot.queryByText("b.md")).toBeNull();
-  });
-
-  it("reports RPC methods without handlers", async () => {
-    const slot = renderSlot(app.navPanels[0]!, { subPath: "" }, {});
-    await slot.findByText(
-      'error: no rpc handler for "listItems" — add it to renderSlot options.rpc',
-    );
-    expect(slot.rpcCalls).toEqual([
-      { method: "listItems", input: { subPath: "" } },
-    ]);
-  });
-
-  it("renders a messageDirective with attributes, source, and message", async () => {
-    const slot = renderSlot(app.messageDirectives[0]!, {
-      attributes: { file: "demo.html" },
-      source: '::inline-vis{file="demo.html"}',
-      message: {
-        id: "msg_1",
-        threadId: "thr_1",
-        turnId: "turn_1",
-        projectId: "proj_1",
-      },
-      openWorkspaceFile: null,
-    });
-    expect(slot.getByTestId("file").textContent).toBe("demo.html");
-    expect(slot.getByTestId("source").textContent).toBe(
-      '::inline-vis{file="demo.html"}',
-    );
-    expect(slot.getByTestId("thread").textContent).toBe("thr_1");
   });
 
   it("reads, replaces, functionally updates, and clears isolated composer text", () => {
@@ -1936,10 +1568,14 @@ describe("renderSlot", () => {
       kind: "queued-message",
       threadId: "thr_1",
       queuedMessageId: "qmsg_1",
+      projectId: "proj_test",
+      environmentId: null,
     } satisfies PluginComposerScope;
     const nextScope = {
       kind: "thread",
       threadId: "thr_2",
+      projectId: "proj_test",
+      environmentId: null,
     } satisfies PluginComposerScope;
     const slot = renderSlot(
       app.composerCustomizations[0]!.actions![0]!,
@@ -1970,31 +1606,6 @@ describe("renderSlot", () => {
       ),
     ).toEqual(nextScope);
     expect(slot.composer.scope).toEqual(nextScope);
-  });
-
-  it.each([
-    {
-      name: "attachment-only",
-      text: "",
-      attachmentCount: 1,
-      expected: "false",
-    },
-    {
-      name: "whitespace-only",
-      text: " \n\t ",
-      attachmentCount: 0,
-      expected: "true",
-    },
-  ])("reports $name composer drafts as empty=$expected", (draft) => {
-    const slot = renderSlot(
-      app.composerCustomizations[0]!.actions![0]!,
-      {},
-      { composer: draft },
-    );
-
-    expect(slot.getByTestId("composer-is-empty").textContent).toBe(
-      draft.expected,
-    );
   });
 
   it("keeps quote, mention, and focus behavior while updating harness text", () => {
@@ -2085,6 +1696,8 @@ describe("renderSlot", () => {
             kind: "queued-message",
             threadId: "thr_1",
             queuedMessageId: "qmsg_1",
+            projectId: "proj_test",
+            environmentId: null,
           },
         },
       },
@@ -2130,27 +1743,6 @@ describe("renderSlot", () => {
       ]);
       expect(slot.composer.inputLockCalls).toEqual([true]);
     }
-  });
-
-  it("invalidates visual-state setters when Testing Library cleans up the root", () => {
-    const slot = renderSlot(
-      app.composerCustomizations[0]!.actions![0]!,
-      {},
-      { context: { projectId: "proj_1", threadId: "thr_1" } },
-    );
-    const setters = capturedComposerVisualSetters;
-    if (setters === null) throw new Error("composer setters were not captured");
-
-    setters.setTextEffect({ className: "cleanup-effect" });
-    cleanup();
-
-    expect(slot.composer.textEffect).toBeNull();
-
-    setters.setTextEffect({ className: "late-effect" });
-    expect(slot.composer.textEffect).toBeNull();
-    expect(slot.composer.textEffectCalls).toEqual([
-      { className: "cleanup-effect" },
-    ]);
   });
 });
 
@@ -2228,6 +1820,7 @@ describe("thread actions menu fake", () => {
     pinnedAt: null,
     sectionId: null,
     isUnread: false,
+    isHidden: false,
     status: "idle" as const,
     environment: null,
   };
@@ -2320,80 +1913,7 @@ function legacySlots(slots: PluginAppSlots): LegacySidebarSlots {
   return slots as unknown as LegacySidebarSlots;
 }
 
-function NavigationProbe({ id }: { id: string }) {
-  const { activeItemId, actions, items } = experimental_useSidebarNavigation();
-  const split = experimental_useSidebarNavigationSplit(id);
-  const item = items.find((candidate) => candidate.id === id);
-  if (!item) return null;
-  return (
-    <button
-      type="button"
-      aria-current={item.id === activeItemId ? "page" : undefined}
-      {...split.splitProps}
-      onClick={() => {
-        actions.activate(item.id, { target: "split" });
-        actions.setVisible(item.id, false);
-        actions.setOrder([item.id]);
-        actions.openCustomize();
-        actions.goHome({ target: "tab" });
-      }}
-    >
-      <SidebarNavigationIcon icon={item.icon} />
-      {item.badge ? `${item.label}, ${item.badge.label}` : item.label}
-    </button>
-  );
-}
-
 describe("sidebar navigation test runtime", () => {
-  it("reports configured items and records every action", () => {
-    const slot = renderSlot(
-      { component: NavigationProbe },
-      { id: "garden/docs" },
-      {
-        sidebarNavigation: {
-          activeItemId: "garden/docs",
-          items: [
-            {
-              id: "garden/docs",
-              label: "Docs",
-              icon: { kind: "plugin", pluginId: "garden", icon: "BookOpen" },
-              action: {
-                kind: "open-plugin-panel",
-                pluginId: "garden",
-                panelId: "docs",
-              },
-              isDisabled: false,
-              isVisible: true,
-              isLoading: false,
-              pluginId: "garden",
-              shortcut: null,
-              badge: { count: 2, label: "2 drafts" },
-            },
-          ],
-        },
-      },
-    );
-
-    const button = slot.getByRole("button", { name: "Docs, 2 drafts" });
-    expect(button.getAttribute("aria-current")).toBe("page");
-    expect(
-      button
-        .querySelector("[data-sidebar-navigation-icon]")
-        ?.getAttribute("data-sidebar-navigation-icon"),
-    ).toBe("garden/BookOpen");
-    fireEvent.pointerDown(button);
-    fireEvent.click(button);
-
-    expect(slot.inspection.sidebarNavigationCalls).toEqual([
-      { method: "beginSplitDrag", itemId: "garden/docs" },
-      { method: "activate", itemId: "garden/docs", target: "split" },
-      { method: "setVisible", itemId: "garden/docs", isVisible: false },
-      { method: "setOrder", itemIds: ["garden/docs"] },
-      { method: "openCustomize" },
-      { method: "goHome", target: "tab" },
-    ]);
-  });
-
   it("captures sidebar navigation registrations, defaulting to the list placement", async () => {
     const captured = await loadPluginApp(
       definePluginApp((builder) => {

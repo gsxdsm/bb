@@ -1,8 +1,9 @@
+import { sliceUtf16Head } from "@get-bb/plugin/server";
 import {
-  experimental_hostToolchain as hostToolchain,
-  experimental_execHostFile,
-  experimental_spawnHostProcess as spawn,
-} from "@get-bb/plugin-sdk/process";
+  hostToolchain,
+  execHostFile,
+  spawnHostProcess as spawn,
+} from "@get-bb/plugin/process";
 import type { ChildProcess } from "node:child_process";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { stripVTControlCharacters } from "node:util";
@@ -10,14 +11,14 @@ import { mkdir, stat } from "node:fs/promises";
 import {
   AUTOMATION_SCRIPT_TIMEOUT_MAX_MS,
   type AutomationScriptInterpreter,
-} from "./rpc-types.js";
+} from "./schemas.js";
 import {
   resolveAutomationScriptPath,
   resolveDefaultInterpreter,
   scriptsRoot,
 } from "./script-files.js";
 
-const execFileAsync = experimental_execHostFile;
+const execFileAsync = execHostFile;
 const SCRIPT_OUTPUT_MAX_BYTES = 1024 * 1024;
 const SCRIPT_FAILURE_DETAIL_MAX_CHARS = 200;
 const SCRIPT_TERMINATE_GRACE_MS = 1_000;
@@ -152,7 +153,7 @@ function firstStderrLine(stderr: string): string | null {
         .trim();
       if (trimmed.length > 0) {
         return trimmed.length > SCRIPT_FAILURE_DETAIL_MAX_CHARS
-          ? `${trimmed.slice(0, SCRIPT_FAILURE_DETAIL_MAX_CHARS - 1)}…`
+          ? `${sliceUtf16Head(trimmed, SCRIPT_FAILURE_DETAIL_MAX_CHARS - 1)}…`
           : trimmed;
       }
     }
@@ -336,6 +337,7 @@ export async function executeStoredScript(args: {
   timeoutMs: number;
   env?: Record<string, string>;
   serverUrl: string;
+  serverDataDir: string;
   workingDir: string;
   signal: AbortSignal;
 }): Promise<ScriptRunResult> {
@@ -353,6 +355,7 @@ export async function executeStoredScript(args: {
     ...(args.env ?? {}),
     PATH: scriptPathEnv(bbPath, process.env.PATH),
     BB_SERVER_URL: args.serverUrl,
+    BB_DATA_DIR: args.serverDataDir,
     BB_PROJECT_ID: args.projectId,
     BB_AUTOMATION_ID: args.automationId,
     BB_AUTOMATION_RUN_ID: args.runId,

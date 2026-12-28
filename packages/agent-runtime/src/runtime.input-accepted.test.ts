@@ -52,6 +52,8 @@ describe("createAgentRuntime input accepted events", () => {
       options: fullRuntimeOptions,
     });
     await runtime.runTurn({
+      additionalDirectories: [],
+      additionalWorkspaceWriteRoots: [],
       clientRequestId: "creq_222222222u",
       threadId: "t1",
       input: [promptTextInput({ text: "delay:500 active turn" })],
@@ -66,6 +68,9 @@ describe("createAgentRuntime input accepted events", () => {
 
     await expect(
       runtime.steerTurn({
+        interrupt: true,
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         threadId: "t1",
         expectedTurnId: turnId,
         clientRequestId: "creq_23456789ae",
@@ -109,6 +114,8 @@ describe("createAgentRuntime input accepted events", () => {
       options: fullRuntimeOptions,
     });
     await runtime.runTurn({
+      additionalDirectories: [],
+      additionalWorkspaceWriteRoots: [],
       clientRequestId: "creq_222222222v",
       threadId: "t1",
       input: [promptTextInput({ text: "delay:500 active turn" })],
@@ -123,6 +130,9 @@ describe("createAgentRuntime input accepted events", () => {
 
     await expect(
       runtime.steerTurn({
+        interrupt: true,
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         clientRequestId: "creq_222222222w",
         threadId: "t1",
         expectedTurnId: turnId,
@@ -161,6 +171,8 @@ describe("createAgentRuntime input accepted events", () => {
       options: fullRuntimeOptions,
     });
     await runtime.runTurn({
+      additionalDirectories: [],
+      additionalWorkspaceWriteRoots: [],
       clientRequestId: "creq_2345678tsa",
       threadId: "t1",
       input: [promptTextInput({ text: "delay:5000 active turn" })],
@@ -176,6 +188,9 @@ describe("createAgentRuntime input accepted events", () => {
     vi.useFakeTimers();
     try {
       const steer = runtime.steerTurn({
+        interrupt: true,
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         clientRequestId: "creq_2345678tsb",
         threadId: "t1",
         expectedTurnId: turnId,
@@ -246,10 +261,12 @@ describe("createAgentRuntime input accepted events", () => {
         environmentId: "env-1",
         threadId: "t1",
         projectId: "p1",
-        providerId: "acp-cursor",
+        providerId: "acp-grok",
         options: fullRuntimeOptions,
       });
       await runtime.runTurn({
+        additionalDirectories: [],
+        additionalWorkspaceWriteRoots: [],
         clientRequestId: "creq_222222222x",
         threadId: "t1",
         input: [promptTextInput({ text: "delay:500 active turn" })],
@@ -257,13 +274,16 @@ describe("createAgentRuntime input accepted events", () => {
       });
       const { turnId } = await waitForThreadTurnStarted({
         events,
-        providerId: "acp-cursor",
+        providerId: "acp-grok",
         runtime,
         threadId: "t1",
       });
 
       await expect(
         runtime.steerTurn({
+          interrupt: true,
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
           clientRequestId: "creq_222222222y",
           threadId: "t1",
           expectedTurnId: turnId,
@@ -279,6 +299,9 @@ describe("createAgentRuntime input accepted events", () => {
 
       await expect(
         runtime.steerTurn({
+          interrupt: true,
+          additionalDirectories: [],
+          additionalWorkspaceWriteRoots: [],
           clientRequestId: "creq_222222222z",
           threadId: "t1",
           expectedTurnId: turnId,
@@ -312,6 +335,8 @@ describe("createAgentRuntime input accepted events", () => {
       options: fullRuntimeOptions,
     });
     await runtime.runTurn({
+      additionalDirectories: [],
+      additionalWorkspaceWriteRoots: [],
       clientRequestId: "creq_22222222nm",
       threadId: "t1",
       input: [promptTextInput({ text: "delay:500 active turn" })],
@@ -325,6 +350,9 @@ describe("createAgentRuntime input accepted events", () => {
     });
 
     const result = await runtime.steerTurn({
+      interrupt: true,
+      additionalDirectories: [],
+      additionalWorkspaceWriteRoots: [],
       clientRequestId: "creq_22222222np",
       threadId: "t1",
       expectedTurnId: missedTurnId,

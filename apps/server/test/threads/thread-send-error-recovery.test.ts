@@ -47,6 +47,7 @@ describe("errored thread correction", () => {
       const { environment, thread } = seedErroredThread(harness);
 
       await sendThreadMessage(harness.deps, {
+        senderUserId: null,
         originPluginId: null,
         environment,
         payload: {
@@ -71,7 +72,7 @@ describe("errored thread correction", () => {
           candidate.command.threadId === thread.id,
       );
       expect(queued.command).toMatchObject({
-        target: { mode: "start" },
+        target: { mode: "auto", expectedTurnId: null },
         threadId: thread.id,
         type: "turn.submit",
       });
@@ -84,6 +85,7 @@ describe("errored thread correction", () => {
 
       await expect(
         sendThreadMessage(harness.deps, {
+          senderUserId: null,
           originPluginId: null,
           environment,
           payload: {

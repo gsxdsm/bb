@@ -1,3 +1,4 @@
+import type { LiveFileTarget } from "@get-bb/plugin/experimental-ui";
 import { type ReactNode, useEffect } from "react";
 import type { DiffPresentation } from "@bb/shared-ui/git-diff/renderers";
 import { Skeleton } from "@bb/shared-ui/skeleton";
@@ -9,9 +10,7 @@ import type { DiffFileFilters } from "./diff-file-filters.js";
 import { DiffFilesPanel } from "./DiffFilesPanel.js";
 import { clearDiffFileCardStates } from "./diffFilesStore.js";
 import { PANEL_SCROLL_SLOT_CLASS } from "./panel-chrome.js";
-import {
-  useDiffFileContentsRequester,
-} from "./useDiffFileContentsRequester.js";
+import { useDiffFileContentsRequester } from "./useDiffFileContentsRequester.js";
 
 const GIT_DIFF_SKELETON_FILE_COUNT = 3;
 
@@ -51,7 +50,7 @@ function GitDiffUnavailableNotice({ message }: { message: string }) {
   return (
     <GitDiffMessageSlot>
       <div className="rounded-lg border border-border bg-surface-raised px-3 py-2 text-xs text-muted-foreground">
-        <p className="font-medium text-foreground">Workspace unavailable</p>
+        <p className="font-medium text-foreground">Environment unavailable</p>
         <p className="mt-1 leading-5">{message}</p>
       </div>
     </GitDiffMessageSlot>
@@ -71,7 +70,9 @@ function GitDiffNotApplicableNotice({ message }: { message: string }) {
 export function GitDiffEmptyNotice() {
   return (
     <GitDiffMessageSlot>
-      <EmptyStatePanel className="rounded-lg">No diff to display.</EmptyStatePanel>
+      <EmptyStatePanel className="rounded-lg">
+        No diff to display.
+      </EmptyStatePanel>
     </GitDiffMessageSlot>
   );
 }
@@ -96,6 +97,7 @@ interface GitDiffTabContentProps {
   onOpenFilePreview?: (path: string) => void;
   pendingGitDiffScrollPath?: string | null;
   workspaceRootPath?: string | null;
+  resolveFileTarget: (path: string) => LiveFileTarget;
 }
 
 export function GitDiffTabContent({
@@ -113,6 +115,7 @@ export function GitDiffTabContent({
   onOpenFilePreview,
   pendingGitDiffScrollPath,
   workspaceRootPath,
+  resolveFileTarget,
 }: GitDiffTabContentProps) {
   const { result, error, isLoading, isPlaceholder } = files;
   const mergeBaseRef =
@@ -163,6 +166,17 @@ export function GitDiffTabContent({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
+      {result.repos
+        .filter((repo) => repo.error !== null)
+        .map((repo) => (
+          <div
+            key={repo.rootPath}
+            role="status"
+            className="mx-4 mb-2 rounded-lg border border-border bg-surface-raised px-3 py-2 text-xs text-muted-foreground"
+          >
+            Couldn't read changes in {repo.label || repo.rootPath}: {repo.error}
+          </div>
+        ))}
       {result.truncated ? (
         <div
           role="status"
@@ -173,10 +187,12 @@ export function GitDiffTabContent({
         </div>
       ) : null}
       <DiffFilesPanel
+        key={diffIdentity}
         environmentId={environmentId}
         target={target}
         diffIdentity={diffIdentity}
         files={result.files}
+        repos={result.repos}
         fileFilter={fileFilter}
         filters={filters}
         initialPatches={result.initialPatches}
@@ -185,6 +201,7 @@ export function GitDiffTabContent({
         isPlaceholder={isPlaceholder}
         isLive={isLive}
         filePathRoot={workspaceRootPath}
+        resolveFileTarget={resolveFileTarget}
         scrollToPath={pendingGitDiffScrollPath}
         onScrolledToPath={onClearPendingGitDiffIntent}
         onOpenFileInEditor={onOpenFileInEditor}

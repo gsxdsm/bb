@@ -68,8 +68,9 @@ function isDelegationSourceMessage(
   return message.kind === "delegation";
 }
 
-function toolCallAsDelegationMessage(
+export function toolCallAsDelegationMessage(
   message: EventProjectionToolCallMessage,
+  delegates: boolean,
 ): EventProjectionDelegationMessage {
   const {
     kind: _kind,
@@ -87,6 +88,7 @@ function toolCallAsDelegationMessage(
     ...shared,
     id: messageId(message.threadId, "delegation", message.callId),
     kind: "delegation",
+    ...(delegates || toolArgs === null ? {} : { toolArgs }),
     ...(subagentType ? { subagentType } : {}),
     ...(description ? { description } : {}),
     ...(model ? { model } : {}),
@@ -113,7 +115,7 @@ function maybeStartedAt(
   return message.startedAt;
 }
 
-function toDelegationMessage(
+export function toDelegationMessage(
   message: EventProjectionDelegationMessage,
   childProjection: EventProjection,
 ): EventProjectionDelegationMessage {
@@ -205,7 +207,7 @@ function getProjectionMessageBounds(
   return bounds;
 }
 
-function buildSourceTurn(
+export function buildSourceTurn(
   sourceTurn: EventProjectionTurn,
   messages: EventProjectionMessage[],
 ): EventProjectionTurn {
@@ -281,15 +283,18 @@ class SemanticProjectionBuilder {
         .filter((id): id is string => id !== undefined),
     );
     for (const context of contexts) {
-      if (
-        context.message.kind === "tool-call" &&
-        (referencedParentCallIds.has(context.message.callId) ||
-          isLegacyDelegationToolCall({
-            tool: context.message.toolName,
-            presentation: context.message.presentation,
-          }))
-      ) {
-        context.message = toolCallAsDelegationMessage(context.message);
+      if (context.message.kind !== "tool-call") {
+        continue;
+      }
+      const delegates = isLegacyDelegationToolCall({
+        tool: context.message.toolName,
+        presentation: context.message.presentation,
+      });
+      if (delegates || referencedParentCallIds.has(context.message.callId)) {
+        context.message = toolCallAsDelegationMessage(
+          context.message,
+          delegates,
+        );
       }
     }
     const delegationCallIds = new Set(

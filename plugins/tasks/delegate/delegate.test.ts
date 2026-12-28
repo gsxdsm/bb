@@ -1,12 +1,16 @@
+import { HttpError } from "@get-bb/plugin/server";
 import {
   createFakePluginHost,
   makeThreadResponse,
-} from "@get-bb/plugin-sdk/testing";
+  startPlugin,
+} from "@get-bb/plugin/testing";
 import { describe, expect, it } from "vitest";
 import { createStore } from "../api";
+import { refreshedTags } from "../test-services";
+import plugin from "../server";
 import type { Comment, Project, Task } from "../db";
-import { delegationRpcContract } from "./contract";
-import { buildSeedPrompt, registerDelegation } from ".";
+import { rpc } from "../shared/contract";
+import { buildSeedPrompt } from ".";
 import {
   commentsTag,
   taskChangedTags,
@@ -43,12 +47,10 @@ describe("task delegation", () => {
       sdk: {
         threads: {
           spawn: async () => ({ id: "thr_delegated" }),
-          get: async () =>
-            makeThreadResponse({ id: "thr_delegated", status: "starting" }),
         },
       },
     });
-    const store = createStore(bb);
+    const store = createStore(bb.storage.database());
     const project = store.tasks.createProject({
       name: "Tasks plugin",
       prefix: "TASK",
@@ -61,10 +63,10 @@ describe("task delegation", () => {
       description: "Build the core agent loop.",
       status: "todo",
     });
-    registerDelegation(bb, store);
+    await startPlugin(plugin, { bb });
     const preset = createTestPreset(store);
 
-    const result = delegationRpcContract.delegate.output.parse(
+    const result = rpc.delegate.output.parse(
       await harness.callRpc("delegate", {
         taskId: task.id,
         presetId: preset.id,
@@ -120,7 +122,7 @@ describe("task delegation", () => {
         }),
       ]),
     );
-    expect(harness.experimental_rpcInvalidations).toEqual([
+    expect(refreshedTags(harness)).toEqual([
       threadsChangedTags(task.id),
       taskChangedTags({ id: task.id, projectId: project.id }),
       [commentsTag(task.id)],
@@ -129,18 +131,25 @@ describe("task delegation", () => {
     await harness.dispose();
   });
 
-  it("corrects the attached row when a delegated thread becomes active immediately", async () => {
+  it("applies a delegated thread's transition that fires before spawn returns", async () => {
     const { bb, harness } = createFakePluginHost({
       pluginId: "tasks",
       sdk: {
         threads: {
-          spawn: async () => ({ id: "thr_fast" }),
-          get: async () =>
-            makeThreadResponse({ id: "thr_fast", status: "active" }),
+          spawn: async () => {
+            const thread = makeThreadResponse({
+              id: "thr_fast",
+              status: "active",
+              createdAt: Date.now(),
+            });
+            void harness.emitThreadEvent("thread.active", { thread });
+            await new Promise((resolve) => setImmediate(resolve));
+            return thread;
+          },
         },
       },
     });
-    const store = createStore(bb);
+    const store = createStore(bb.storage.database());
     const project = store.tasks.createProject({
       name: "Fast delegation",
       prefix: "FAST",
@@ -151,7 +160,7 @@ describe("task delegation", () => {
       projectId: project.id,
       title: "Transition during spawn",
     });
-    registerDelegation(bb, store);
+    await startPlugin(plugin, { bb });
     const preset = createTestPreset(store);
 
     await harness.callRpc("delegate", {
@@ -159,15 +168,14 @@ describe("task delegation", () => {
       presetId: preset.id,
     });
 
-    expect(harness.sdk.callsTo("threads.get")).toEqual([
-      [{ threadId: "thr_fast" }],
-    ]);
-    expect(store.tasks.listTaskThreads(task.id)).toEqual([
-      expect.objectContaining({
-        threadId: "thr_fast",
-        liveStatus: "working",
-      }),
-    ]);
+    await expect
+      .poll(() => store.tasks.listTaskThreads(task.id))
+      .toEqual([
+        expect.objectContaining({
+          threadId: "thr_fast",
+          liveStatus: "working",
+        }),
+      ]);
 
     await harness.dispose();
   });
@@ -178,12 +186,10 @@ describe("task delegation", () => {
       sdk: {
         threads: {
           spawn: async () => ({ id: "thr_wide_title" }),
-          get: async () =>
-            makeThreadResponse({ id: "thr_wide_title", status: "starting" }),
         },
       },
     });
-    const store = createStore(bb);
+    const store = createStore(bb.storage.database());
     const project = store.tasks.createProject({
       name: "Tasks plugin",
       prefix: "TASK",
@@ -194,7 +200,7 @@ describe("task delegation", () => {
       projectId: project.id,
       title: "调".repeat(100),
     });
-    registerDelegation(bb, store);
+    await startPlugin(plugin, { bb });
     const preset = createTestPreset(store);
 
     await harness.callRpc("delegate", {
@@ -216,12 +222,10 @@ describe("task delegation", () => {
       sdk: {
         threads: {
           spawn: async () => ({ id: "thr_worktree" }),
-          get: async () =>
-            makeThreadResponse({ id: "thr_worktree", status: "starting" }),
         },
       },
     });
-    const store = createStore(bb);
+    const store = createStore(bb.storage.database());
     const project = store.tasks.createProject({
       name: "Worktree delegation",
       prefix: "WT",
@@ -232,7 +236,7 @@ describe("task delegation", () => {
       projectId: project.id,
       title: "Use a fresh checkout",
     });
-    registerDelegation(bb, store);
+    await startPlugin(plugin, { bb });
     const preset = createTestPreset(store, {
       environmentKind: "new-worktree",
       baseBranch: "release/next",
@@ -272,15 +276,10 @@ describe("task delegation", () => {
         },
         threads: {
           spawn: async () => ({ id: "thr_default_worktree" }),
-          get: async () =>
-            makeThreadResponse({
-              id: "thr_default_worktree",
-              status: "starting",
-            }),
         },
       },
     });
-    const store = createStore(bb);
+    const store = createStore(bb.storage.database());
     const project = store.tasks.createProject({
       name: "Default worktree target",
       prefix: "DWT",
@@ -291,7 +290,7 @@ describe("task delegation", () => {
       projectId: project.id,
       title: "Use default worktree target",
     });
-    registerDelegation(bb, store);
+    await startPlugin(plugin, { bb });
     const preset = createTestPreset(store, {
       environmentKind: "new-worktree",
     });
@@ -301,7 +300,7 @@ describe("task delegation", () => {
       presetId: preset.id,
     });
 
-    expect(harness.sdk.callsTo("system.config")).toEqual([[]]);
+    expect(harness.sdk.callsTo("system.config")).toHaveLength(1);
     expect(harness.sdk.callsTo("threads.spawn")).toEqual([
       [
         expect.objectContaining({
@@ -321,9 +320,11 @@ describe("task delegation", () => {
   });
 
   it("maps a rejected worktree target to a friendly typed delegation error", async () => {
-    const spawnError = Object.assign(new Error("HTTP 404: Host not found"), {
-      code: "host_not_found",
+    const spawnError = new HttpError({
       status: 404,
+      code: "host_not_found",
+      message: "Host not found",
+      body: null,
     });
     const { bb, harness } = createFakePluginHost({
       pluginId: "tasks",
@@ -335,7 +336,7 @@ describe("task delegation", () => {
         },
       },
     });
-    const store = createStore(bb);
+    const store = createStore(bb.storage.database());
     const project = store.tasks.createProject({
       name: "Invalid target",
       prefix: "BAD",
@@ -346,7 +347,7 @@ describe("task delegation", () => {
       projectId: project.id,
       title: "Reject bad machine",
     });
-    registerDelegation(bb, store);
+    await startPlugin(plugin, { bb });
     const preset = createTestPreset(store, {
       environmentKind: "new-worktree",
       baseBranch: "missing-branch",
@@ -381,7 +382,7 @@ describe("task delegation", () => {
         },
       },
     });
-    const store = createStore(bb);
+    const store = createStore(bb.storage.database());
     const project = store.tasks.createProject({
       name: "Manual",
       prefix: "MAN",
@@ -391,7 +392,7 @@ describe("task delegation", () => {
       projectId: project.id,
       title: "Attach current worker",
     });
-    registerDelegation(bb, store);
+    await startPlugin(plugin, { bb });
 
     await expect(
       harness.callRpc("taskThreadsAttach", {
@@ -400,7 +401,7 @@ describe("task delegation", () => {
       }),
     ).resolves.toEqual({ threadId: "thr_existing" });
     expect(harness.sdk.callsTo("threads.get")).toEqual([
-      [{ threadId: "thr_existing" }],
+      [expect.objectContaining({ threadId: "thr_existing" })],
     ]);
     expect(store.tasks.listTaskThreads(task.id)).toEqual([
       expect.objectContaining({
@@ -410,7 +411,7 @@ describe("task delegation", () => {
         liveStatus: "working",
       }),
     ]);
-    expect(harness.experimental_rpcInvalidations).toEqual([
+    expect(refreshedTags(harness)).toEqual([
       threadsChangedTags(task.id),
       taskChangedTags({ id: task.id, projectId: project.id }),
     ]);
@@ -434,7 +435,7 @@ describe("task thread detach", () => {
         },
       },
     });
-    const store = createStore(bb);
+    const store = createStore(bb.storage.database());
     const project = store.tasks.createProject({
       name: "Manual",
       prefix: "MAN",
@@ -448,7 +449,7 @@ describe("task thread detach", () => {
       projectId: project.id,
       title: "Other work",
     });
-    registerDelegation(bb, store);
+    await startPlugin(plugin, { bb });
 
     await harness.callRpc("taskThreadsAttach", {
       taskId: task.id,
@@ -479,7 +480,7 @@ describe("task thread detach", () => {
         .listTaskThreads(otherTask.id)
         .map((thread) => thread.threadId),
     ).toEqual(["thr_dead"]);
-    expect(harness.experimental_rpcInvalidations).toEqual([
+    expect(refreshedTags(harness)).toEqual([
       threadsChangedTags(task.id),
       taskChangedTags({ id: task.id, projectId: project.id }),
     ]);

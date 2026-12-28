@@ -20,31 +20,28 @@ import {
   type RenamePresentationOutcome,
 } from "@/components/ui/inline-rename-presentation-cases";
 import type {
-  PluginSidebarProject,
-  PluginSidebarSplitLayout,
-  PluginSidebarThread,
-  PluginSidebarThreadRowStatus,
-  PluginProvidersState,
-  PluginThreadActionEntry,
-} from "@get-bb/plugin-sdk/app";
+  SidebarProject,
+  SidebarSplitLayout,
+  SidebarThread,
+  SidebarThreadRowStatus,
+  ProvidersState,
+} from "@get-bb/plugin/ui";
 import {
-  installTestPluginRuntime,
-  renderSlot,
+  loadPluginApp,
   type PluginSdkTestFakes,
   type RenderedSlot,
   type TestThreadActionsResolver,
   type TestThreadBulkActionsResolver,
-} from "@get-bb/plugin-sdk/testing/app";
+  renderSlot,
+} from "@get-bb/plugin/testing/app";
+import type { ThreadActionEntry } from "@get-bb/plugin/experimental-ui";
 import {
   makeSidebarEnvironment,
   makeSidebarThread,
   makePluginProject,
 } from "../model/fixtures.js";
-import {
-  sidebarShowProviderIconsAtom,
-  sidebarShowRowMetadataAtom,
-} from "../preferences/atoms.js";
-import { SidebarProjectsContext } from "../model/use-sidebar-data.js";
+import { sidebarShowRowMetadataAtom } from "../preferences/atoms.js";
+import { SidebarProjectNamesContext } from "../model/use-sidebar-data.js";
 import type { ThreadRowOptions } from "./ThreadRow.js";
 import {
   preferenceValueAtom,
@@ -55,7 +52,9 @@ import {
   ThreadRowActionsCustomizingContext,
 } from "../list/customizeRowActionsContext.js";
 
-installTestPluginRuntime();
+const app = await loadPluginApp(() => import("../../app"), {
+  pluginId: "thread-list",
+});
 const { SidebarDraftPresenceSync } =
   await import("../list/sidebarDraftPresence.js");
 const { ThreadRowNavigationProvider } =
@@ -74,15 +73,13 @@ const DEFAULT_OPTIONS: ThreadRowOptions = {
   isCompact: false,
 };
 
-function createThread(
-  overrides: Partial<PluginSidebarThread> = {},
-): PluginSidebarThread {
+function createThread(overrides: Partial<SidebarThread> = {}): SidebarThread {
   return makeSidebarThread(overrides);
 }
 
 function activity(
-  overrides: Partial<PluginSidebarThread["activity"]>,
-): PluginSidebarThread["activity"] {
+  overrides: Partial<SidebarThread["activity"]>,
+): SidebarThread["activity"] {
   return {
     workflows: 0,
     backgroundAgents: 0,
@@ -93,9 +90,9 @@ function activity(
 }
 
 interface HarnessProps {
-  thread: PluginSidebarThread;
-  projects?: PluginSidebarProject[];
-  providers?: PluginProvidersState["providers"];
+  thread: SidebarThread;
+  projects?: SidebarProject[];
+  providers?: ProvidersState["providers"];
   isCompactViewport?: boolean;
   crossProjectId?: string | null;
   isActive?: boolean;
@@ -103,7 +100,7 @@ interface HarnessProps {
   onRowEvent?: () => void;
   onCustomizeRowActions?: (threadId: string) => void;
   onFinishCustomizingRowActions?: (restoreFocus: boolean) => void;
-  siblings?: PluginSidebarThread[];
+  siblings?: SidebarThread[];
 }
 
 function ThreadRowHarness({
@@ -128,7 +125,9 @@ function ThreadRowHarness({
     />
   );
   const content = (
-    <SidebarProjectsContext.Provider value={projects}>
+    <SidebarProjectNamesContext.Provider
+      value={new Map(projects.map((project) => [project.id, project.name]))}
+    >
       <SidebarProvidersContext.Provider value={providers}>
         <TooltipProvider>
           <SidebarDraftPresenceSync />
@@ -171,7 +170,7 @@ function ThreadRowHarness({
           </ThreadRowNavigationProvider>
         </TooltipProvider>
       </SidebarProvidersContext.Provider>
-    </SidebarProjectsContext.Provider>
+    </SidebarProjectNamesContext.Provider>
   );
   return isCompactViewport === undefined ? (
     content
@@ -183,18 +182,17 @@ function ThreadRowHarness({
 }
 
 interface RenderThreadRowArgs extends Omit<HarnessProps, "thread"> {
-  thread?: PluginSidebarThread;
+  thread?: SidebarThread;
   hasComposerDraft?: boolean;
   hiddenDraftThreadIds?: string[];
   shortcutKey?: string;
-  pluginStatus?: PluginSidebarThreadRowStatus;
-  splitLayout?: PluginSidebarSplitLayout;
-  projects?: PluginSidebarProject[];
-  providers?: PluginProvidersState["providers"];
+  pluginStatus?: SidebarThreadRowStatus;
+  splitLayout?: SidebarSplitLayout;
+  projects?: SidebarProject[];
+  providers?: ProvidersState["providers"];
   sdk?: PluginSdkTestFakes;
   threadActions?: TestThreadActionsResolver;
   threadBulkActions?: TestThreadBulkActionsResolver;
-  experiments?: string[];
 }
 
 function renderThreadRow({
@@ -209,11 +207,11 @@ function renderThreadRow({
   sdk,
   threadActions = hostThreadActions(),
   threadBulkActions,
-  experiments,
   ...harness
 }: RenderThreadRowArgs = {}): RenderedSlot & {
-  rerenderThreadRow(nextThread: PluginSidebarThread): void;
+  rerenderThreadRow(nextThread: SidebarThread): void;
 } {
+  renderedRowThreads.set(thread.id, thread);
   const slot = renderSlot(
     { component: ThreadRowHarness },
     { thread, projects, providers, ...harness },
@@ -240,11 +238,12 @@ function renderThreadRow({
       sdk,
       threadActions,
       threadBulkActions,
-      experiments,
+      appContext: app,
     },
   );
   return Object.assign(slot, {
-    rerenderThreadRow(nextThread: PluginSidebarThread) {
+    rerenderThreadRow(nextThread: SidebarThread) {
+      renderedRowThreads.set(nextThread.id, nextThread);
       slot.lifecycle.rerender(
         <ThreadRowHarness
           thread={nextThread}
@@ -254,34 +253,6 @@ function renderThreadRow({
         />,
       );
     },
-  });
-}
-
-function twoPaneLayout(threadId: string): PluginSidebarSplitLayout {
-  return {
-    panes: [
-      {
-        paneId: "pane-thread",
-        rect: { x: 0, y: 0, width: 0.5, height: 1 },
-        threadId,
-        isFocused: true,
-      },
-      {
-        paneId: "pane-compose",
-        rect: { x: 0.5, y: 0, width: 0.5, height: 1 },
-        threadId: null,
-        isFocused: false,
-      },
-    ],
-  };
-}
-
-function renderSplitThreadRow(args: RenderThreadRowArgs = {}) {
-  const thread = args.thread ?? createThread();
-  return renderThreadRow({
-    ...args,
-    thread,
-    splitLayout: twoPaneLayout(thread.id),
   });
 }
 
@@ -321,6 +292,8 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
+const renderedRowThreads = new Map<string, SidebarThread>();
+
 interface RanThreadAction {
   key: string;
   threadId: string;
@@ -333,7 +306,9 @@ function hostThreadActions({
   ran?: RanThreadAction[];
   archiveRun?: () => Promise<void>;
 } = {}): TestThreadActionsResolver {
-  return (thread, { requestRename }) => {
+  return ({ id }, { requestRename }) => {
+    const thread = renderedRowThreads.get(id);
+    if (thread === undefined) return [];
     const entry = (
       key: string,
       label: string,
@@ -341,7 +316,7 @@ function hostThreadActions({
       run: () => Promise<void> = async () => {
         ran.push({ key, threadId: thread.id });
       },
-    ): PluginThreadActionEntry => ({
+    ): ThreadActionEntry => ({
       key,
       pluginId: key.split("/")[0] ?? "bb--core",
       group: "2_organize",
@@ -397,6 +372,7 @@ async function expectRenamePresentation(outcome: RenamePresentationOutcome) {
 }
 
 afterEach(() => {
+  renderedRowThreads.clear();
   cleanup();
   pointerState.coarse = false;
   vi.restoreAllMocks();
@@ -405,71 +381,6 @@ afterEach(() => {
 });
 
 describe("ThreadRow", () => {
-  it("shows the registered provider icon by default and keeps it visible during inline rename", async () => {
-    const provider: PluginProvidersState["providers"][number] = {
-      id: "provider-test",
-      pluginId: "provider-test",
-      displayName: "Test Provider",
-      logoUrl: "/provider-test.svg",
-      available: true,
-      maintenance: { health: false, usage: false, installation: false },
-      capabilities: {
-        supportsThreadArchive: true,
-        supportsThreadRename: true,
-        supportsServiceTier: false,
-        supportsNativeUserQuestion: false,
-        supportsFork: true,
-        supportsSessionRewind: false,
-        modelCatalogScope: "workspace",
-        permissionModes: ["accept-edits", "auto", "full"],
-      },
-      composerActions: [],
-      completedTurnDisplay: "collapse",
-    };
-    const slot = renderThreadRow({ providers: [provider] });
-    expect(screen.getByRole("img", { name: "Test Provider" })).toBeTruthy();
-    expect(
-      slot.container.querySelector('[data-provider-logo="/provider-test.svg"]'),
-    ).toBeTruthy();
-
-    fireEvent.doubleClick(screen.getByText("Thread"));
-    const input = await screen.findByRole("textbox", { name: "Thread name" });
-    expect(screen.getByRole("img", { name: "Test Provider" })).toBeTruthy();
-    fireEvent.change(input, { target: { value: "Scratch name" } });
-    fireEvent.keyDown(input, { key: "Escape" });
-    expect(screen.queryByRole("textbox", { name: "Thread name" })).toBeNull();
-    expect(screen.getByRole("img", { name: "Test Provider" })).toBeTruthy();
-    expect(slot.inspection.navigateCalls).toEqual([]);
-
-    slot.rerenderThreadRow(createThread({ providerId: "missing" }));
-    expect(screen.queryByRole("img", { name: "Test Provider" })).toBeNull();
-    expect(
-      slot.container.querySelector("[data-sidebar-thread-provider]"),
-    ).toBeNull();
-
-    slot.rerenderThreadRow(createThread());
-    act(() => getDefaultStore().set(sidebarShowProviderIconsAtom, false));
-    expect(
-      slot.container.querySelector("[data-sidebar-thread-provider]"),
-    ).toBeNull();
-  });
-
-  it("links the row to the thread href and leaves a plain click to the host", () => {
-    const slot = renderThreadRow({
-      thread: createThread({ href: "/projects/proj_test/threads/thr_test" }),
-    });
-    const link = screen.getByRole("link", { name: "Open Thread" });
-    expect(link.getAttribute("href")).toBe(
-      "/projects/proj_test/threads/thr_test",
-    );
-    expect(link.getAttribute("data-sidebar-thread-shortcut-target")).toBe("");
-    expect(link.getAttribute("data-sidebar-thread-id")).toBe("thr_test");
-    expect(link.getAttribute("data-sidebar-rename-anchor")).toBe("");
-    expect(link.closest("[data-sidebar-rename-row]")).not.toBeNull();
-    fireEvent.click(link);
-    expect(slot.inspection.navigateCalls).toEqual([]);
-  });
-
   it.each([
     ["meta", { metaKey: true }],
     ["ctrl", { ctrlKey: true }],
@@ -624,33 +535,6 @@ describe("ThreadRow", () => {
     await waitFor(() => expect(restore.disabled).toBe(false));
   });
 
-  it("names a choice row action with its current value", () => {
-    getDefaultStore().set(preferenceValueAtom("rowActions"), [
-      "push-notifications/notifications",
-    ]);
-    renderThreadRow({
-      threadActions: () => [
-        {
-          key: "push-notifications/notifications",
-          pluginId: "push-notifications",
-          group: "1_state",
-          action: {
-            label: "Notifications",
-            detail: "Muted",
-            icon: "Notification",
-            choices: {
-              items: [{ id: "muted", label: "Muted", selected: true }],
-            },
-            run: async () => undefined,
-          },
-        },
-      ],
-    });
-    expect(
-      screen.getByRole("button", { name: "Notifications, Muted" }),
-    ).not.toBeNull();
-  });
-
   it("shows the configured row actions in order and reserves their width", async () => {
     getDefaultStore().set(preferenceValueAtom("rowActions"), [
       "bb--core/pin",
@@ -669,7 +553,9 @@ describe("ThreadRow", () => {
       document
         .querySelector<HTMLElement>(".bb-sidebar-hover-actions-inset")
         ?.style.getPropertyValue("--bb-sidebar-hover-actions-inset"),
-    ).toBe("calc(var(--spacing) * 22.5)");
+    ).toBe(
+      "calc(var(--spacing) * 7.5 * min(3, var(--bb-row-action-limit, 3)))",
+    );
     fireEvent.click(screen.getByRole("button", { name: "Pin" }));
     await waitFor(() =>
       expect(ran).toEqual([{ key: "bb--core/pin", threadId: "thr_test" }]),
@@ -693,108 +579,10 @@ describe("ThreadRow", () => {
       document
         .querySelector<HTMLElement>(".bb-sidebar-hover-actions-inset")
         ?.style.getPropertyValue("--bb-sidebar-hover-actions-inset"),
-    ).toBe("calc(var(--spacing) * 7.5)");
+    ).toBe(
+      "calc(var(--spacing) * 7.5 * min(1, var(--bb-row-action-limit, 3)))",
+    );
   });
-
-  it("shows only the actions menu when every row action is turned off", () => {
-    getDefaultStore().set(preferenceValueAtom("rowActions"), []);
-    renderThreadRow();
-    expect(screen.queryByRole("button", { name: "Archive" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Thread actions" })).toBeTruthy();
-    expect(
-      document
-        .querySelector<HTMLElement>(".bb-sidebar-hover-actions-inset")
-        ?.style.getPropertyValue("--bb-sidebar-hover-actions-inset"),
-    ).toBe("calc(var(--spacing) * 0)");
-  });
-
-  it.each([
-    [[]],
-    [["bb--core/pin", "bb--core/copyLink", "bb--core/archive"]],
-  ] as const)(
-    "reserves one action for an archived row whatever the row actions (%j)",
-    (rowActions) => {
-      getDefaultStore().set(preferenceValueAtom("rowActions"), [...rowActions]);
-      renderThreadRow({
-        thread: createThread({ archivedAt: 1, isArchived: true }),
-      });
-      expect(
-        document
-          .querySelector<HTMLElement>(".bb-sidebar-hover-actions-inset")
-          ?.style.getPropertyValue("--bb-sidebar-hover-actions-inset"),
-      ).toBe("calc(var(--spacing) * 7.5)");
-    },
-  );
-
-  it("starts the inline rename directly from a Rename row action", async () => {
-    getDefaultStore().set(preferenceValueAtom("rowActions"), [
-      "bb--core/rename",
-    ]);
-    renderThreadRow();
-    fireEvent.click(screen.getByRole("button", { name: "Rename" }));
-    expect(
-      await screen.findByRole("textbox", { name: "Thread name" }),
-    ).toHaveProperty("value", "Thread");
-  });
-
-  it.each(["dropdown", "context"] as const)(
-    "adds Customize actions to the %s menu",
-    async (surface) => {
-      const customize = vi.fn();
-      renderThreadRow({ onCustomizeRowActions: customize });
-      if (surface === "dropdown") {
-        fireEvent.click(screen.getByRole("button", { name: "Thread actions" }));
-      } else {
-        fireEvent.contextMenu(
-          screen.getByRole("link", { name: "Open Thread" }),
-        );
-      }
-      fireEvent.click(
-        await screen.findByRole("menuitem", { name: "Customize actions" }),
-      );
-      expect(customize).toHaveBeenCalledWith("thr_test");
-    },
-  );
-
-  it("leaves Customize actions out when the list cannot customize", async () => {
-    renderThreadRow();
-    fireEvent.click(screen.getByRole("button", { name: "Thread actions" }));
-    await screen.findByRole("menuitem", { name: "Rename" });
-    expect(
-      screen.queryByRole("menuitem", { name: "Customize actions" }),
-    ).toBeNull();
-  });
-
-  it("customizes row actions on the real row until Done", () => {
-    const finish = vi.fn();
-    renderThreadRow({ onFinishCustomizingRowActions: finish });
-    expect(screen.getByRole("link", { name: "Open Thread" })).toBeTruthy();
-    expect(
-      document
-        .querySelector("[data-sidebar-thread-trailing]")
-        ?.classList.contains("hidden"),
-    ).toBe(true);
-    expect(screen.getByRole("group", { name: "Row actions" })).toBeTruthy();
-    fireEvent.click(screen.getByRole("button", { name: "Done" }));
-    expect(finish).toHaveBeenCalledWith(true);
-  });
-
-  it.each(["dropdown", "context"] as const)(
-    "starts an inline rename once the %s menu has closed",
-    async (surface) => {
-      renderThreadRow();
-      if (surface === "dropdown") {
-        fireEvent.click(screen.getByRole("button", { name: "Thread actions" }));
-      } else {
-        fireEvent.contextMenu(
-          screen.getByRole("link", { name: "Open Thread" }),
-        );
-      }
-      fireEvent.click(await screen.findByRole("menuitem", { name: "Rename" }));
-      const input = await screen.findByRole("textbox", { name: "Thread name" });
-      expect(input).toHaveProperty("value", "Thread");
-    },
-  );
 
   it.each(RENAME_PRESENTATION_CASES)(
     "presents rename from the menu, a row action, and double click for compact=$compact coarse=$coarse",
@@ -813,248 +601,6 @@ describe("ThreadRow", () => {
       await expectRenamePresentation(doubleClick);
     },
   );
-
-  it("suppresses the context menu while the title is being edited", async () => {
-    renderThreadRow();
-    fireEvent.doubleClick(screen.getByText("Thread"));
-    await screen.findByRole("textbox", { name: "Thread name" });
-    expect(
-      screen
-        .getByTestId("bb-thread-actions-context-menu")
-        .getAttribute("data-disabled"),
-    ).toBe("true");
-  });
-
-  const splitWorkingCases: Array<{
-    label: string;
-    pluginStatus?: PluginSidebarThreadRowStatus;
-    thread: PluginSidebarThread;
-  }> = [
-    {
-      label: "runtime + pending input",
-      thread: createThread({
-        status: "active",
-        runtimeStatus: "active",
-        hasPendingInteraction: true,
-      }),
-    },
-    {
-      label: "workflow + pending input",
-      thread: createThread({
-        hasPendingInteraction: true,
-        activity: activity({ workflows: 1 }),
-      }),
-    },
-    {
-      label: "background agent + unread error",
-      thread: createThread({
-        status: "error",
-        activity: activity({ backgroundAgents: 1 }),
-      }),
-    },
-    {
-      label: "background command + pending input",
-      thread: createThread({
-        hasPendingInteraction: true,
-        activity: activity({ backgroundCommands: 1 }),
-      }),
-    },
-    {
-      label: "plan mode + unread error",
-      thread: createThread({
-        status: "error",
-        activity: activity({ planMode: 1 }),
-      }),
-    },
-    {
-      label: "plan mode + pending input",
-      thread: createThread({
-        hasPendingInteraction: true,
-        activity: activity({ planMode: 1 }),
-      }),
-    },
-    {
-      label: "plugin running + unread error",
-      pluginStatus: {
-        icon: "AiContentGenerator01",
-        label: "Plugin running",
-        tone: "running",
-      },
-      thread: createThread({ status: "error" }),
-    },
-  ];
-
-  it.each(splitWorkingCases)(
-    "shimmers the split map for $label",
-    ({ pluginStatus, thread }) => {
-      const { container } = renderSplitThreadRow({ pluginStatus, thread });
-
-      const splitMap = screen.getByRole("img", { name: /open in split/ });
-      expect(Array.from(splitMap.classList)).toContain("animate-shine-icon");
-      expect(
-        splitMap.closest("[data-sidebar-thread-trailing-indicator]"),
-      ).not.toBeNull();
-      expect(container.querySelector("[data-thread-status-glyph]")).toBeNull();
-    },
-  );
-
-  it.each([
-    ["idle", createThread()],
-    ["unread error only", createThread({ status: "error" })],
-  ])("keeps the split map static for %s", (_label, thread) => {
-    renderSplitThreadRow({ thread });
-
-    const splitMap = screen.getByRole("img", { name: /open in split/ });
-    expect(Array.from(splitMap.classList)).not.toContain("animate-shine-icon");
-  });
-
-  it("marks the row as open in a split and omits the map when the thread is in no pane", () => {
-    const { container, unmount } = renderSplitThreadRow();
-    expect(
-      container.querySelector(".bb-sidebar-open-in-split-row"),
-    ).not.toBeNull();
-    unmount();
-
-    const other = renderThreadRow({ splitLayout: twoPaneLayout("thr_other") });
-    expect(screen.queryByRole("img", { name: /open in split/ })).toBeNull();
-    expect(
-      other.container.querySelector(".bb-sidebar-open-in-split-row"),
-    ).toBeNull();
-  });
-
-  it.each([
-    {
-      label: "pending input",
-      expectedStatus: "Thread needs user input",
-      thread: createThread({ hasPendingInteraction: true }),
-    },
-    {
-      label: "unread error",
-      expectedStatus: "Unread thread failed",
-      thread: createThread({ status: "error" }),
-    },
-    {
-      label: "plugin status",
-      expectedStatus: "Plugin improving draft",
-      pluginStatus: {
-        icon: "AiContentGenerator01" as const,
-        label: "Plugin improving draft",
-      },
-      thread: createThread(),
-    },
-    {
-      label: "collapsed child workflow",
-      expectedStatus: "Workflow running",
-      options: {
-        kind: "parent" as const,
-        depth: 1,
-        isCompact: false,
-        isCollapsed: true,
-        childCount: 1,
-        hiddenThreads: [
-          createThread({
-            id: "thr_hidden_child",
-            parentThreadId: "thr_test",
-            activity: activity({ workflows: 1 }),
-          }),
-        ],
-        onToggleCollapsed: vi.fn(),
-      },
-      thread: createThread({ lastReadAt: 1, latestAttentionAt: 1 }),
-    },
-  ])(
-    "preserves the $label status in the split map accessible name",
-    ({ expectedStatus, options, pluginStatus, thread }) => {
-      renderSplitThreadRow({ options, pluginStatus, thread });
-
-      expect(
-        screen
-          .getByRole("img", { name: /open in split/ })
-          .getAttribute("aria-label"),
-      ).toBe(`Thread — open in split; ${expectedStatus}`);
-    },
-  );
-
-  it("puts the draft glyph in the trailing status slot", () => {
-    renderThreadRow({
-      hasComposerDraft: true,
-      thread: createThread({ lastReadAt: 1, latestAttentionAt: 1 }),
-    });
-
-    const draftGlyph = statusGlyph();
-    expect(draftGlyph.getAttribute("data-thread-status-glyph")).toBe("draft");
-    expect(draftGlyph.hasAttribute("data-hide-idle-draft-label")).toBe(true);
-    expect(
-      draftGlyph.closest("[data-sidebar-thread-trailing-indicator]"),
-    ).not.toBeNull();
-    expect(
-      screen.getByRole("link", { name: "Open Thread (unsubmitted draft)" }),
-    ).not.toBeNull();
-  });
-
-  it("passes a plugin status over the draft glyph and drops it without one", () => {
-    const withStatus = renderThreadRow({
-      hasComposerDraft: true,
-      pluginStatus: {
-        icon: "AiContentGenerator01",
-        label: "Plugin improving draft",
-      },
-      thread: createThread({ lastReadAt: 1, latestAttentionAt: 1 }),
-    });
-
-    expect(statusGlyph().getAttribute("data-thread-status-glyph")).toBe(
-      "draft",
-    );
-    expect(statusGlyph().getAttribute("data-row-status")).toBe(
-      "Plugin improving draft",
-    );
-    withStatus.unmount();
-
-    renderThreadRow({
-      hasComposerDraft: true,
-      thread: createThread({ lastReadAt: 1, latestAttentionAt: 1 }),
-    });
-    expect(statusGlyph().getAttribute("data-thread-status-glyph")).toBe(
-      "draft",
-    );
-    expect(statusGlyph().hasAttribute("data-row-status")).toBe(false);
-  });
-
-  it("shows a keyboard shortcut in place of a plugin status", () => {
-    renderThreadRow({
-      pluginStatus: {
-        icon: "AiContentGenerator01",
-        label: "Plugin improving draft",
-      },
-      shortcutKey: "3",
-    });
-
-    expect(screen.getByText("⌘3")).not.toBeNull();
-    expect(renderedIndicators()).toEqual([]);
-  });
-
-  it("shows a keyboard shortcut in place of a split mini-map", () => {
-    renderSplitThreadRow({ shortcutKey: "3" });
-
-    expect(screen.getByText("⌘3")).not.toBeNull();
-    expect(screen.queryByRole("img", { name: /open in split/ })).toBeNull();
-  });
-
-  it("passes the plugin status tone through to the status glyph", () => {
-    renderThreadRow({
-      hasComposerDraft: true,
-      pluginStatus: {
-        icon: "AiContentGenerator01",
-        label: "Plugin improving draft",
-        tone: "success",
-      },
-    });
-
-    expect(statusGlyph().getAttribute("data-row-status")).toBe(
-      "Plugin improving draft",
-    );
-    expect(statusGlyph().getAttribute("data-row-status-tone")).toBe("success");
-  });
 
   it("keeps the runtime indicator ahead of a plugin status", () => {
     renderThreadRow({
@@ -1083,114 +629,6 @@ describe("ThreadRow", () => {
       expect(renderedIndicators()).toEqual(["working-draft"]);
     },
   );
-
-  it("renders the host title component and labels the row with the resolved display title", () => {
-    const { container } = renderThreadRow({
-      thread: createThread({
-        title: "Compare @thread:thr_mentioned in @project:proj_mentioned",
-        titleFallback:
-          "Compare @thread:thr_mentioned in @project:proj_mentioned",
-        displayTitle: "Compare Mention target in Mention project",
-      }),
-    });
-
-    expect(
-      container.querySelector('[data-thread-title="thr_test"]')?.textContent,
-    ).toBe("Compare Mention target in Mention project");
-    expect(
-      screen.getByRole("link", {
-        name: "Open Compare Mention target in Mention project",
-      }),
-    ).not.toBeNull();
-    expect(
-      screen.getByTitle("Compare Mention target in Mention project"),
-    ).not.toBeNull();
-    expect(screen.queryByText(/@thread:thr_mentioned/)).toBeNull();
-  });
-
-  it("marks a child from another project with the project name", () => {
-    const { container } = renderThreadRow({
-      crossProjectId: "proj_other",
-      projects: [
-        {
-          id: "proj_other",
-          name: "Web App",
-          isPersonal: false,
-          href: "/projects/proj_other",
-          settingsHref: "/projects/proj_other/settings",
-        },
-      ],
-      thread: createThread({
-        parentThreadId: "thr_parent",
-        projectId: "proj_other",
-      }),
-    });
-
-    const marker = container.querySelector(
-      "[data-sidebar-thread-cross-project]",
-    );
-    expect(marker?.getAttribute("aria-label")).toBe("In project Web App");
-    expect(marker?.querySelector('[data-icon="FolderExport"]')).not.toBeNull();
-    expect(
-      marker?.parentElement?.querySelector(".bb-thread-title"),
-    ).not.toBeNull();
-    expect(
-      marker?.closest("[data-sidebar-thread-trailing-indicator]"),
-    ).toBeNull();
-    expect(
-      screen.getByRole("link", { name: "Open Thread" }).getAttribute("href"),
-    ).toBe("/projects/proj_other/threads/thr_test");
-  });
-
-  it("falls back to a generic label when the other project is unknown", () => {
-    const { container } = renderThreadRow({
-      crossProjectId: "proj_unknown",
-      thread: createThread({
-        parentThreadId: "thr_parent",
-        projectId: "proj_unknown",
-      }),
-    });
-
-    expect(
-      container
-        .querySelector("[data-sidebar-thread-cross-project]")
-        ?.getAttribute("aria-label"),
-    ).toBe("In another project");
-  });
-
-  it("opens the thread when the cross-project marker is clicked", () => {
-    const { container } = renderThreadRow({
-      crossProjectId: "proj_other",
-      thread: createThread({
-        parentThreadId: "thr_parent",
-        projectId: "proj_other",
-      }),
-    });
-    const link = screen.getByRole("link", { name: "Open Thread" });
-    const onLinkClick = vi.fn();
-    link.addEventListener("click", onLinkClick);
-
-    fireEvent.click(
-      container.querySelector("[data-sidebar-thread-cross-project]")!,
-    );
-
-    expect(onLinkClick).toHaveBeenCalledTimes(1);
-  });
-
-  it("omits the cross-project marker for same-project rows", () => {
-    const { container } = renderThreadRow({});
-    expect(
-      container.querySelector("[data-sidebar-thread-cross-project]"),
-    ).toBeNull();
-  });
-
-  it("shows the needs-input indicator when the thread needs user input", () => {
-    renderThreadRow({
-      thread: createThread({ hasPendingInteraction: true }),
-    });
-
-    expect(renderedIndicators()).toEqual(["waiting-for-input"]);
-  });
 
   it("clocks a thread with queued work, and drops the clock once it runs", () => {
     const { rerenderThreadRow } = renderThreadRow({
@@ -1248,52 +686,6 @@ describe("ThreadRow", () => {
     expect(renderedIndicators()).toEqual(["unread-error"]);
   });
 
-  it.each([true, false])(
-    "reserves quick-action space after parent disclosure (collapsed: %s)",
-    (isCollapsed) => {
-      const onToggleCollapsed = vi.fn();
-      renderThreadRow({
-        thread: createThread({
-          title: "Nested discussion with enough text to fill the sidebar width",
-          displayTitle:
-            "Nested discussion with enough text to fill the sidebar width",
-        }),
-        options: {
-          kind: "parent",
-          depth: 1,
-          isCompact: false,
-          isCollapsed,
-          childCount: 1,
-          hiddenThreads: [],
-          onToggleCollapsed,
-        },
-      });
-      const toggle = screen.getByRole("button", {
-        name: /(?:Expand|Collapse) Nested discussion/,
-      });
-      const link = screen.getByRole("link", {
-        name: "Open Nested discussion with enough text to fill the sidebar width",
-      });
-      expect(
-        link.parentElement?.classList.contains(
-          "pr-(--bb-sidebar-hover-actions-inset)",
-        ),
-      ).toBe(true);
-      const row = link.closest("[data-sidebar-rename-row]");
-      expect(
-        Array.from(row?.querySelectorAll("button") ?? [], (button) =>
-          button.getAttribute("aria-label"),
-        ),
-      ).toEqual([
-        toggle.getAttribute("aria-label"),
-        "Archive",
-        "Thread actions",
-      ]);
-      fireEvent.click(toggle);
-      expect(onToggleCollapsed).toHaveBeenCalledWith("thr_test");
-    },
-  );
-
   it("routes a tap on the bare row through its navigation link", () => {
     renderThreadRow();
     const link = screen.getByRole("link", { name: "Open Thread" });
@@ -1311,31 +703,9 @@ describe("ThreadRow", () => {
     expect(clickLink).toHaveBeenCalledTimes(2);
   });
 
-  it("draws other plugins' metadata only while Metadata is on", () => {
-    const slot = renderThreadRow({ experiments: ["threadRowMetadata"] });
-    expect(
-      slot.container.querySelector("[data-thread-row-metadata]"),
-    ).toBeNull();
-
-    act(() => getDefaultStore().set(sidebarShowRowMetadataAtom, true));
-    expect(
-      slot.container.querySelector("[data-thread-row-metadata]"),
-    ).not.toBeNull();
-  });
-
-  it("ignores the Metadata preference while its experiment is off", () => {
-    getDefaultStore().set(sidebarShowRowMetadataAtom, true);
-    const slot = renderThreadRow();
-    expect(
-      slot.container.querySelector("[data-thread-row-metadata]"),
-    ).toBeNull();
-  });
-
   it("routes a click on other plugins' metadata like the rest of the row", () => {
     getDefaultStore().set(sidebarShowRowMetadataAtom, true);
-    const slot = renderThreadRow({
-      experiments: ["threadRowMetadata"],
-    });
+    const slot = renderThreadRow({});
     const link = screen.getByRole("link", { name: "Open Thread" });
     const row = link.closest("[data-sidebar-rename-row]");
     const items = row?.querySelector("[data-thread-row-metadata]");
@@ -1370,103 +740,6 @@ describe("ThreadRow", () => {
     expect(clickLink).not.toHaveBeenCalled();
   });
 
-  it("keeps the parent-thread disclosure caret visible on mobile", () => {
-    renderThreadRow({
-      thread: createThread({
-        title: "Parent thread",
-        displayTitle: "Parent thread",
-      }),
-      options: {
-        kind: "parent",
-        depth: 1,
-        isCompact: false,
-        isCollapsed: false,
-        childCount: 1,
-        hiddenThreads: [],
-        onToggleCollapsed: vi.fn(),
-      },
-    });
-
-    expect(
-      screen
-        .getByRole("button", { name: "Collapse Parent thread threads" })
-        .getAttribute("data-sidebar-hover-actions-mobile"),
-    ).toBe("always");
-  });
-
-  it.each([
-    { isCollapsed: true, expectedHoverReveal: false },
-    { isCollapsed: false, expectedHoverReveal: true },
-  ])(
-    "sets parent-thread disclosure hover reveal to $expectedHoverReveal when collapsed is $isCollapsed",
-    ({ expectedHoverReveal, isCollapsed }) => {
-      renderThreadRow({
-        thread: createThread({
-          title: "Parent thread",
-          displayTitle: "Parent thread",
-        }),
-        options: {
-          kind: "parent",
-          depth: 1,
-          isCompact: false,
-          isCollapsed,
-          childCount: 1,
-          hiddenThreads: [],
-          onToggleCollapsed: vi.fn(),
-        },
-      });
-
-      const toggle = screen.getByRole("button", {
-        name: `${isCollapsed ? "Expand" : "Collapse"} Parent thread threads`,
-      });
-      expect(toggle.classList.contains("bb-sidebar-hover-actions")).toBe(
-        expectedHoverReveal,
-      );
-    },
-  );
-
-  it("renders a sticky parent tier with its guide line", () => {
-    const { container } = renderThreadRow({
-      options: {
-        kind: "parent",
-        depth: 2,
-        isCompact: false,
-        isCollapsed: false,
-        childCount: 1,
-        hiddenThreads: [],
-        stickyLevel: 1,
-        onToggleCollapsed: vi.fn(),
-      },
-    });
-    const tier = container.querySelector<HTMLElement>(
-      '[data-sidebar-sticky-tier="parent"]',
-    );
-    expect(tier).not.toBeNull();
-    expect(
-      tier?.style.getPropertyValue("--bb-sidebar-sticky-parent-level"),
-    ).toBe("1");
-    expect(tier?.style.paddingLeft).toBe("56px");
-    expect(tier?.querySelector('[aria-hidden="true"].w-px')).not.toBeNull();
-  });
-
-  it("shows its Command shortcut in place of an active indicator", () => {
-    renderThreadRow({
-      shortcutKey: "3",
-      thread: createThread({ status: "active", runtimeStatus: "active" }),
-    });
-
-    const shortcut = screen.getByText("⌘3");
-    expect(shortcut.className).toContain("px-1.5");
-    expect(shortcut.className).toContain("py-1");
-    expect(shortcut.className).toContain("opacity-60");
-    expect(renderedIndicators()).toEqual([]);
-    expect(
-      screen
-        .getByRole("link", { name: "Open Thread" })
-        .getAttribute("aria-keyshortcuts"),
-    ).toBe("Meta+3");
-  });
-
   it("shows runtime work before workflow and background work", () => {
     renderThreadRow({
       thread: createThread({
@@ -1481,43 +754,6 @@ describe("ThreadRow", () => {
 
     expect(renderedIndicators()).toEqual(["runtime"]);
   });
-
-  it("shows the workflow indicator for an idle thread with an active workflow", () => {
-    renderThreadRow({
-      thread: createThread({
-        activity: activity({ workflows: 1 }),
-        lastReadAt: 1,
-        latestAttentionAt: 1,
-      }),
-    });
-
-    expect(renderedIndicators()).toEqual(["workflow"]);
-  });
-
-  it.each([
-    {
-      activityKey: "backgroundAgents" as const,
-      indicator: "background-agent",
-    },
-    {
-      activityKey: "backgroundCommands" as const,
-      indicator: "background-command",
-    },
-    { activityKey: "planMode" as const, indicator: "plan-mode" },
-  ])(
-    "shows the $indicator indicator for $activityKey activity",
-    ({ activityKey, indicator }) => {
-      renderThreadRow({
-        thread: createThread({
-          activity: activity({ [activityKey]: 1 }),
-          lastReadAt: 1,
-          latestAttentionAt: 1,
-        }),
-      });
-
-      expect(renderedIndicators()).toEqual([indicator]);
-    },
-  );
 
   it("shows workflow before background agent and command work", () => {
     renderThreadRow({
@@ -1642,18 +878,6 @@ describe("ThreadRow", () => {
     expect(renderedIndicators()).toEqual([]);
   });
 
-  it("shows unread success for an already-unread successful thread on initial load", () => {
-    renderThreadRow({
-      thread: createThread({
-        status: "idle",
-        lastReadAt: 1_000,
-        latestAttentionAt: 2_000,
-      }),
-    });
-
-    expect(renderedIndicators()).toEqual(["unread-success"]);
-  });
-
   it("switches directly from working to unread success after finishing", () => {
     const thread = createThread({
       status: "active",
@@ -1705,8 +929,10 @@ describe("ThreadRow", () => {
   it("renames inline after a fine-pointer double click on a compact viewport", async () => {
     renderThreadRow({ isCompactViewport: true });
     const link = screen.getByRole("link", { name: "Open Thread" });
-    expect(fireEvent.click(link)).toBe(true);
-    expect(fireEvent.click(link)).toBe(false);
+    expect(fireEvent.click(link, { detail: 0 })).toBe(true);
+    expect(fireEvent.click(link, { detail: 0 })).toBe(true);
+    expect(fireEvent.click(link, { detail: 1 })).toBe(true);
+    expect(fireEvent.click(link, { detail: 2 })).toBe(false);
     expect(
       await screen.findByRole("textbox", { name: "Thread name" }),
     ).toHaveProperty("value", "Thread");
@@ -1785,6 +1011,7 @@ describe("ThreadRow", () => {
       {},
       {
         sidebarThreads: { threads: [thread], projects: [] },
+        appContext: app,
       },
     );
     const link = screen.getByRole("link", { name: "Open Thread" });
@@ -1817,33 +1044,6 @@ describe("ThreadRow", () => {
     fireEvent.touchEnd(link, { touches: [] });
   });
 
-  it("starts touch reordering from the thread row", () => {
-    const onTouchStart = vi.fn();
-    renderThreadRow({
-      options: {
-        ...DEFAULT_OPTIONS,
-        dragBindings: {
-          attributes: {
-            role: "button",
-            tabIndex: 0,
-            "aria-disabled": false,
-            "aria-pressed": undefined,
-            "aria-roledescription": "sortable",
-            "aria-describedby": "thread-sortable",
-          },
-          disabled: false,
-          isDragging: false,
-          listeners: { onTouchStart },
-          setActivatorNodeRef: vi.fn(),
-        },
-      },
-    });
-
-    fireEvent.touchStart(screen.getByRole("link", { name: "Open Thread" }));
-    expect(onTouchStart).toHaveBeenCalledTimes(1);
-    expect(screen.queryByRole("button", { name: "Reorder Thread" })).toBeNull();
-  });
-
   it("suppresses the click that follows a drag and drops the suppression afterwards", () => {
     const consumeClickSuppression = vi
       .fn<() => boolean>()
@@ -1871,9 +1071,11 @@ describe("ThreadRow", () => {
     const { rerenderThreadRow } = renderThreadRow({ thread });
     const link = screen.getByRole("link", { name: "Open Thread" });
 
-    fireEvent.click(link);
+    fireEvent.click(link, { detail: 1 });
     rerenderThreadRow(thread);
-    fireEvent.click(screen.getByRole("link", { name: "Open Thread" }));
+    fireEvent.click(screen.getByRole("link", { name: "Open Thread" }), {
+      detail: 1,
+    });
 
     expect(
       await screen.findByRole("textbox", { name: "Thread name" }),

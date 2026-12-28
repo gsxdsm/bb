@@ -258,7 +258,7 @@ export function installForeignDomMutationGuard(): void {
     T extends Node,
   >(this: Node, node: T, child: Node | null): T {
     if (refusePluginReparent(node, this)) return node;
-    if (child !== null && child.parentNode !== this) {
+    if (child != null && child.parentNode !== this) {
       recordSuppression("insertBefore", child, this);
       try {
         nativeInsertBefore.call(this, node, null);
@@ -488,9 +488,7 @@ export function installForeignDomMutationGuard(): void {
   }
 
   if (NativeMutationObserver !== null) {
-    window.MutationObserver = class IsolatedMutationObserver extends (
-      NativeMutationObserver
-    ) {
+    window.MutationObserver = class IsolatedMutationObserver extends NativeMutationObserver {
       constructor(callback: MutationCallback) {
         const label = isolationLabel;
         super(

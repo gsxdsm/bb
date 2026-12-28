@@ -50,8 +50,9 @@ fresh worktree on the same machine.
 
 ## Run script
 
-**Run** (also **Run workspace script** in the command palette, Mod+R by
-default) reads the run script from the workspace's checkout, the way Conductor
+**Run** (also **Run workspace script** in the command palette, Mod+Alt+R by
+default: ⌥⌘R on macOS, Ctrl+Alt+R elsewhere; bb keeps Mod+R for reloading
+the window) reads the run script from the workspace's checkout, the way Conductor
 does:
 
 ```toml
@@ -74,16 +75,16 @@ their workspace's glyph.
 ## How it works
 
 The plugin replaces bb's sidebar thread list through
-`app.slots.experimental_threadList`, the thread title through
-`app.slots.experimental_threadHeaderTitle`, and adds the tab strip with
-`app.slots.experimental_threadHeaderRow`. The Untitled page is a `navPanel`
+`ctx.threadsView.list`, the thread title through
+`ctx.threadsView.headerTitle`, and adds the tab strip with
+`ctx.threadsView.headerRow`. The Untitled page is a `navPanel`
 (`/plugins/conductor/new/<environmentId>`) hidden from navigation, with its own
-header title and `experimental_NewThreadComposer`. It reads threads from
-`experimental_useSidebarThreads`, line counts from the Git plugin's `status`
+header title and `NewThreadComposer`. It reads threads from
+`useSidebarThreads`, line counts from the Git plugin's `status`
 read, and pull requests from the GitHub PR Status plugin's `pullRequests`
 read; without either plugin those parts are simply left out. Which projects
 are expanded and the last chat opened in each workspace are kept in this
 browser's local storage.
 
-Switch back to bb's own list under Settings → Appearance → Sidebar, or disable
-the plugin.
+Switch back to bb's own list under Settings → Appearance → Sidebar thread
+list, or disable the plugin.

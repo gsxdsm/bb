@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
+import { searchPluginCatalog } from "./plugin-catalog-queries";
 import {
   applyPluginUpdate,
   checkPluginUpdates,
-  searchPluginCatalog,
-} from "./plugin-catalog-queries";
+} from "./plugin-management-queries";
 
 function fetchReturning(body: unknown, status = 200): typeof fetch {
   return async () =>
@@ -152,6 +152,7 @@ describe("plugin catalog queries", () => {
           publisherKey: "acme-plugins",
           publisherLabel: "Acme Plugins",
           official: false,
+          listings: [],
           author: {
             name: "Acme",
             github: null,

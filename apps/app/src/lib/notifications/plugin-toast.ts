@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import { isValidElement, type ReactNode } from "react";
 import type {
   Action,
   ExternalToast,
@@ -9,13 +9,18 @@ import {
   type AppToastOptions,
   type AppToastTone,
 } from "@/components/ui/app-toast";
-import { withSonnerToast } from "@/components/ui/app-toast-runtime";
+import {
+  readSonnerToasts,
+  withSonnerToast,
+} from "@/components/ui/app-toast-runtime";
 
 type SonnerToast = typeof sonnerToastFunction;
 type ToastTitle = Parameters<SonnerToast>[0];
+type PromiseExtendedResult = ExternalToast & { message: ReactNode };
+type PromiseResultValue = ReactNode | PromiseExtendedResult;
 type PromiseResult<Data> =
-  | ReactNode
-  | ((data: Data) => ReactNode | Promise<ReactNode>);
+  | PromiseResultValue
+  | ((data: Data) => PromiseResultValue | Promise<PromiseResultValue>);
 type PromiseOptions<Data> = Omit<ExternalToast, "description"> & {
   loading?: ReactNode;
   success?: PromiseResult<Data>;
@@ -26,6 +31,18 @@ type PromiseOptions<Data> = Omit<ExternalToast, "description"> & {
 
 function resolveNode(value: ReactNode | (() => ReactNode)): ReactNode {
   return typeof value === "function" ? value() : value;
+}
+
+function isExtendedResult(
+  value: PromiseResultValue,
+): value is PromiseExtendedResult {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    !Array.isArray(value) &&
+    !isValidElement(value) &&
+    "message" in value
+  );
 }
 
 function isAction(value: ReactNode | Action): value is Action {
@@ -97,14 +114,14 @@ const SONNER_METHODS = {
 let nextPromiseToastId = 0;
 let nextRawToastId = 0;
 
-export function createPluginToast(sonnerToast: SonnerToast): SonnerToast {
+export function createPluginToast(): SonnerToast {
   const toneMethod =
     (tone: AppToastTone) =>
     (title: ToastTitle, data?: ExternalToast): string | number => {
       const options = toAppToastOptions(data);
       if (options !== null) return appToast[tone](resolveNode(title), options);
       const id = data?.id ?? `plugin-raw-toast-${(nextRawToastId += 1)}`;
-      withSonnerToast(() => {
+      withSonnerToast((sonnerToast) => {
         sonnerToast[SONNER_METHODS[tone]](title, { ...data, id });
       }, id);
       return id;
@@ -133,9 +150,13 @@ export function createPluginToast(sonnerToast: SonnerToast): SonnerToast {
       result: PromiseResult<Value>,
       value: Value,
     ) => {
-      const title = typeof result === "function" ? await result(value) : result;
+      const resolved =
+        typeof result === "function" ? await result(value) : result;
+      const { message: title, ...extra } = isExtendedResult(resolved)
+        ? resolved
+        : { message: resolved };
       if (title === undefined) appToast.dismiss(options.id);
-      else toneMethod(tone)(title, options);
+      else toneMethod(tone)(title, { ...options, ...extra, id: options.id });
     };
     const settlePending = async () => {
       try {
@@ -167,12 +188,12 @@ export function createPluginToast(sonnerToast: SonnerToast): SonnerToast {
       data?: ExternalToast,
     ) => {
       const id = data?.id ?? `plugin-raw-toast-${(nextRawToastId += 1)}`;
-      withSonnerToast(() => {
+      withSonnerToast((sonnerToast) => {
         sonnerToast.custom(render, { ...data, id });
       }, id);
       return id;
     },
-    getHistory: sonnerToast.getHistory,
-    getToasts: sonnerToast.getToasts,
+    getHistory: () => readSonnerToasts().history,
+    getToasts: () => readSonnerToasts().active,
   });
 }

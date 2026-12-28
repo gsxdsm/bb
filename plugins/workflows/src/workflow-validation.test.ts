@@ -51,28 +51,78 @@ describe("workflow validation", () => {
         ),
         "env-1",
         catalog({
-          loadModels: async () => ({
-            modelLoadError: null,
-            selectedOnlyModels: [],
-            models: [
-              {
-                id: "gpt-test",
-                model: "gpt-test",
-                reasoningDiscovery: discovery,
-                supportedReasoningEfforts: [],
-                defaultReasoningEffort: "medium",
-              },
-            ],
-          }),
+          loadModels: async (_environmentId, _providerId, selectedModel) => {
+            expect(selectedModel).toBe("gpt-test");
+            return {
+              modelLoadError: null,
+              selectedOnlyModels: [],
+              models: [
+                {
+                  id: "gpt-test",
+                  model: "gpt-test",
+                  reasoningDiscovery: discovery,
+                  supportedReasoningEfforts: [],
+                  defaultReasoningEffort: "medium",
+                },
+              ],
+            };
+          },
         }),
       );
       if (accepted) {
         await expect(validation).resolves.toMatchObject({ valid: true });
+      } else if (discovery === "unknown") {
+        await expect(validation).rejects.toThrow(
+          'Could not verify reasoning level "medium" for literal workflow selection codex/gpt-test',
+        );
       } else {
         await expect(validation).rejects.toThrow("Unsupported reasoning level");
       }
     },
   );
+
+  it("discovers reasoning levels for a model whose levels are unknown", async () => {
+    const requests: Array<string | undefined> = [];
+    await expect(
+      validateWorkflowSource(
+        `${SOURCE}\nreturn agent("again", { provider: "codex", model: "gpt-test", reasoningLevel: "high" });`.replace(
+          'reasoningLevel: "medium"',
+          'reasoningLevel: "high"',
+        ),
+        "env-1",
+        catalog({
+          loadModels: async (_environmentId, _providerId, selectedModel) => {
+            requests.push(selectedModel);
+            return {
+              modelLoadError: null,
+              selectedOnlyModels: [],
+              models: [
+                selectedModel === "gpt-test"
+                  ? {
+                      id: "gpt-test",
+                      model: "gpt-test",
+                      reasoningDiscovery: "known",
+                      defaultReasoningEffort: "medium",
+                      supportedReasoningEfforts: [
+                        { reasoningEffort: "medium" },
+                        { reasoningEffort: "high" },
+                      ],
+                    }
+                  : {
+                      id: "gpt-test",
+                      model: "gpt-test",
+                      reasoningDiscovery: "unknown",
+                      defaultReasoningEffort: "medium",
+                      supportedReasoningEfforts: [],
+                    },
+              ],
+            };
+          },
+        }),
+      ),
+    ).resolves.toMatchObject({ valid: true });
+    expect(requests).toEqual(["gpt-test"]);
+  });
 
   it("validates every safely discoverable literal tuple", async () => {
     await expect(
@@ -182,7 +232,7 @@ describe("workflow validation", () => {
     ).rejects.toThrow("Unsupported reasoning");
   });
 
-  it("rejects selected-only models for explicit literal selections", async () => {
+  it("accepts selected-only models for explicit literal selections", async () => {
     await expect(
       validateWorkflowSource(
         SOURCE,
@@ -203,6 +253,6 @@ describe("workflow validation", () => {
           }),
         }),
       ),
-    ).rejects.toThrow("Model mismatch");
+    ).resolves.toMatchObject({ valid: true });
   });
 });

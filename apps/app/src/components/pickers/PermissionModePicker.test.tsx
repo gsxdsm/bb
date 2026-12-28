@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
 
-import { cleanup, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, it, vi } from "vitest";
 import { PermissionModePicker } from "./PermissionModePicker";
+import { expectNonmodalPicker } from "@/test/nonmodal-picker";
 
 const permissionOptions = [
   { value: "accept-edits", label: "Accept Edits" },
@@ -16,25 +17,20 @@ afterEach(() => {
 });
 
 describe("PermissionModePicker", () => {
-  it("can show an effective display override without changing the selected value", () => {
-    const onChange = vi.fn();
+  it("keeps the page interactive and closes when focus leaves", async () => {
     render(
       <PermissionModePicker
-        value="full"
+        value="auto"
         options={permissionOptions}
-        onChange={onChange}
+        onChange={vi.fn()}
         supported
-        displayOverride={{
-          label: "Plan Mode",
-          compactLabel: "Plan",
-          description:
-            "Claude Code will plan without normal full-access execution.",
-        }}
       />,
     );
-
     const trigger = screen.getByRole("button", { name: "Permission mode" });
-    expect(trigger.textContent).toContain("Plan Mode");
-    expect(trigger.textContent).not.toContain("Full Access");
+    await expectNonmodalPicker({
+      trigger,
+      open: () => fireEvent.keyDown(trigger, { key: "Enter" }),
+      content: () => screen.queryByRole("menu"),
+    });
   });
 });

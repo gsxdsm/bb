@@ -1,5 +1,10 @@
 import { atom } from "jotai";
-import { defaultAppSettings, defaultAppTheme } from "@bb/domain";
+import {
+  defaultAppSettings,
+  defaultAppTheme,
+  defaultExperiments,
+  graduatedExperiments,
+} from "@bb/domain";
 import type { WorkspaceOpenTarget } from "@bb/host-daemon-contract";
 import type { HostDaemonStatusSnapshot } from "./api-host-daemon";
 import type { SystemConfigResponse } from "@bb/server-contract";
@@ -18,31 +23,25 @@ import { setStreamTraceEnabled } from "./stream-trace";
 import { wsManager } from "./ws";
 
 const unavailableSystemConfig: SystemConfigResponse = {
+  serverId: "",
+  routes: [],
   serverAccess: {
     providers: [],
-    defaultProviderId: "direct",
     effectiveUrl: null,
     urlSource: null,
+    localNetwork: {
+      bindHost: "127.0.0.1",
+      addresses: [],
+      listenerError: null,
+    },
   },
   generalSettings: defaultAppSettings,
   keybindings: [],
   defaultKeybindings: [],
   keybindingOverrides: [],
   performanceDiagnosticsAvailable: false,
-  experiments: {
-    agentCpuPriority: false,
-    compactExpiredCache: false,
-    dismissReadNotifications: false,
-    serverMove: false,
-    performanceDiagnostics: false,
-    pluginUpdates: false,
-    resumeThreadsAfterRestart: false,
-    skipFocusedThreadNotifications: false,
-    threadContextCard: false,
-    threadRowMetadata: false,
-    updateWhenIdle: false,
-    walCheckpointWorker: false,
-  },
+  experiments: { ...defaultExperiments, ...graduatedExperiments },
+  requireSignIn: false,
   appearance: defaultAppTheme,
   customThemes: [],
   pluginThemes: [],

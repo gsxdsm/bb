@@ -1,4 +1,4 @@
-import { getThread, setAiServiceSelection, threads } from "@bb/db";
+import { getThread, threads } from "@bb/db";
 import { eq } from "drizzle-orm";
 import {
   encodeClientTurnRequestIdNumber,
@@ -25,6 +25,7 @@ import {
   type TestAppHarness,
 } from "../helpers/test-app.js";
 import { registerFakeAiService } from "../helpers/ai-services.js";
+import { storeAttachment } from "../../src/services/projects/attachments.js";
 
 const completeTitle = vi.fn<(prompt: string) => Promise<string>>();
 
@@ -35,7 +36,6 @@ function withTitleService<T>(
     registerFakeAiService(harness.deps.aiServices, {
       id: "codex",
       pluginId: "provider-codex",
-      builtin: true,
       complete: (prompt) => completeTitle(prompt),
     });
     return run(harness);
@@ -232,6 +232,54 @@ describe("thread title regeneration", () => {
     });
   });
 
+  it("reads a pasted text task and follow-up", async () => {
+    completeTitle.mockResolvedValue("Fix Burn Cursor token counts");
+    await withTitleService(async (harness) => {
+      const thread = seedTitledThread(harness, "Thread thr_t3hu");
+      const pasted = (text: string) =>
+        storeAttachment(
+          harness.deps.db,
+          harness.deps.config.dataDir,
+          thread.projectId,
+          new File([text], "Pasted text.txt", { type: "text/plain" }),
+        );
+      const task = await pasted(
+        "Fix how the Burn plugin counts Cursor tokens.\n\n## Goal\nMatch the billed usage.",
+      );
+      const followUp = await pasted("Also check the AI Usage plugin totals.");
+      seedTurnRequest(harness, {
+        threadId: thread.id,
+        sequence: 1,
+        initiator: "user",
+        target: { kind: "thread-start" },
+        input: [{ type: "localFile", path: task.path, name: task.name }],
+      });
+      seedTurnRequest(harness, {
+        threadId: thread.id,
+        sequence: 2,
+        initiator: "user",
+        target: { kind: "new-turn" },
+        input: [
+          ...textInput("And this:"),
+          { type: "localFile", path: followUp.path, name: followUp.name },
+        ],
+      });
+
+      expect((await regenerate(harness, thread.id)).status).toBe(200);
+
+      const prompt = sentPrompt();
+      expect(prompt).toContain(
+        "Task:\nFix how the Burn plugin counts Cursor tokens. ## Goal Match the billed usage.",
+      );
+      expect(prompt).toContain(
+        "- And this: Also check the AI Usage plugin totals.",
+      );
+      expect(getThread(harness.db, thread.id)?.title).toBe(
+        "Fix Burn Cursor token counts",
+      );
+    });
+  });
+
   it("keeps the original task, the latest messages, and the latest replies of a long thread", async () => {
     completeTitle.mockResolvedValue("Ship the release checklist");
     await withTitleService(async (harness) => {
@@ -326,8 +374,11 @@ describe("thread title regeneration", () => {
     },
     {
       name: "thread titles are turned off",
-      arrange: (harness: TestAppHarness) => {
-        setAiServiceSelection(harness.db, "thread-title", { mode: "off" });
+      arrange: async (harness: TestAppHarness) => {
+        await harness.deps.aiServices.select({
+          task: "thread-title",
+          selection: { mode: "off" },
+        });
       },
       status: 501,
       message: "Turned off in Settings → AI services",
@@ -336,7 +387,7 @@ describe("thread title regeneration", () => {
     "keeps the current title and explains why when $name",
     async ({ arrange, status, message }) => {
       await withTitleService(async (harness) => {
-        arrange(harness);
+        await arrange(harness);
         const thread = seedTitledThread(harness, "My chosen title");
         seedTurnRequest(harness, {
           threadId: thread.id,

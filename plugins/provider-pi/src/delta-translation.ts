@@ -1,11 +1,9 @@
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
-import {
-  isContextOverflow,
-  isRetryableAssistantError,
-  type AssistantMessage,
-} from "@earendil-works/pi-ai";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
+import { isContextOverflow } from "@earendil-works/pi-ai/utils/overflow";
+import { isRetryableAssistantError } from "@earendil-works/pi-ai/utils/retry";
 import {
   ZERO_TOKEN_USAGE,
   addTokenUsage,
@@ -28,7 +26,7 @@ import {
   type ProviderErrorInfo,
   type ThreadDelta,
   type ThreadEventTokenUsageBreakdown,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@get-bb/plugin/provider-bridge";
 import { toCanonicalPiModelId } from "./model-list.js";
 import { piVisibilityMetadata } from "./visibility.js";
 import { runSettlementError } from "./bridge/run-settlement.js";
@@ -551,16 +549,14 @@ export function createPiDeltaTranslator(
     const thinkingIndexes = openThinkingStreams.get(streamKey) ?? [];
     openThinkingStreams.delete(streamKey);
     return [
-      ...[...thinkingIndexes].map(
-        (contentIndex): ThreadDelta => ({
-          kind: "item.textClose",
-          key: {
-            channel: thinkingStreamChannel(contentIndex),
-            ...parentRefField,
-          },
-          channel: "reasoningText",
-        }),
-      ),
+      ...[...thinkingIndexes].map((contentIndex): ThreadDelta => ({
+        kind: "item.textClose",
+        key: {
+          channel: thinkingStreamChannel(contentIndex),
+          ...parentRefField,
+        },
+        channel: "reasoningText",
+      })),
       {
         kind: "item.textClose",
         key: { channel: ASSISTANT_STREAM_KEY, ...parentRefField },
@@ -1201,7 +1197,6 @@ export function createPiDeltaTranslator(
                 ...parentRefField,
               },
               text: snapshot,
-              noTurnFallback: noTurnFallbackFor(piEvent.data, context),
             },
           ];
         }
@@ -1213,7 +1208,6 @@ export function createPiDeltaTranslator(
               ...parentRefField,
             },
             message: extractPiToolProgressText(piEvent.data),
-            noTurnFallback: noTurnFallbackFor(piEvent.data, context),
           },
         ];
       }

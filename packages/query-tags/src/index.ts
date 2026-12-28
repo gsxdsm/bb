@@ -80,6 +80,7 @@ export function useTaggedQuery<
 
 export interface TaggedQueryRegistration<Data> {
   scope: string;
+  inputTags?: readonly string[];
   tagsOf(data: Data): readonly string[];
   onInvalidate?(data: Data | undefined, tags: readonly string[] | null): void;
 }
@@ -101,6 +102,7 @@ export function taggedQueryOptions<Data>(
   markTaggedQueryMeta(meta);
   registrations.set(meta, {
     scope: registration.scope,
+    inputTags: registration.inputTags,
     tagsOf: (data) => registration.tagsOf(data as Data),
     onInvalidate: (data, tags) =>
       registration.onInvalidate?.(data as Data | undefined, tags),
@@ -163,6 +165,7 @@ export async function invalidateTags(
     const data = getTaggedReadData(client, query.queryKey);
     const matches =
       tags === null ||
+      registration.inputTags?.some((tag) => tags.includes(tag)) ||
       (data === undefined && pending === undefined) ||
       (data !== undefined &&
         registration.tagsOf(data).some((tag) => tags.includes(tag)));
@@ -342,6 +345,8 @@ function keyedRowsView(
   };
 }
 
+export const MAX_RETAINED_INACTIVE_KEYS = 256;
+
 export function createTaggedKeyedQueryOwner<Value>(options: {
   client: QueryClient;
   queryKey: QueryKey;
@@ -357,6 +362,16 @@ export function createTaggedKeyedQueryOwner<Value>(options: {
   let missingOnly = false;
   let refreshAll = false;
   const dirtyKeys = new Set<string>();
+  const inactiveKeys = new Set<string>();
+  const isKept = (key: string) => keys.has(key) || inactiveKeys.has(key);
+  const release = (key: string) => {
+    inactiveKeys.add(key);
+    for (const oldest of inactiveKeys) {
+      if (inactiveKeys.size <= MAX_RETAINED_INACTIVE_KEYS) break;
+      inactiveKeys.delete(oldest);
+      dirtyKeys.add(oldest);
+    }
+  };
   const takeSubscribedKeys = (take: (subscribed: string[]) => string[]) =>
     new Promise<string[]>((resolve) => {
       queueMicrotask(() => {
@@ -404,7 +419,7 @@ export function createTaggedKeyedQueryOwner<Value>(options: {
           refreshedAll ||= all;
           if (all)
             for (const key of Object.keys(previous?.result ?? {}))
-              dirtyKeys.add(key);
+              if (isKept(key)) dirtyKeys.add(key);
           refreshAll = false;
           const taken = subscribed.filter(
             (key) =>
@@ -433,7 +448,9 @@ export function createTaggedKeyedQueryOwner<Value>(options: {
               },
             ),
           );
-          const retained = (key: string) => !readingKeys.has(key);
+          const retained = (key: string) =>
+            !readingKeys.has(key) && isKept(key);
+          for (const key of dirtyKeys) if (!isKept(key)) dirtyKeys.delete(key);
           for (const key of requested) startedAt.set(key, started);
           previous = {
             result: Object.fromEntries([
@@ -493,6 +510,7 @@ export function createTaggedKeyedQueryOwner<Value>(options: {
       for (const key of requested) {
         if (!keys.has(key)) added = true;
         keys.set(key, (keys.get(key) ?? 0) + 1);
+        inactiveKeys.delete(key);
       }
       const cached = getTaggedReadData<KeyedData<Value>>(client, queryKey);
       const pending = requested.filter(
@@ -520,7 +538,10 @@ export function createTaggedKeyedQueryOwner<Value>(options: {
         for (const key of requested) {
           const count = (keys.get(key) ?? 1) - 1;
           if (count > 0) keys.set(key, count);
-          else keys.delete(key);
+          else {
+            keys.delete(key);
+            release(key);
+          }
         }
         queueMicrotask(() => {
           if (listeners.size === 0) {
@@ -533,30 +554,52 @@ export function createTaggedKeyedQueryOwner<Value>(options: {
   };
 }
 
+interface CommittedSelection<Selection> {
+  current: Selection | undefined;
+}
+
+function createSelectionGetter<Snapshot, Selection>(
+  getSnapshot: () => Snapshot,
+  select: (snapshot: Snapshot) => Selection,
+  committed: CommittedSelection<Selection>,
+): () => Selection {
+  let cached: { snapshot: Snapshot; value: Selection } | undefined;
+  return () => {
+    const snapshot = getSnapshot();
+    if (cached && Object.is(cached.snapshot, snapshot)) return cached.value;
+    cached = {
+      snapshot,
+      value: replaceEqualDeep(
+        cached?.value ?? committed.current,
+        select(snapshot),
+      ),
+    };
+    return cached.value;
+  };
+}
+
+function commitSelection<Selection>(
+  committed: CommittedSelection<Selection>,
+  value: Selection,
+): void {
+  committed.current = value;
+}
+
 export function useQuerySelection<Snapshot, Selection>(
   subscribe: (listener: () => void) => () => void,
   getSnapshot: () => Snapshot,
   select: (snapshot: Snapshot) => Selection,
 ): Selection {
-  const committed = useRef<{ value: Selection } | null>(null);
-  const getSelection = useMemo(() => {
-    let cached: { snapshot: Snapshot; value: Selection } | undefined;
-    return () => {
-      const snapshot = getSnapshot();
-      if (cached && Object.is(cached.snapshot, snapshot)) return cached.value;
-      cached = {
-        snapshot,
-        value: replaceEqualDeep(
-          cached?.value ?? committed.current?.value,
-          select(snapshot),
-        ),
-      };
-      return cached.value;
-    };
-  }, [getSnapshot, select]);
+  const [committed] = useState<CommittedSelection<Selection>>(() => ({
+    current: undefined,
+  }));
+  const getSelection = useMemo(
+    () => createSelectionGetter(getSnapshot, select, committed),
+    [committed, getSnapshot, select],
+  );
   const value = useSyncExternalStore(subscribe, getSelection, getSelection);
   useEffect(() => {
-    committed.current = { value };
-  }, [value]);
+    commitSelection(committed, value);
+  }, [committed, value]);
   return value;
 }

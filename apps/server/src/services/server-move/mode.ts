@@ -1,3 +1,4 @@
+import { getOwnerUserId } from "@bb/db";
 import { z } from "zod";
 import type { AppDeps } from "../../types.js";
 import type { PluginService } from "../plugins/plugin-service.js";
@@ -30,7 +31,11 @@ export async function resolveServerMoveMode(
   plugins: ServerMoveModePlugins,
 ): Promise<ServerMoveModeResolution> {
   const access = await serverAccessStatus(deps);
-  if (access.defaultProviderId !== CONNECT_SERVER_ACCESS_PROVIDER_ID) {
+  if (
+    !access.providers.some(
+      (provider) => provider.id === CONNECT_SERVER_ACCESS_PROVIDER_ID,
+    )
+  ) {
     return { mode: "direct" };
   }
   const connectPlugin = plugins
@@ -52,6 +57,7 @@ export async function resolveServerMoveMode(
     handler.value,
     null,
     { kind: "client" },
+    { id: getOwnerUserId(deps.db) },
     null,
   );
   if (!result.ok) {

@@ -1,4 +1,4 @@
-import { experimental_execHostFile } from "@get-bb/plugin-sdk/process";
+import { execHostFile } from "@get-bb/plugin/process";
 import {
   copyFile,
   mkdir,
@@ -25,11 +25,7 @@ await copyFile(resolve(binary), runtimeBinary);
 const version = z
   .string()
   .regex(/^dev-browser \S+$/)
-  .parse(
-    (
-      await experimental_execHostFile(runtimeBinary, ["--version"])
-    ).stdout.trim(),
-  )
+  .parse((await execHostFile(runtimeBinary, ["--version"])).stdout.trim())
   .split(" ")[1]!;
 await symlink(resolve(chrome), join(dataDir, "runtime", "chrome"));
 function jpegWidth(base64: string): number {
@@ -184,6 +180,7 @@ try {
       "--remote-debugging-port=0",
       `--user-data-dir=${profile}`,
       "--no-first-run",
+      "--disable-features=MacAppCodeSignClone",
       "about:blank",
     ],
     process.env,

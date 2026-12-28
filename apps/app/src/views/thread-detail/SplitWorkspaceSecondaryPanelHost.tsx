@@ -2,6 +2,7 @@ import { preloadThreadSecondaryPanel } from "@/components/secondary-panel/lazySe
 import {
   useCallback,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -40,8 +41,8 @@ import {
   RIGHT_PANEL_TOGGLE_SHORTCUT_HINT_CLASS,
 } from "@/components/secondary-panel/panelToggleControlState";
 import {
-  getPanelCollapseTransitionStyle,
-  PANEL_COLLAPSE_TRANSITION_CLASS,
+  getPanelCollapseTransitionClass,
+  PanelCollapseTransitionsReadyContext,
   PANEL_RESIZE_HANDLE_LAYER_CLASS,
   PANEL_RESIZE_HIT_TARGET_CLASS,
 } from "@/components/secondary-panel/panelTransitionTokens";
@@ -86,39 +87,46 @@ export function SplitWorkspaceSecondaryPanelHost({
 
   const [isPanelVisible, setIsPanelVisible] = useState<boolean | null>(null);
   const isOpen = isPanelVisible ?? model?.isOpen ?? false;
-  const lastTargetRef = useRef<{
+  const [lastTarget, setLastTarget] = useState<{
     paneId: string;
     contentKey: string;
     isOpen: boolean;
   } | null>(null);
-
-  useLayoutEffect(() => {
-    if (model === null) {
-      lastTargetRef.current = null;
-      return;
-    }
-    const previousTarget = lastTargetRef.current;
-    lastTargetRef.current = {
+  const [visibilityPush, setVisibilityPush] = useState<{
+    open: boolean;
+  } | null>(null);
+  if (model === null) {
+    if (lastTarget !== null) setLastTarget(null);
+  } else if (
+    lastTarget === null ||
+    lastTarget.paneId !== focusedPaneId ||
+    lastTarget.contentKey !== model.contentKey ||
+    lastTarget.isOpen !== model.isOpen
+  ) {
+    setLastTarget({
       paneId: focusedPaneId,
       contentKey: model.contentKey,
       isOpen: model.isOpen,
-    };
+    });
     if (isPanelVisible === null) {
       setIsPanelVisible(model.isOpen);
-      return;
-    }
-    if (
-      previousTarget !== null &&
-      previousTarget.paneId === focusedPaneId &&
-      previousTarget.contentKey === model.contentKey
+    } else if (
+      lastTarget !== null &&
+      lastTarget.paneId === focusedPaneId &&
+      lastTarget.contentKey === model.contentKey
     ) {
-      if (model.isOpen !== previousTarget.isOpen) {
-        setIsPanelVisible(model.isOpen);
-      }
-      return;
+      setIsPanelVisible(model.isOpen);
+    } else if (model.isOpen !== isPanelVisible) {
+      setVisibilityPush({ open: isPanelVisible });
     }
-    if (model.isOpen !== isPanelVisible) model.onToggle();
-  }, [focusedPaneId, isPanelVisible, model]);
+  }
+  const pushPanelVisibility = useEffectEvent((open: boolean) => {
+    if (model !== null && model.isOpen !== open) model.onToggle();
+  });
+  useLayoutEffect(() => {
+    if (visibilityPush === null) return;
+    pushPanelVisibility(visibilityPush.open);
+  }, [visibilityPush]);
 
   useEffect(() => {
     const group = panelGroupRef.current;
@@ -193,6 +201,7 @@ export function SplitWorkspaceSecondaryPanelHost({
     setIsPanelVisible(false);
   };
 
+  const transitionsReady = model?.transitionsReady ?? true;
   const toggleLabel = isOpen ? "Hide right panel" : "Show right panel";
   const toggleIconName = RIGHT_PANEL_TOGGLE_ICON_NAME;
   const showsCornerToggle = !isPaneMaximized && !(isOpen && model !== null);
@@ -207,7 +216,6 @@ export function SplitWorkspaceSecondaryPanelHost({
       <div
         ref={sizingRef}
         className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden"
-        style={getPanelCollapseTransitionStyle(model?.transitionsReady ?? true)}
       >
         <div
           data-testid="split-workspace-panel-toggle"
@@ -270,7 +278,7 @@ export function SplitWorkspaceSecondaryPanelHost({
             style={{ overflow: "clip" }}
             className={cn(
               "min-w-0 transition-[flex-grow,flex-basis]",
-              PANEL_COLLAPSE_TRANSITION_CLASS,
+              getPanelCollapseTransitionClass(transitionsReady),
             )}
           >
             <div className="relative flex h-full min-h-0 min-w-0">
@@ -290,7 +298,7 @@ export function SplitWorkspaceSecondaryPanelHost({
                     "relative shrink-0 overflow-visible transition-[width,opacity,background-color] hover:bg-ring/40 data-[dragging=true]:bg-ring/40",
                     isSidebarFramed ? "bg-border" : "bg-border-seam",
                     PANEL_RESIZE_HANDLE_LAYER_CLASS,
-                    PANEL_COLLAPSE_TRANSITION_CLASS,
+                    getPanelCollapseTransitionClass(transitionsReady),
                     isOpen
                       ? "w-px cursor-col-resize opacity-100"
                       : "pointer-events-none w-0 opacity-0",
@@ -317,7 +325,7 @@ export function SplitWorkspaceSecondaryPanelHost({
                   style={{ overflow: "clip" }}
                   className={cn(
                     "min-w-0 transition-[flex-grow,flex-basis]",
-                    PANEL_COLLAPSE_TRANSITION_CLASS,
+                    getPanelCollapseTransitionClass(transitionsReady),
                   )}
                 >
                   <div
@@ -335,7 +343,11 @@ export function SplitWorkspaceSecondaryPanelHost({
                 key={focusedPaneId}
                 value={model.composerHost}
               >
-                {model.panel}
+                <PanelCollapseTransitionsReadyContext.Provider
+                  value={transitionsReady}
+                >
+                  {model.panel}
+                </PanelCollapseTransitionsReadyContext.Provider>
               </PluginComposerHostProvider>
             )}
           </SecondaryPanelMinimumContext.Provider>

@@ -17,7 +17,7 @@ import { buildPluginServer } from "@bb/plugin-build";
 import { createMigratedConnection } from "@bb/db/testing";
 import { PLUGIN_SDK_MAJOR, PLUGIN_SDK_VERSION } from "@bb/domain";
 import type { Logger } from "@bb/logger";
-import { createAiServiceRegistry } from "../../../src/services/ai/ai-service-registry.js";
+import { createAiServices } from "../../../src/services/ai/ai-services.js";
 import {
   createPluginService,
   type PluginService,
@@ -75,7 +75,7 @@ describe("prebuilt server bundle loading", () => {
 
   function createService() {
     return createPluginService({
-      aiServices: createAiServiceRegistry(),
+      aiServices: createAiServices({ changed: () => {} }),
       telemetry: createNoopTelemetryService(),
       db,
       hub: {
@@ -144,7 +144,6 @@ describe("prebuilt server bundle loading", () => {
       rootDir,
       version: "0.1.0",
       enabled: true,
-      enabledFollowsDefault: false,
     });
     const before =
       ((globalThis as Record<string, unknown>).__prebuiltDistLoads as
@@ -251,7 +250,7 @@ export default function plugin() {
     await symlink(realDataDir, linkedDataDir, "dir");
     const linkedDb = createMigratedConnection();
     const linkedService = createPluginService({
-      aiServices: createAiServiceRegistry(),
+      aiServices: createAiServices({ changed: () => {} }),
       telemetry: createNoopTelemetryService(),
       db: linkedDb,
       hub: {
@@ -319,7 +318,6 @@ export default function plugin() {
       rootDir,
       version: "0.1.0",
       enabled: true,
-      enabledFollowsDefault: false,
     });
     await service.reload("minordist");
 
@@ -348,7 +346,6 @@ export default function plugin() {
       rootDir,
       version: "0.1.0",
       enabled: true,
-      enabledFollowsDefault: false,
     });
     const state = globalThis as Record<string, unknown>;
     const before = (state.__oldDistSourceLoads as number | undefined) ?? 0;
@@ -377,7 +374,6 @@ export default function plugin() {
       rootDir,
       version: "0.1.0",
       enabled: true,
-      enabledFollowsDefault: false,
     });
     await service.reload("staledist");
 

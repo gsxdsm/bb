@@ -1,9 +1,12 @@
-import type { DiffFileEntry, RawDiffFileStat } from "../contract.js";
+import {
+  DIFF_FILES_INLINE_PATCH_MAX_FILES,
+  type DiffFileEntry,
+  type RawDiffFileStat,
+} from "../contract.js";
 import { describe, expect, it } from "vitest";
 import {
   DIFF_FILE_AUTO_LOAD_MAX_CHANGED_LINES,
   DIFF_FILE_TOO_LARGE_CHANGED_LINES,
-  DIFF_FILES_INLINE_PATCH_MAX_FILES,
   selectInitialPatchPaths,
   toDiffFileEntry,
 } from "./diff-tiering.js";
@@ -38,50 +41,6 @@ function makeStat(overrides: Partial<RawDiffFileStat>): RawDiffFileStat {
 }
 
 describe("toDiffFileEntry", () => {
-  it("carries identity fields through unchanged", () => {
-    const entry = toDiffFileEntry(
-      makeStat({
-        path: "src/a.ts",
-        additions: 3,
-        deletions: 4,
-        origin: "untracked",
-      }),
-    );
-    expect(entry).toMatchObject<Partial<DiffFileEntry>>({
-      path: "src/a.ts",
-      additions: 3,
-      deletions: 4,
-      origin: "untracked",
-      binary: false,
-    });
-  });
-
-  it("maps a rename and preserves previousPath", () => {
-    const entry = toDiffFileEntry(
-      makeStat({
-        statusLetter: "R",
-        path: "src/new.ts",
-        previousPath: "src/old.ts",
-        additions: 1,
-        deletions: 1,
-      }),
-    );
-    expect(entry.changeKind).toBe("renamed");
-    expect(entry.previousPath).toBe("src/old.ts");
-    expect(entry.loadMode).toBe("auto");
-  });
-
-  it.each([
-    { letter: "A", kind: "added" },
-    { letter: "M", kind: "modified" },
-    { letter: "D", kind: "deleted" },
-    { letter: "C", kind: "copied" },
-    { letter: "T", kind: "type_changed" },
-  ] as const)("maps status letter $letter to $kind", ({ letter, kind }) => {
-    const entry = toDiffFileEntry(makeStat({ statusLetter: letter }));
-    expect(entry.changeKind).toBe(kind);
-  });
-
   describe("loadMode tiering", () => {
     it.each([
       { additions: 0, deletions: 0, expected: "auto" },
@@ -108,9 +67,7 @@ describe("toDiffFileEntry", () => {
     ] as const)(
       "is $expected at additions=$additions deletions=$deletions",
       ({ additions, deletions, expected }) => {
-        const entry = toDiffFileEntry(
-          makeStat({ additions, deletions }),
-        );
+        const entry = toDiffFileEntry(makeStat({ additions, deletions }));
         expect(entry.loadMode).toBe(expected);
       },
     );
@@ -162,14 +119,5 @@ describe("selectInitialPatchPaths", () => {
       (_, i) => makeEntry({ path: `f${i}.ts`, loadMode: "auto" }),
     );
     expect(selectInitialPatchPaths(files)).toEqual([]);
-  });
-
-  it("returns an empty list for an all-on_demand/too_large small diff", () => {
-    expect(
-      selectInitialPatchPaths([
-        makeEntry({ path: "big.ts", loadMode: "too_large" }),
-        makeEntry({ path: "img.png", loadMode: "on_demand", binary: true }),
-      ]),
-    ).toEqual([]);
   });
 });

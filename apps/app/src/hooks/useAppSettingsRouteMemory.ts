@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react";
+import { useState } from "react";
 import { matchPath, useLocation } from "react-router-dom";
 import {
   getRootComposeRoutePath,
@@ -111,20 +111,42 @@ export function resolveAppSettingsRouteMemory(
   };
 }
 
+interface TrackedRoute {
+  route: AppSettingsRoute;
+  previous: AppSettingsRouteMemoryState | null;
+  memory: AppSettingsRouteMemoryState;
+}
+
+export function trackAppSettingsRoute(
+  tracked: TrackedRoute | null,
+  route: AppSettingsRoute,
+): TrackedRoute {
+  const samePath = tracked?.route.routePath === route.routePath;
+  if (
+    samePath &&
+    tracked.route.isSettingsRoute === route.isSettingsRoute &&
+    tracked.route.isSectionRoute === route.isSectionRoute
+  )
+    return tracked;
+  const previous = samePath ? tracked.previous : (tracked?.memory ?? null);
+  return {
+    route,
+    previous,
+    memory:
+      previous === null
+        ? createAppSettingsRouteMemory(route)
+        : advanceAppSettingsRouteMemory(previous, route),
+  };
+}
+
 export function useAppSettingsRouteMemory(
   routeOwnsSidebar: boolean,
 ): AppSettingsRouteMemory {
   const route = classifyAppSettingsRoute(useLocation(), routeOwnsSidebar);
-  const memoryRef = useRef(createAppSettingsRouteMemory(route));
-  const { routePath, isSettingsRoute, isSectionRoute } = route;
-
-  useEffect(() => {
-    memoryRef.current = advanceAppSettingsRouteMemory(memoryRef.current, {
-      routePath,
-      isSettingsRoute,
-      isSectionRoute,
-    });
-  }, [routePath, isSettingsRoute, isSectionRoute]);
-
-  return resolveAppSettingsRouteMemory(memoryRef.current, route);
+  const [tracked, setTracked] = useState(() =>
+    trackAppSettingsRoute(null, route),
+  );
+  const next = trackAppSettingsRoute(tracked, route);
+  if (next !== tracked) setTracked(next);
+  return resolveAppSettingsRouteMemory(next.memory, route);
 }

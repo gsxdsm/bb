@@ -1,5 +1,17 @@
+import {
+  collectPluginAppRegistrations,
+  definePluginApp,
+} from "@/lib/plugin-app-definition";
 import { useThreadFixedTabs } from "./PluginThreadFixedTabs";
+import {
+  usePluginTabs,
+  type PluginActionTabSlot,
+  type PluginTabContext,
+} from "./PluginTabs";
 // @vitest-environment jsdom
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { threadQueryKey } from "@/hooks/queries/query-keys";
+import { makeThreadResponse } from "@/test/fixtures/thread-responses";
 
 import {
   MemoryRouter,
@@ -8,20 +20,17 @@ import {
   useNavigate,
   useParams,
 } from "react-router-dom";
+import { useAppNavigationHostRef } from "@/lib/app-navigation-host";
 import {
   startTransition,
+  useInsertionEffect,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
-import {
-  act,
-  cleanup,
-  fireEvent,
-  render,
-  screen,
-} from "@testing-library/react";
+import { act, cleanup, fireEvent, screen } from "@testing-library/react";
+import { render } from "@/test/render-with-query-client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { PERSONAL_PROJECT_ID } from "@bb/domain";
 import type {
@@ -36,7 +45,7 @@ import { createPluginPanelFixedPanelTab } from "@/lib/fixed-panel-tabs-state";
 import {
   resetPluginSlotStoreForTest,
   setPluginSlotRegistrations,
-  usePluginSlots,
+  usePluginSlotKind,
   type PluginNavPanelSlot,
 } from "@/lib/plugin-slots";
 import { PLUGIN_PANEL_ROUTE_PATH } from "@/lib/route-paths";
@@ -83,7 +92,7 @@ import {
   createPanelActionDestination,
   PluginPanelTabContent,
   usePluginNewThreadPanelActions,
-  usePluginPanelActions,
+  usePluginTabActions,
   type OpenPluginPanelArgs,
 } from "./PluginPanelActions";
 import { createAppPanelController } from "@/lib/app-fixed-tab-navigation";
@@ -148,7 +157,7 @@ describe("PluginHomepageSections", () => {
     );
     render(
       <MemoryRouter initialEntries={["/"]}>
-        <PluginHomepageSections />
+        <PluginHomepageSections projectId={null} />
       </MemoryRouter>,
     );
     expect(screen.getByText("plugin broken crashed")).toBeDefined();
@@ -259,17 +268,17 @@ describe("useComposer", () => {
     function ComposerProbe() {
       const composer = useComposer();
       onRender?.(composer);
-      const initialMethods = useRef({
+      const [initialMethods] = useState(() => ({
         setText: composer.setText,
         updateText: composer.updateText,
         clear: composer.clear,
         setTextEffect: composer.setTextEffect,
-      });
+      }));
       const methodsAreStable =
-        initialMethods.current.setText === composer.setText &&
-        initialMethods.current.updateText === composer.updateText &&
-        initialMethods.current.clear === composer.clear &&
-        initialMethods.current.setTextEffect === composer.setTextEffect;
+        initialMethods.setText === composer.setText &&
+        initialMethods.updateText === composer.updateText &&
+        initialMethods.clear === composer.clear &&
+        initialMethods.setTextEffect === composer.setTextEffect;
       return (
         <div>
           <div>scope: {composer.scope.kind}</div>
@@ -407,7 +416,12 @@ describe("useComposer", () => {
       }),
     );
     const staticView: ComposerView = {
-      scope: { kind: "thread", threadId: "thr_quiet" },
+      scope: {
+        kind: "thread",
+        threadId: "thr_quiet",
+        projectId: "proj_test",
+        environmentId: null,
+      },
       layout: "expanded",
       draft: { text: "", isEmpty: true, attachmentCount: 0 },
       run: { isRunning: false, isSubmitting: false },
@@ -461,7 +475,12 @@ describe("useComposer", () => {
       }),
     );
     const staticView: ComposerView = {
-      scope: { kind: "thread", threadId: "thr_navigated" },
+      scope: {
+        kind: "thread",
+        threadId: "thr_navigated",
+        projectId: "proj_test",
+        environmentId: null,
+      },
       layout: "expanded",
       draft: { text: "", isEmpty: true, attachmentCount: 0 },
       run: { isRunning: false, isSubmitting: false },
@@ -524,7 +543,12 @@ describe("useComposer", () => {
       }),
     );
     const staticView: ComposerView = {
-      scope: { kind: "thread", threadId: "thr_late" },
+      scope: {
+        kind: "thread",
+        threadId: "thr_late",
+        projectId: "proj_test",
+        environmentId: null,
+      },
       layout: "expanded",
       draft: { text: "", isEmpty: true, attachmentCount: 0 },
       run: { isRunning: false, isSubmitting: false },
@@ -576,6 +600,34 @@ describe("useComposer", () => {
     );
     expect(focusRequests).toBe(1);
     unsubscribe();
+  });
+
+  it("scopes a composer outside any composer host to the route thread's project and environment", () => {
+    const queryClient = new QueryClient();
+    queryClient.setQueryData(
+      threadQueryKey("thr_route"),
+      makeThreadResponse({
+        id: "thr_route",
+        projectId: "proj_route",
+        environmentId: "env_route",
+      }),
+    );
+    registerComposerProbe("route");
+    render(
+      <MemoryRouter initialEntries={["/projects/proj_route/threads/thr_route"]}>
+        <ComposerCustomizationMount />
+      </MemoryRouter>,
+      { queryClient },
+    );
+
+    expect(
+      JSON.parse(screen.getByTestId("route-scope-details").textContent ?? ""),
+    ).toEqual({
+      kind: "thread",
+      threadId: "thr_route",
+      projectId: "proj_route",
+      environmentId: "env_route",
+    });
   });
 
   it("keeps the withdrawn thread-row status method callable for prebuilt 0.4.1 bundles", () => {
@@ -716,7 +768,9 @@ describe("useComposer", () => {
         ],
       });
       const draftRef = useRef(draft);
-      draftRef.current = draft;
+      useInsertionEffect(() => {
+        draftRef.current = draft;
+      });
       const subscribeDraft = useComposerHostDraftNotifier(draft);
       const host = useMemo<PluginComposerHost>(
         () => ({
@@ -724,6 +778,8 @@ describe("useComposer", () => {
             kind: "queued-message",
             threadId: "thr_queue",
             queuedMessageId,
+            projectId: "proj_test",
+            environmentId: null,
           },
           textEffectKey: `queued-message:thr_queue:${queuedMessageId}:1`,
           getCurrent: () => draftRef.current,
@@ -821,6 +877,8 @@ describe("useComposer", () => {
                   kind: "queued-message",
                   threadId: "thr_queue",
                   queuedMessageId: "qmsg_1",
+                  projectId: "proj_test",
+                  environmentId: null,
                 },
                 textEffectKey:
                   "queued-message:thr_queue:qmsg_1:sibling-surface",
@@ -930,7 +988,9 @@ describe("useComposer", () => {
         ],
       });
       const draftRef = useRef(draft);
-      draftRef.current = draft;
+      useInsertionEffect(() => {
+        draftRef.current = draft;
+      });
       const subscribeDraft = useComposerHostDraftNotifier(draft);
       const host = useMemo<PluginComposerHost>(
         () => ({
@@ -1166,6 +1226,8 @@ describe("useComposer", () => {
             kind: "queued-message",
             threadId: "thr_scope_owner",
             queuedMessageId,
+            projectId: "proj_test",
+            environmentId: null,
           },
           textEffectKey: "shared-scope-effect",
           getCurrent: () => draft,
@@ -1348,7 +1410,12 @@ describe("useComposer", () => {
     function Harness() {
       const host = useMemo<PluginComposerHost>(
         () => ({
-          scope: { kind: "thread", threadId: "thr_submit", environment: null },
+          scope: {
+            kind: "thread",
+            threadId: "thr_submit",
+            projectId: "proj_test",
+            environmentId: null,
+          },
           textEffectKey: "thread:thr_submit",
           getCurrent: () => draft,
           subscribeDraft: () => () => {},
@@ -1369,7 +1436,12 @@ describe("useComposer", () => {
       closePopup: () => false,
       isPopupOpen: () => false,
       host: {
-        scope: { kind: "thread", threadId: "thr_submit" },
+        scope: {
+          kind: "thread",
+          threadId: "thr_submit",
+          projectId: "proj_test",
+          environmentId: null,
+        },
         textEffectKey: "thread:thr_submit",
         getCurrent: () => draft,
         subscribeDraft: () => () => {},
@@ -1508,7 +1580,12 @@ describe("useComposer().experimental_setSelection", () => {
       });
     });
     const host: PluginComposerHost = {
-      scope: { kind: "thread", threadId: "thr_selection" },
+      scope: {
+        kind: "thread",
+        threadId: "thr_selection",
+        projectId: "proj_test",
+        environmentId: null,
+      },
       textEffectKey: "thread:thr_selection",
       getCurrent: () => emptyDraft,
       subscribeDraft: () => () => {},
@@ -1590,7 +1667,8 @@ describe("useComposer().experimental_setSelection", () => {
       scope: {
         kind: "thread",
         threadId: "thr_own_selection",
-        environment: null,
+        projectId: "proj_test",
+        environmentId: null,
       },
       textEffectKey: "thread:thr_own_selection",
       getSelection: () => selection,
@@ -1632,7 +1710,12 @@ describe("useComposer().experimental_setSelection", () => {
       <MemoryRouter initialEntries={["/threads/thr_selection"]}>
         <Harness
           host={{
-            scope: { kind: "thread", threadId: "thr_selection" },
+            scope: {
+              kind: "thread",
+              threadId: "thr_selection",
+              projectId: "proj_test",
+              environmentId: null,
+            },
             textEffectKey: "thread:thr_selection",
             setSelection,
           }}
@@ -1678,6 +1761,8 @@ describe("useComposer().experimental_setSelection", () => {
         kind: "queued-message" as const,
         threadId: "thr_selection",
         queuedMessageId: "qmsg_1",
+        projectId: "proj_test",
+        environmentId: null,
       },
     ]) {
       const view = render(
@@ -1959,13 +2044,13 @@ describe("plugin thread panel actions", () => {
     );
   }
 
-  function usePanelFor(
+  function useHostFor(
     actions: readonly Parameters<
       typeof createPanelActionDestination
     >[0]["action"][],
     openPluginPanel: (args: OpenPluginPanelArgs) => void,
   ) {
-    return useMemo(
+    const panel = useMemo(
       () =>
         createAppPanelController(() => ({
           activeTabId: null,
@@ -1976,9 +2061,32 @@ describe("plugin thread panel actions", () => {
         })),
       [actions, openPluginPanel],
     );
+    const hostRef = useAppNavigationHostRef();
+    useLayoutEffect(() => {
+      hostRef.current = { ...hostRef.current, panel };
+    });
+    return hostRef;
   }
 
-  function ActionsProbe({
+  function ActionsProbe(props: {
+    threadId: string | null;
+    openPluginPanel: (args: OpenPluginPanelArgs) => void;
+  }) {
+    const [queryClient] = useState(() => new QueryClient());
+    return (
+      <QueryClientProvider client={queryClient}>
+        <ActionsProbeBody {...props} />
+      </QueryClientProvider>
+    );
+  }
+
+  function threadTabContext(threadId: string | null): PluginTabContext | null {
+    return threadId === null
+      ? null
+      : { kind: "thread", threadId, environment: null };
+  }
+
+  function ActionsProbeBody({
     threadId,
     openPluginPanel,
   }: {
@@ -1986,10 +2094,10 @@ describe("plugin thread panel actions", () => {
     openPluginPanel: (args: OpenPluginPanelArgs) => void;
   }) {
     const { actions } = useThreadFixedTabs({ threadId, environmentId: null });
-    const entries = usePluginPanelActions({
-      panel: usePanelFor(actions, openPluginPanel),
-      threadId,
-      environmentId: null,
+    const context = useMemo(() => threadTabContext(threadId), [threadId]);
+    const entries = usePluginTabActions({
+      hostRef: useHostFor(actions, openPluginPanel),
+      context,
       actions,
     });
     return (
@@ -2012,8 +2120,8 @@ describe("plugin thread panel actions", () => {
             id: "issue",
             title: "Issue",
             component: PanelProbe,
-            run: ({ threadId, experimental_panel }) => {
-              experimental_panel.openTab({
+            run: ({ threadId, panel }) => {
+              panel.openTab({
                 tab: {
                   id: "issue",
                   context: { kind: "thread" },
@@ -2081,9 +2189,9 @@ describe("plugin thread panel actions", () => {
             id: "cyclic",
             title: "Cyclic",
             component: PanelProbe,
-            run: ({ experimental_panel }) => {
+            run: ({ panel }) => {
               declines.push(
-                experimental_panel.openTab({
+                panel.openTab({
                   tab: {
                     id: "cyclic",
                     context: { kind: "thread" },
@@ -2098,9 +2206,9 @@ describe("plugin thread panel actions", () => {
             id: "coerced",
             title: "Coerced",
             component: PanelProbe,
-            run: ({ experimental_panel }) => {
+            run: ({ panel }) => {
               declines.push(
-                experimental_panel.openTab({
+                panel.openTab({
                   tab: {
                     id: "coerced",
                     context: { kind: "thread" },
@@ -2139,7 +2247,7 @@ describe("plugin thread panel actions", () => {
             component: PanelProbe,
             run: (context) => {
               accepted.push(
-                context.experimental_panel.openTab({
+                context.panel.openTab({
                   tab: {
                     id: "issue",
                     context: { kind: "thread" },
@@ -2161,7 +2269,7 @@ describe("plugin thread panel actions", () => {
             component: NewThreadPanelProbe,
             run: (context) => {
               accepted.push(
-                context.experimental_panel.openTab({
+                context.panel.openTab({
                   tab: {
                     id: "setup",
                     context: { kind: "thread" },
@@ -2188,15 +2296,15 @@ describe("plugin thread panel actions", () => {
         threadId: "thr_one",
         environmentId: null,
       });
-      const { newThreadPanelActions } = usePluginSlots();
-      const threadEntries = usePluginPanelActions({
+      const newThreadPanelActions = usePluginSlotKind("newThreadPanelActions");
+      const context = useMemo(() => threadTabContext("thr_9"), []);
+      const threadEntries = usePluginTabActions({
         actions,
-        panel: usePanelFor(actions, recordOpen),
-        threadId: "thr_9",
-        environmentId: null,
+        hostRef: useHostFor(actions, recordOpen),
+        context,
       });
       const rootEntries = usePluginNewThreadPanelActions({
-        panel: usePanelFor(newThreadPanelActions, recordOpen),
+        hostRef: useHostFor(newThreadPanelActions, recordOpen),
         projectId: "proj_1",
       });
       return (
@@ -2210,7 +2318,11 @@ describe("plugin thread panel actions", () => {
       );
     }
 
-    render(<BothActionsHarness />);
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <BothActionsHarness />
+      </QueryClientProvider>,
+    );
     fireEvent.click(screen.getByText("Thread action"));
     fireEvent.click(screen.getByText("Root action"));
 
@@ -2221,6 +2333,58 @@ describe("plugin thread panel actions", () => {
       '{"source":"root"}',
       '{"source":"retired-root"}',
     ]);
+  });
+
+  it("gives a panel tab its side panel in the launcher row and run", () => {
+    const run = vi.fn();
+    setPluginSlotRegistrations(
+      "demo",
+      collectPluginAppRegistrations(
+        definePluginApp((app) => {
+          app.slots.experimental_tab({
+            id: "shell",
+            title: "Start shell",
+            icon: "Zap",
+            context: { kind: "panel" },
+            availability: "action",
+            component: () => null,
+            launcher: {
+              command: "start-shell",
+              trailing: ({ surface }) => <i>on {surface.kind}</i>,
+            },
+            run: ({ surface }) => run(surface),
+          });
+        }),
+      ),
+    );
+    const context: PluginTabContext = {
+      kind: "new-thread",
+      projectId: "proj_1",
+      location: { kind: "host", hostId: "host_1", path: "/repo" },
+    };
+    function Launcher() {
+      const registered = usePluginTabs(context, []);
+      const actions = registered.slots.filter(
+        (slot): slot is PluginActionTabSlot => slot.availability === "action",
+      );
+      const entries = usePluginTabActions({
+        hostRef: useHostFor(actions, vi.fn()),
+        context,
+        actions,
+      });
+      return entries.map((entry) => (
+        <div key={entry.id}>
+          <button type="button" onClick={entry.onSelect}>
+            {entry.title} {entry.command}
+          </button>
+          {entry.trailing}
+        </div>
+      ));
+    }
+    render(<Launcher />);
+    expect(screen.getByText("on new-thread")).toBeTruthy();
+    fireEvent.click(screen.getByText("Start shell plugin:demo/start-shell"));
+    expect(run).toHaveBeenCalledWith(context);
   });
 
   it("offers no actions outside a thread context", () => {
@@ -2249,8 +2413,8 @@ describe("plugin thread panel actions", () => {
             title: "Set up thread",
             icon: "Wand",
             component: NewThreadPanelProbe,
-            run: ({ projectId, experimental_panel }) => {
-              experimental_panel.openTab({
+            run: ({ projectId, panel }) => {
+              panel.openTab({
                 tab: {
                   id: "setup",
                   context: { kind: "thread" },
@@ -2269,9 +2433,9 @@ describe("plugin thread panel actions", () => {
       const [tab, setTab] = useState<ReturnType<
         typeof createPluginPanelFixedPanelTab
       > | null>(null);
-      const { newThreadPanelActions } = usePluginSlots();
+      const newThreadPanelActions = usePluginSlotKind("newThreadPanelActions");
       const entries = usePluginNewThreadPanelActions({
-        panel: usePanelFor(newThreadPanelActions, (args) =>
+        hostRef: useHostFor(newThreadPanelActions, (args) =>
           setTab(createPluginPanelFixedPanelTab(args)),
         ),
         projectId: "proj_1",
@@ -2378,6 +2542,7 @@ describe("plugin file opener tabs", () => {
             id: "editor",
             title: "Notes editor",
             extensions: ["md"],
+            filenames: [],
             component: (props) => (
               <>
                 <MarkdownEditorProbe {...props} />
@@ -2447,6 +2612,7 @@ describe("plugin file opener tabs", () => {
               id: "editor",
               title: "Notes editor",
               extensions: ["md"],
+              filenames: [],
               component: (props) => {
                 seen(props);
                 return <div>editor</div>;
@@ -2545,6 +2711,7 @@ describe("plugin file opener tabs", () => {
             id: "editor",
             title: "Notes editor",
             extensions: ["md"],
+            filenames: [],
             component: DelegatingEditor,
           },
         ],
@@ -2641,6 +2808,7 @@ describe("plugin file opener tabs", () => {
             id: "editor",
             title: "Notes editor",
             extensions: ["md"],
+            filenames: [],
             component: MarkdownEditorProbe,
           },
         ],
