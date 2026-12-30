@@ -74,6 +74,31 @@ export function createTerminalSelectionClipboardHandler(
   };
 }
 
+export function readTerminalClipboardText(
+  clipboard: Pick<Clipboard, "readText"> | undefined,
+): Promise<string> {
+  if (clipboard === undefined) {
+    return Promise.reject(
+      new DOMException("Clipboard read is unavailable", "NotFoundError"),
+    );
+  }
+  try {
+    return Promise.resolve(clipboard.readText());
+  } catch (error) {
+    return Promise.reject(
+      error instanceof Error ? error : new Error("Clipboard read failed"),
+    );
+  }
+}
+
+export function deliverTerminalPaste(
+  terminal: Pick<Terminal, "focus" | "paste">,
+  text: string,
+): void {
+  terminal.focus();
+  terminal.paste(text);
+}
+
 export async function pasteTerminalClipboard({
   terminal,
   readText,
@@ -87,6 +112,5 @@ export async function pasteTerminalClipboard({
   if (!isActive()) {
     return;
   }
-  terminal.focus();
-  terminal.paste(text);
+  deliverTerminalPaste(terminal, text);
 }

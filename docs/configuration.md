@@ -321,6 +321,8 @@ preserve the saved value. Explicit Copy/Paste remain available when it is off.
 On Linux browsers with native primary-selection support, middle-click focuses
 the terminal and pastes the primary selection independently of this setting.
 Unsupported browsers never substitute unrelated regular clipboard contents.
+On touch devices, when the browser blocks clipboard reads, Paste opens a
+"Paste into terminal" box that accepts the system Paste.
 
 Older clients that omit `keepHistoryAfterContextClear`,
 `summarizeShellCommands`, `earlyAdopter`, or `mutedMcpSignIns` preserve the

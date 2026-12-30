@@ -17,6 +17,7 @@ import type {
 } from "@xterm/xterm";
 import type { FitAddon } from "@xterm/addon-fit";
 import type { SearchAddon } from "@xterm/addon-search";
+import { Button } from "@/components/ui/button";
 import {
   ContextMenu,
   ContextMenuContent,
@@ -24,6 +25,15 @@ import {
   ContextMenuSeparator,
   ContextMenuTrigger,
 } from "@/components/ui/context-menu";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Textarea } from "@/components/ui/textarea";
 import type {
   TerminalConnection,
   TerminalRendererProps,
@@ -55,13 +65,16 @@ import { TerminalMobileControls } from "./TerminalMobileControls";
 import {
   createTerminalClipboardKeyHandler,
   createTerminalSelectionClipboardHandler,
+  deliverTerminalPaste,
   pasteTerminalClipboard,
+  readTerminalClipboardText,
 } from "./terminal-clipboard";
 import {
   applyTerminalControl,
   encodeTerminalArrow,
 } from "./terminal-mobile-input";
 import { forwardLateImeInput } from "./terminal-late-ime-input";
+import { attachTerminalTouchSelection } from "./terminal-touch-selection";
 import {
   createTerminalOsc8LinkHandler,
   isTerminalLinkActivation,
@@ -706,6 +719,93 @@ function mountTerminalView({
   };
 }
 
+interface TerminalPasteDialogProps {
+  onClosed?: () => void;
+  onOpenChange: (open: boolean) => void;
+  onSubmit: (text: string) => void;
+  open: boolean;
+}
+
+function TerminalPasteDialog({
+  onClosed,
+  onOpenChange,
+  onSubmit,
+  open,
+}: TerminalPasteDialogProps) {
+  const [text, setText] = useState("");
+  const [wasOpen, setWasOpen] = useState(open);
+
+  if (wasOpen !== open) {
+    setWasOpen(open);
+    if (!open) {
+      setText("");
+    }
+  }
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent onAfterCloseAutoFocus={onClosed}>
+        {open ? (
+          <>
+            <DialogHeader>
+              <DialogTitle>Paste into terminal</DialogTitle>
+              <DialogDescription>
+                Clipboard access was blocked. Touch and hold the box below,
+                choose Paste, then send it to the terminal.
+              </DialogDescription>
+            </DialogHeader>
+            <TerminalPasteField text={text} onTextChange={setText} />
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => onOpenChange(false)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                disabled={text.length === 0}
+                onClick={() => onSubmit(text)}
+              >
+                Paste to terminal
+              </Button>
+            </DialogFooter>
+          </>
+        ) : null}
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function TerminalPasteField({
+  onTextChange,
+  text,
+}: {
+  onTextChange: (text: string) => void;
+  text: string;
+}) {
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  useLayoutEffect(() => {
+    textareaRef.current?.focus();
+  }, []);
+
+  return (
+    <Textarea
+      ref={textareaRef}
+      value={text}
+      onChange={(event) => onTextChange(event.target.value)}
+      aria-label="Text to paste"
+      autoCapitalize="none"
+      autoCorrect="off"
+      autoFocus
+      className="min-h-24"
+      rows={4}
+      spellCheck={false}
+    />
+  );
+}
+
 export function TerminalView(props: TerminalRendererProps) {
   const {
     addToChat,
@@ -718,6 +818,7 @@ export function TerminalView(props: TerminalRendererProps) {
     tapFeedback,
   } = props;
   const isTouchDevice = useMediaQuery("(pointer: coarse)");
+  const isTouchDeviceRef = useRef(isTouchDevice);
   const [controlActive, setControlActive] = useState(false);
   const controlActiveRef = useRef(false);
   const changeControlActive = (active: boolean) => {
@@ -739,11 +840,16 @@ export function TerminalView(props: TerminalRendererProps) {
   const [searchAddon, setSearchAddon] = useState<SearchAddon | null>(null);
   const [closedFindRequest, setClosedFindRequest] = useState(findRequest);
   const isFindOpen = findRequest > closedFindRequest;
+  const [pasteDialogOpen, setPasteDialogOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const terminalRef = useRef<XTermTerminal | null>(null);
+  const pasteTargetRef = useRef<XTermTerminal | null>(null);
+  const pasteDialogOpenRef = useRef(false);
+  const pasteRequestRef = useRef(0);
   const hoveredTerminalLinkRef = useRef<TerminalLinkTarget | null>(null);
   const pointerIsDownRef = useRef(false);
   const pointerStartPointRef = useRef<SelectionAnchorPoint | null>(null);
+  const surfaceRef = useRef<HTMLDivElement | null>(null);
   const touchFocusGestureRef = useRef<TerminalTouchFocusGesture | null>(null);
   const lastPointerReleaseAnchorRef = useRef<SelectionAnchor | null>(null);
   const scheduleFitRef = useRef<TerminalFitScheduler | null>(null);
@@ -752,6 +858,7 @@ export function TerminalView(props: TerminalRendererProps) {
   useLayoutEffect(() => {
     propsRef.current = props;
     isFindOpenRef.current = isFindOpen;
+    isTouchDeviceRef.current = isTouchDevice;
   });
 
   const copyText = useCopyText();
@@ -845,17 +952,56 @@ export function TerminalView(props: TerminalRendererProps) {
     if (terminal === null || propsRef.current.session.status !== "running") {
       return;
     }
+    const request = ++pasteRequestRef.current;
     void pasteTerminalClipboard({
       terminal,
-      readText: () => navigator.clipboard.readText(),
+      readText: () => readTerminalClipboardText(navigator.clipboard),
       isActive: () =>
+        pasteRequestRef.current === request &&
         terminalRef.current === terminal &&
         propsRef.current.session.status === "running",
     }).catch(() => {
+      if (
+        pasteRequestRef.current !== request ||
+        terminalRef.current !== terminal ||
+        propsRef.current.session.status !== "running"
+      ) {
+        return;
+      }
+      if (isTouchDeviceRef.current) {
+        pasteTargetRef.current = terminal;
+        pasteDialogOpenRef.current = true;
+        setPasteDialogOpen(true);
+        return;
+      }
       toast.error(
         "Unable to read clipboard. Use your keyboard’s Paste action.",
       );
     });
+  }, []);
+
+  const submitPastedText = useCallback((text: string) => {
+    const terminal = pasteTargetRef.current;
+    if (
+      terminal === null ||
+      terminalRef.current !== terminal ||
+      propsRef.current.session.status !== "running"
+    ) {
+      return;
+    }
+    pasteRequestRef.current += 1;
+    pasteTargetRef.current = null;
+    pasteDialogOpenRef.current = false;
+    setPasteDialogOpen(false);
+    deliverTerminalPaste(terminal, text);
+  }, []);
+
+  const closePasteDialog = useCallback(() => {
+    pasteRequestRef.current += 1;
+    pasteTargetRef.current = null;
+    pasteDialogOpenRef.current = false;
+    setPasteDialogOpen(false);
+    terminalRef.current?.focus();
   }, []);
 
   const handleSelectionAddToChat = useCallback(
@@ -928,12 +1074,18 @@ export function TerminalView(props: TerminalRendererProps) {
 
   const handleTerminalTouchStart = useCallback(
     (event: ReactTouchEvent<HTMLDivElement>) => {
+      if (
+        event.touches.length === 1 &&
+        terminalRef.current?.hasSelection() === true
+      ) {
+        clearTerminalSelection();
+      }
       touchFocusGestureRef.current = startTerminalTouchFocusGesture(
         terminalTouchPoints(event.touches),
         event.timeStamp,
       );
     },
-    [],
+    [clearTerminalSelection],
   );
 
   const handleTerminalTouchMove = useCallback(
@@ -964,6 +1116,26 @@ export function TerminalView(props: TerminalRendererProps) {
   const handleTerminalTouchCancel = useCallback(() => {
     touchFocusGestureRef.current = null;
   }, []);
+
+  useEffect(() => {
+    const surface = surfaceRef.current;
+    if (!isTouchDevice || surface === null) {
+      return;
+    }
+    return attachTerminalTouchSelection({
+      surface,
+      getTerminal: () => terminalRef.current,
+      onSelectionStart: () => {
+        touchFocusGestureRef.current = null;
+        tapFeedback();
+      },
+      onSelectionEnd: () => {
+        window.requestAnimationFrame(() => {
+          reportTerminalSelection(lastPointerReleaseAnchorRef.current);
+        });
+      },
+    });
+  }, [isTouchDevice, reportTerminalSelection, tapFeedback]);
 
   const [stateSessionId, setStateSessionId] = useState(session.id);
   if (stateSessionId !== session.id) {
@@ -1063,8 +1235,9 @@ export function TerminalView(props: TerminalRendererProps) {
           }
         }}
       >
-        <ContextMenuTrigger asChild>
+        <ContextMenuTrigger asChild disabled={isTouchDevice}>
           <div
+            ref={surfaceRef}
             className="relative min-h-0 w-full flex-1 overflow-hidden bg-sidebar p-2"
             onContextMenuCapture={captureTerminalContextMenu}
             onPointerDown={handleTerminalPointerDown}
@@ -1093,6 +1266,9 @@ export function TerminalView(props: TerminalRendererProps) {
           className="min-w-36"
           onCloseAutoFocus={(event) => {
             event.preventDefault();
+            if (pasteDialogOpenRef.current) {
+              return;
+            }
             terminalRef.current?.focus();
           }}
         >
@@ -1150,6 +1326,18 @@ export function TerminalView(props: TerminalRendererProps) {
               setPendingTerminalLink(null);
             }
           }}
+        />
+        <TerminalPasteDialog
+          open={pasteDialogOpen}
+          onClosed={() => {
+            terminalRef.current?.focus();
+          }}
+          onOpenChange={(open) => {
+            if (!open) {
+              closePasteDialog();
+            }
+          }}
+          onSubmit={submitPastedText}
         />
       </ContextMenu>
       {isTouchDevice ? (
